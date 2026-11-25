@@ -7104,3 +7104,50 @@ async fn create_preserves_acceptance_contract_and_rejects_malformed_criteria_ato
     }
     assert_eq!(count(), before);
 }
+
+#[tokio::test]
+async fn request_id_replay_returns_original_result_without_reapplying() {
+    let (app, _dir) = app();
+    let card = create(&app, json!({"title":"request id replay", "type":"chore"})).await;
+    let path = format!("/api/board/{}", card["id"].as_str().unwrap());
+    let body = json!({"desc_append":"once"});
+    let headers = [("x-amux-request-id", "ht-2592-episode")];
+    let first = send_with(&app, "PATCH", &path, Some(body.clone()), &headers).await;
+    assert_eq!(first.0, StatusCode::OK);
+    let second = send_with(&app, "PATCH", &path, Some(body), &headers).await;
+    assert_eq!(second.0, first.0);
+    assert_eq!(second.2, first.2);
+    let (_, _, stored) = send(&app, "GET", &path, None).await;
+    assert_eq!(stored["desc"].as_str().unwrap().matches("once").count(), 1);
+}
+
+#[tokio::test]
+async fn request_id_reuse_with_different_payload_is_refused() {
+    let (app, _dir) = app();
+    let card = create(&app, json!({"title":"request id reuse", "type":"chore"})).await;
+    let path = format!("/api/board/{}", card["id"].as_str().unwrap());
+    let headers = [("x-amux-request-id", "ht-2592-reuse")];
+    let first = send_with(&app, "PATCH", &path, Some(json!({"desc_append":"a"})), &headers).await;
+    assert_eq!(first.0, StatusCode::OK);
+    let second = send_with(&app, "PATCH", &path, Some(json!({"desc_append":"b"})), &headers).await;
+    assert_eq!(second.0, StatusCode::CONFLICT);
+    assert_eq!(second.2["code"], "request_id_reuse");
+    let (_, _, stored) = send(&app, "GET", &path, None).await;
+    assert!(!stored["desc"].as_str().unwrap().contains('b'));
+}
+
+#[tokio::test]
+async fn request_id_body_field_dedupes_and_new_id_applies_again() {
+    let (app, _dir) = app();
+    let card = create(&app, json!({"title":"request id body", "type":"chore"})).await;
+    let path = format!("/api/board/{}", card["id"].as_str().unwrap());
+    let body = json!({"desc_append":"x", "request_id":"ht-2592-body"});
+    let a = send(&app, "PATCH", &path, Some(body.clone())).await;
+    let b = send(&app, "PATCH", &path, Some(body)).await;
+    assert_eq!(a.0, StatusCode::OK);
+    assert_eq!(b.2, a.2);
+    let c = send_with(&app, "PATCH", &path, Some(json!({"desc_append":"x"})), &[("x-amux-request-id", "ht-2592-other")]).await;
+    assert_eq!(c.0, StatusCode::OK);
+    let (_, _, stored) = send(&app, "GET", &path, None).await;
+    assert_eq!(stored["desc"].as_str().unwrap().matches('x').count(), 2);
+}

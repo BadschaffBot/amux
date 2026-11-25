@@ -9135,6 +9135,9 @@ mod progress_notify_dedupe_tests {
 
 enum PatchOut {
     NotFound,
+    /// HT-2592: a known request id. `body` is the stored response, or None when
+    /// the process died between the card write and the response store.
+    Replay { status: u16, body: Option<Value>, card: Box<Value> },
     /// Any pre-write refusal (400/409) with its exact body.
     Refused(StatusCode, Value),
     /// Invariant 37: nothing changed; `rev` unmoved.
@@ -9740,6 +9743,29 @@ pub async fn patch_item(
     // it. Cheap (a key scan) and unconditional: a value only read on the refusal
     // path is not worth a branch, and making it conditional would put the field
     // behind the same reasoning that left it missing in the first place.
+    let mut map = map;
+    // HT-2592: request id from header, else body field. Removed from the map so
+    // it is never reported as an unwritable key.
+    let body_request_id = map.remove("request_id");
+    let request_id: Option<String> = headers
+        .get("x-amux-request-id")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_string)
+        .or_else(|| body_request_id.and_then(|v| v.as_str().map(str::to_string)))
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    if request_id.as_ref().is_some_and(|r| r.len() > 200) {
+        return err(
+            StatusCode::BAD_REQUEST,
+            json!({ "error": "request id too long (max 200 chars)" }),
+        );
+    }
+    let payload_hash = {
+        use sha2::Digest as _;
+        hex::encode(sha2::Sha256::digest(
+            serde_json::to_string(&Value::Object(map.clone())).unwrap_or_default(),
+        ))
+    };
     let discarded_on_refusal = discarded_by_refusal(&map);
     let (actor, actor_name) = actor_from_headers(&headers);
     // ATTRIBUTION IS REQUIRED FOR FORCE (ts-gke 2026-08-03; Python parity
@@ -9831,6 +9857,8 @@ pub async fn patch_item(
     let slot_w = slot.clone();
     let id_w = id.clone();
     let caller_for_notify = caller_lane.clone();
+    let rid_w = request_id.clone();
+    let hash_w = payload_hash.clone();
 
     let write = state
         .store
@@ -9838,6 +9866,53 @@ pub async fn patch_item(
             let Some(row) = bs::get_issue(conn, &id_w)? else {
                 return finish(&slot_w, PatchOut::NotFound, no_write());
             };
+            // HT-2592: durable request-id dedupe. Lookup runs inside the writer
+            // transaction, so a replay can never interleave with the first apply.
+            if let Some(rid) = rid_w.as_deref() {
+                conn.execute_batch(
+                    "CREATE TABLE IF NOT EXISTS board_patch_requests (
+                        request_id TEXT PRIMARY KEY,
+                        card_id TEXT NOT NULL,
+                        payload_hash TEXT NOT NULL,
+                        status INTEGER,
+                        body TEXT,
+                        created_at INTEGER NOT NULL DEFAULT (strftime('%s','now'))
+                    )",
+                )?;
+                let known: Option<(String, String, Option<i64>, Option<String>)> = conn
+                    .query_row(
+                        "SELECT card_id, payload_hash, status, body FROM board_patch_requests WHERE request_id = ?1",
+                        [rid],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                    )
+                    .optional()?;
+                if let Some((card, hash, status, stored)) = known {
+                    if card != id_w || hash != hash_w {
+                        return finish(
+                            &slot_w,
+                            PatchOut::Refused(
+                                StatusCode::CONFLICT,
+                                json!({
+                                    "error": "request id reuse",
+                                    "code": "request_id_reuse",
+                                    "how": "a request id names ONE card and ONE payload; mint a new id for a different request",
+                                }),
+                            ),
+                            no_write(),
+                        );
+                    }
+                    let body = stored.and_then(|t| serde_json::from_str::<Value>(&t).ok());
+                    return finish(
+                        &slot_w,
+                        PatchOut::Replay {
+                            status: status.unwrap_or(200) as u16,
+                            body,
+                            card: Box::new(detail_body(&row)),
+                        },
+                        no_write(),
+                    );
+                }
+            }
 
             // Optimistic concurrency: expect_rev checks the PYTHON counter.
             // Conflict outranks everything — a stale caller must learn their
@@ -13295,6 +13370,12 @@ pub async fn patch_item(
                     "board note appended to an ARCHIVED card — write succeeded, nobody will see it"
                 );
             }
+            if let Some(rid) = rid_w.as_deref() {
+                conn.execute(
+                    "INSERT INTO board_patch_requests (request_id, card_id, payload_hash) VALUES (?1, ?2, ?3)",
+                    rusqlite::params![rid, id_w, hash_w],
+                )?;
+            }
             finish(
                 &slot_w,
                 PatchOut::Applied {
@@ -13350,6 +13431,23 @@ pub async fn patch_item(
     match outcome {
         None => internal("patch produced no outcome"),
         Some(PatchOut::NotFound) => not_found(&id),
+        Some(PatchOut::Replay { status, body, card }) => {
+            let body = body.unwrap_or_else(|| {
+                // Crash window: card write committed, response never stored.
+                let mut b = *card;
+                b["applied"] = json!(true);
+                b["recovered"] = json!(true);
+                b
+            });
+            let mut res = (
+                StatusCode::from_u16(status).unwrap_or(StatusCode::OK),
+                Json(body),
+            )
+                .into_response();
+            res.headers_mut()
+                .insert("x-amux-request-replayed", "true".parse().unwrap());
+            res
+        }
         Some(PatchOut::Refused(status, mut body)) => {
             // AF-413: say what the refusal threw away, at the ONE place every
             // refusal converges. There are 16 sites that build a refusal body;
@@ -13704,6 +13802,22 @@ pub async fn patch_item(
                         let _ = crate::runtime_jobs::board_drive::drive_session(&st, &session).await;
                         crate::api::session_verbs::steer_deliver_for_session(&st, &session).await;
                     });
+                }
+            }
+            if let Some(rid) = request_id.clone() {
+                let stored = body.to_string();
+                if let Err(e) = state
+                    .store
+                    .write_async(move |conn| {
+                        conn.execute(
+                            "UPDATE board_patch_requests SET status = 200, body = ?2 WHERE request_id = ?1",
+                            rusqlite::params![rid, stored],
+                        )?;
+                        Ok(no_write())
+                    })
+                    .await
+                {
+                    tracing::warn!(error = %e, "request-id response store failed; replay will return recovered card detail (HT-2592)");
                 }
             }
             (StatusCode::OK, Json(body)).into_response()
