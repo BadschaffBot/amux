@@ -7116,7 +7116,11 @@ async fn request_id_replay_returns_original_result_without_reapplying() {
     assert_eq!(first.0, StatusCode::OK);
     let second = send_with(&app, "PATCH", &path, Some(body), &headers).await;
     assert_eq!(second.0, first.0);
-    assert_eq!(second.2, first.2);
+    assert_eq!(second.2["replayed"], true);
+    assert_eq!(second.2["notifications_replayed"], false);
+    assert_eq!(second.1.get("x-amux-request-replayed").unwrap(), "true");
+    assert_eq!(second.2["rev"], first.2["rev"]);
+    assert_eq!(second.2["desc"], first.2["desc"]);
     let (_, _, stored) = send(&app, "GET", &path, None).await;
     assert_eq!(stored["desc"].as_str().unwrap().matches("once").count(), 1);
 }
@@ -7145,9 +7149,82 @@ async fn request_id_body_field_dedupes_and_new_id_applies_again() {
     let a = send(&app, "PATCH", &path, Some(body.clone())).await;
     let b = send(&app, "PATCH", &path, Some(body)).await;
     assert_eq!(a.0, StatusCode::OK);
-    assert_eq!(b.2, a.2);
+    assert_eq!(b.2["rev"], a.2["rev"]);
+    assert_eq!(b.2["desc"], a.2["desc"]);
     let c = send_with(&app, "PATCH", &path, Some(json!({"desc_append":"x"})), &[("x-amux-request-id", "ht-2592-other")]).await;
     assert_eq!(c.0, StatusCode::OK);
     let (_, _, stored) = send(&app, "GET", &path, None).await;
     assert_eq!(stored["desc"].as_str().unwrap().matches('x').count(), 2);
+}
+
+fn app_at(path: &std::path::Path) -> (axum::Router, std::sync::Arc<Store>) {
+    std::env::set_var("AMUX_DONE_LINK_REQUIRED", "1");
+    std::env::set_var("AMUX_DONE_EVIDENCE_REQUIRED", "1");
+    pin_approval_policy();
+    let store = std::sync::Arc::new(Store::open(path).unwrap());
+    let state = AppState {
+        store: store.clone(),
+        started: std::time::Instant::now(),
+        build_hash: "test".into(),
+        auth_token: None,
+        reconciled: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
+    };
+    (router(state), store)
+}
+
+#[tokio::test]
+async fn request_id_result_is_stored_in_the_card_write_and_survives_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("amux-restart.db");
+    let (app, store) = app_at(&db);
+    let card = create(&app, json!({"title":"request id restart", "type":"chore"})).await;
+    let path = format!("/api/board/{}", card["id"].as_str().unwrap());
+    let body = json!({"desc_append":"restart-once"});
+    let headers = [("x-amux-request-id", "ht-2592-restart")];
+    let first = send_with(&app, "PATCH", &path, Some(body.clone()), &headers).await;
+    assert_eq!(first.0, StatusCode::OK);
+    // Atomicity: the stored result exists as soon as the card write has, and
+    // it carries the commit-time card (same rev), not a reconstruction.
+    {
+        let conn = store.read().unwrap();
+        let (status, stored): (i64, String) = conn
+            .query_row(
+                "SELECT status, body FROM board_patch_requests WHERE request_id = 'ht-2592-restart'",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        let stored: Value = serde_json::from_str(&stored).unwrap();
+        assert_eq!(status, 200);
+        assert_eq!(stored["rev"], first.2["rev"]);
+        assert_eq!(stored["applied"], true);
+    }
+    drop(app);
+    drop(store);
+    // Restart: a fresh store on the same file.
+    let (app2, _store2) = app_at(&db);
+    let again = send_with(&app2, "PATCH", &path, Some(body), &headers).await;
+    assert_eq!(again.0, StatusCode::OK);
+    assert_eq!(again.2["replayed"], true);
+    assert_eq!(again.2["rev"], first.2["rev"]);
+    let (_, _, stored) = send(&app2, "GET", &path, None).await;
+    assert_eq!(stored["desc"].as_str().unwrap().matches("restart-once").count(), 1);
+}
+
+#[tokio::test]
+async fn request_id_concurrent_replays_apply_exactly_once() {
+    let (app, _dir) = app();
+    let card = create(&app, json!({"title":"request id concurrent", "type":"chore"})).await;
+    let path = format!("/api/board/{}", card["id"].as_str().unwrap());
+    let body = json!({"desc_append":"race-once"});
+    let headers = [("x-amux-request-id", "ht-2592-race")];
+    let calls = (0..6).map(|_| send_with(&app, "PATCH", &path, Some(body.clone()), &headers));
+    let results = futures::future::join_all(calls).await;
+    assert!(results.iter().all(|r| r.0 == StatusCode::OK));
+    let replays = results.iter().filter(|r| r.2["replayed"] == true).count();
+    assert_eq!(replays, 5);
+    let rev = &results.iter().find(|r| r.2["replayed"] != true).unwrap().2["rev"];
+    assert!(results.iter().all(|r| &r.2["rev"] == rev));
+    let (_, _, stored) = send(&app, "GET", &path, None).await;
+    assert_eq!(stored["desc"].as_str().unwrap().matches("race-once").count(), 1);
 }

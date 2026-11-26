@@ -9135,9 +9135,9 @@ mod progress_notify_dedupe_tests {
 
 enum PatchOut {
     NotFound,
-    /// HT-2592: a known request id. `body` is the stored response, or None when
-    /// the process died between the card write and the response store.
-    Replay { status: u16, body: Option<Value>, card: Box<Value> },
+    /// HT-2592: a known request id. `body` is the commit-time response stored in
+    /// the same transaction as the card write; it is never reconstructed.
+    Replay { status: u16, body: Value },
     /// Any pre-write refusal (400/409) with its exact body.
     Refused(StatusCode, Value),
     /// Invariant 37: nothing changed; `rev` unmoved.
@@ -9874,12 +9874,12 @@ pub async fn patch_item(
                         request_id TEXT PRIMARY KEY,
                         card_id TEXT NOT NULL,
                         payload_hash TEXT NOT NULL,
-                        status INTEGER,
-                        body TEXT,
+                        status INTEGER NOT NULL,
+                        body TEXT NOT NULL,
                         created_at INTEGER NOT NULL DEFAULT (strftime('%s','now'))
                     )",
                 )?;
-                let known: Option<(String, String, Option<i64>, Option<String>)> = conn
+                let known: Option<(String, String, i64, String)> = conn
                     .query_row(
                         "SELECT card_id, payload_hash, status, body FROM board_patch_requests WHERE request_id = ?1",
                         [rid],
@@ -9901,13 +9901,14 @@ pub async fn patch_item(
                             no_write(),
                         );
                     }
-                    let body = stored.and_then(|t| serde_json::from_str::<Value>(&t).ok());
+                    let body = serde_json::from_str::<Value>(&stored).map_err(|e| {
+                        rusqlite::Error::ToSqlConversionFailure(Box::new(e))
+                    })?;
                     return finish(
                         &slot_w,
                         PatchOut::Replay {
-                            status: status.unwrap_or(200) as u16,
+                            status: status as u16,
                             body,
-                            card: Box::new(detail_body(&row)),
                         },
                         no_write(),
                     );
@@ -13370,10 +13371,27 @@ pub async fn patch_item(
                     "board note appended to an ARCHIVED card — write succeeded, nobody will see it"
                 );
             }
+            // HT-2592: the result is stored in THIS transaction, so the card
+            // write and its request-id row commit together or not at all. What
+            // is stored is the commit-time result: the card as written plus the
+            // fields known here. Post-commit facts (global_rev, owner/reviewer
+            // notification outcomes, callback dispatch) are not known yet and
+            // are never replayed; a replay must not notify again.
             if let Some(rid) = rid_w.as_deref() {
+                let mut stored = body.clone();
+                stored["applied"] = json!(true);
+                if !advisories.is_empty() {
+                    stored["advisories"] = json!(advisories);
+                }
+                if !diverted.is_empty() {
+                    stored["diverted_fields"] = json!(diverted);
+                }
+                if !ignored.is_empty() {
+                    stored["ignored_fields"] = json!(ignored);
+                }
                 conn.execute(
-                    "INSERT INTO board_patch_requests (request_id, card_id, payload_hash) VALUES (?1, ?2, ?3)",
-                    rusqlite::params![rid, id_w, hash_w],
+                    "INSERT INTO board_patch_requests (request_id, card_id, payload_hash, status, body) VALUES (?1, ?2, ?3, 200, ?4)",
+                    rusqlite::params![rid, id_w, hash_w, stored.to_string()],
                 )?;
             }
             finish(
@@ -13431,14 +13449,9 @@ pub async fn patch_item(
     match outcome {
         None => internal("patch produced no outcome"),
         Some(PatchOut::NotFound) => not_found(&id),
-        Some(PatchOut::Replay { status, body, card }) => {
-            let body = body.unwrap_or_else(|| {
-                // Crash window: card write committed, response never stored.
-                let mut b = *card;
-                b["applied"] = json!(true);
-                b["recovered"] = json!(true);
-                b
-            });
+        Some(PatchOut::Replay { status, mut body }) => {
+            body["replayed"] = json!(true);
+            body["notifications_replayed"] = json!(false);
             let mut res = (
                 StatusCode::from_u16(status).unwrap_or(StatusCode::OK),
                 Json(body),
@@ -13802,22 +13815,6 @@ pub async fn patch_item(
                         let _ = crate::runtime_jobs::board_drive::drive_session(&st, &session).await;
                         crate::api::session_verbs::steer_deliver_for_session(&st, &session).await;
                     });
-                }
-            }
-            if let Some(rid) = request_id.clone() {
-                let stored = body.to_string();
-                if let Err(e) = state
-                    .store
-                    .write_async(move |conn| {
-                        conn.execute(
-                            "UPDATE board_patch_requests SET status = 200, body = ?2 WHERE request_id = ?1",
-                            rusqlite::params![rid, stored],
-                        )?;
-                        Ok(no_write())
-                    })
-                    .await
-                {
-                    tracing::warn!(error = %e, "request-id response store failed; replay will return recovered card detail (HT-2592)");
                 }
             }
             (StatusCode::OK, Json(body)).into_response()
