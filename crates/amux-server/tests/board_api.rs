@@ -7119,6 +7119,15 @@ async fn request_id_replay_returns_original_result_without_reapplying() {
     assert_eq!(second.2["replayed"], true);
     assert_eq!(second.2["notifications_replayed"], false);
     assert_eq!(second.1.get("x-amux-request-replayed").unwrap(), "true");
+    // Exact replay of the stored commit-time result: every field the replay
+    // carries (but the two replay markers) equals the first response.
+    let replay = second.2.as_object().unwrap();
+    for (k, v) in replay {
+        if k == "replayed" || k == "notifications_replayed" {
+            continue;
+        }
+        assert_eq!(Some(v), first.2.get(k), "replayed field {k} differs");
+    }
     assert_eq!(second.2["rev"], first.2["rev"]);
     assert_eq!(second.2["desc"], first.2["desc"]);
     let (_, _, stored) = send(&app, "GET", &path, None).await;
