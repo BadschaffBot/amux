@@ -13817,6 +13817,24 @@ pub async fn patch_item(
                     });
                 }
             }
+            // HT-2592: replace the commit-time row with the complete response
+            // (global_rev, notification and callback outcomes). The row already
+            // exists from the card transaction, so a crash before this update
+            // still dedupes (never double-applies); it just replays the
+            // commit-time subset.
+            if let Some(rid) = request_id.clone() {
+                let full = body.to_string();
+                let _ = state
+                    .store
+                    .write_async(move |conn| {
+                        conn.execute(
+                            "UPDATE board_patch_requests SET body = ?1 WHERE request_id = ?2",
+                            rusqlite::params![full, rid],
+                        )?;
+                        Ok(no_write())
+                    })
+                    .await;
+            }
             (StatusCode::OK, Json(body)).into_response()
         }
     }
