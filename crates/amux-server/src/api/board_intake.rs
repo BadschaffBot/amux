@@ -1096,6 +1096,25 @@ mod structured_skip_tests {
     use serde_json::json;
     use std::cell::Cell;
 
+    #[tokio::test]
+    async fn epic_child_is_created_even_when_comparison_would_fold_it() {
+        let fold = || async {
+            let mut plan = Plan::create("similar epic", vec![], 0, true);
+            plan.decision.action = "append".into();
+            plan.decision.task_id = Some("CW-2059".into());
+            plan
+        };
+        let bare = json!({"title": "child work"});
+        let control = plan_create(bare.as_object().unwrap(), "code", fold).await;
+        assert_eq!(control.decision.action, "append");
+        assert_eq!(control.decision.task_id.as_deref(), Some("CW-2059"));
+
+        let child = json!({"title": "child work", "epic": "CW-2059"});
+        let plan = plan_create(child.as_object().unwrap(), "code", fold).await;
+        assert_eq!(plan.decision.action, "create");
+        assert_eq!(plan.decision.task_id, None);
+    }
+
     /// AMUX-4846. Every key the create response advertises as avoiding the
     /// classifier must actually avoid it.
     ///
