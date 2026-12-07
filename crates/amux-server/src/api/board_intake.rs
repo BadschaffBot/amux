@@ -175,7 +175,7 @@ impl Plan {
 /// this path and made no model call; the 222 that did have a p50 of 3322ms.
 /// So this list is what separates a create that returns immediately from one
 /// that waits about three seconds.
-pub(crate) const STRUCTURED_KEYS: [&str; 15] = [
+pub(crate) const STRUCTURED_KEYS: [&str; 16] = [
     "depends_on",
     "gate",
     "callback",
@@ -191,6 +191,7 @@ pub(crate) const STRUCTURED_KEYS: [&str; 15] = [
     "request_to",
     "next_action",
     "acceptance_criteria",
+    "epic",
 ];
 
 /// Explicit graph/gate metadata already determines that a new record is needed.
@@ -1095,6 +1096,25 @@ mod structured_skip_tests {
     use serde_json::json;
     use std::cell::Cell;
 
+    #[tokio::test]
+    async fn epic_child_is_created_even_when_comparison_would_fold_it() {
+        let fold = || async {
+            let mut plan = Plan::create("similar epic", vec![], 0, true);
+            plan.decision.action = "append".into();
+            plan.decision.task_id = Some("CW-2059".into());
+            plan
+        };
+        let bare = json!({"title": "child work"});
+        let control = plan_create(bare.as_object().unwrap(), "code", fold).await;
+        assert_eq!(control.decision.action, "append");
+        assert_eq!(control.decision.task_id.as_deref(), Some("CW-2059"));
+
+        let child = json!({"title": "child work", "epic": "CW-2059"});
+        let plan = plan_create(child.as_object().unwrap(), "code", fold).await;
+        assert_eq!(plan.decision.action, "create");
+        assert_eq!(plan.decision.task_id, None);
+    }
+
     /// AMUX-4846. Every key the create response advertises as avoiding the
     /// classifier must actually avoid it.
     ///
@@ -1126,6 +1146,7 @@ mod structured_skip_tests {
             "acceptance_criteria",
             "depends_on",
             "request_to",
+            "epic",
         ] {
             assert!(
                 STRUCTURED_KEYS.contains(&required),
