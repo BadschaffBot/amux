@@ -7225,11 +7225,58 @@ async fn request_id_concurrent_replays_apply_exactly_once() {
     let headers = [("x-amux-request-id", "ht-2592-race")];
     let calls = (0..6).map(|_| send_with(&app, "PATCH", &path, Some(body.clone()), &headers));
     let results = futures::future::join_all(calls).await;
-    assert!(results.iter().all(|r| r.0 == StatusCode::OK));
-    let replays = results.iter().filter(|r| r.2["replayed"] == true).count();
-    assert_eq!(replays, 5);
-    let rev = &results.iter().find(|r| r.2["replayed"] != true).unwrap().2["rev"];
-    assert!(results.iter().all(|r| &r.2["rev"] == rev));
+    // A replay racing the first attempt gets either the sealed full result or
+    // a retryable 409; never a partial body.
+    let first = results.iter().find(|r| r.0 == StatusCode::OK && r.2["replayed"] != true).unwrap();
+    for r in &results {
+        if r.0 == StatusCode::CONFLICT {
+            assert_eq!(r.2["code"], "request_in_progress");
+        } else {
+            assert_eq!(r.0, StatusCode::OK);
+            assert_eq!(r.2["rev"], first.2["rev"]);
+            assert_eq!(r.2["global_rev"], first.2["global_rev"]);
+        }
+    }
+    assert_eq!(results.iter().filter(|r| r.2["replayed"] != true && r.0 == StatusCode::OK).count(), 1);
     let (_, _, stored) = send(&app, "GET", &path, None).await;
     assert_eq!(stored["desc"].as_str().unwrap().matches("race-once").count(), 1);
+}
+
+#[tokio::test]
+async fn request_id_pending_row_is_never_replayed_as_a_complete_result() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("amux-pending.db");
+    let (app, store) = app_at(&db);
+    let card = create(&app, json!({"title":"request id pending", "type":"chore"})).await;
+    let path = format!("/api/board/{}", card["id"].as_str().unwrap());
+    let body = json!({"desc_append":"pending-once"});
+    let headers = [("x-amux-request-id", "ht-2592-pending")];
+    let first = send_with(&app, "PATCH", &path, Some(body.clone()), &headers).await;
+    assert_eq!(first.0, StatusCode::OK);
+    assert!(first.2.get("global_rev").is_some());
+    // Sealed row: status 200 and the stored body is the full first response.
+    let sealed = |store: &std::sync::Arc<Store>| -> (i64, Value) {
+        let (st, b): (i64, String) = store
+            .read()
+            .unwrap()
+            .query_row("SELECT status, body FROM board_patch_requests WHERE request_id = 'ht-2592-pending'", [], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap();
+        (st, serde_json::from_str(&b).unwrap())
+    };
+    let (st, stored) = sealed(&store);
+    assert_eq!(st, 200);
+    assert_eq!(stored["global_rev"], first.2["global_rev"]);
+    // Simulate the first request being mid-flight (committed, not sealed).
+    store.write(|c| { c.execute("UPDATE board_patch_requests SET status = 102, created_at = strftime('%s','now')", [])?; Ok(amux_server::db::WriteOutcome { applied: false, events: Vec::new() }) }).unwrap();
+    let live = send_with(&app, "PATCH", &path, Some(body.clone()), &headers).await;
+    assert_eq!(live.0, StatusCode::CONFLICT);
+    assert_eq!(live.2["code"], "request_in_progress");
+    // Simulate a crash after commit: old pending row.
+    store.write(|c| { c.execute("UPDATE board_patch_requests SET created_at = created_at - 3600", [])?; Ok(amux_server::db::WriteOutcome { applied: false, events: Vec::new() }) }).unwrap();
+    let crashed = send_with(&app, "PATCH", &path, Some(body), &headers).await;
+    assert_eq!(crashed.0, StatusCode::OK);
+    assert_eq!(crashed.2["replayed"], true);
+    assert_eq!(crashed.2["result_complete"], false);
+    let (_, _, card_now) = send(&app, "GET", &path, None).await;
+    assert_eq!(card_now["desc"].as_str().unwrap().matches("pending-once").count(), 1);
 }

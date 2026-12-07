@@ -1988,6 +1988,11 @@ fn not_found(id: &str) -> Response {
     )
 }
 
+/// HT-2592: stored status of a request-id row whose card write committed but
+/// whose full response (global_rev, notify outcomes) is not yet sealed.
+const REQ_PENDING: i64 = 102;
+const REQ_PENDING_GRACE_SECS: i64 = 30;
+
 fn no_write() -> WriteOutcome {
     WriteOutcome {
         applied: false,
@@ -9879,14 +9884,14 @@ pub async fn patch_item(
                         created_at INTEGER NOT NULL DEFAULT (strftime('%s','now'))
                     )",
                 )?;
-                let known: Option<(String, String, i64, String)> = conn
+                let known: Option<(String, String, i64, String, i64)> = conn
                     .query_row(
-                        "SELECT card_id, payload_hash, status, body FROM board_patch_requests WHERE request_id = ?1",
+                        "SELECT card_id, payload_hash, status, body, CAST(strftime('%s','now') AS INTEGER) - created_at FROM board_patch_requests WHERE request_id = ?1",
                         [rid],
-                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
                     )
                     .optional()?;
-                if let Some((card, hash, status, stored)) = known {
+                if let Some((card, hash, status, stored, age)) = known {
                     if card != id_w || hash != hash_w {
                         return finish(
                             &slot_w,
@@ -9901,9 +9906,36 @@ pub async fn patch_item(
                             no_write(),
                         );
                     }
-                    let body = serde_json::from_str::<Value>(&stored).map_err(|e| {
+                    let mut body = serde_json::from_str::<Value>(&stored).map_err(|e| {
                         rusqlite::Error::ToSqlConversionFailure(Box::new(e))
                     })?;
+                    // HT-2592: status 102 = mutation committed, full result not
+                    // yet sealed. A live first request is still assembling it,
+                    // so a concurrent replay must not see a partial body: 409
+                    // retryable. An old pending row means the first request
+                    // died after commit; its post-commit outcomes are unknowable,
+                    // so the replay says so explicitly instead of passing a
+                    // partial body off as complete.
+                    let status = if status == REQ_PENDING {
+                        if age < REQ_PENDING_GRACE_SECS {
+                            return finish(
+                                &slot_w,
+                                PatchOut::Refused(
+                                    StatusCode::CONFLICT,
+                                    json!({
+                                        "error": "request in progress",
+                                        "code": "request_in_progress",
+                                        "how": "the first attempt with this request id is still completing; retry shortly",
+                                    }),
+                                ),
+                                no_write(),
+                            );
+                        }
+                        body["result_complete"] = json!(false);
+                        200
+                    } else {
+                        status
+                    };
                     return finish(
                         &slot_w,
                         PatchOut::Replay {
@@ -13390,8 +13422,8 @@ pub async fn patch_item(
                     stored["ignored_fields"] = json!(ignored);
                 }
                 conn.execute(
-                    "INSERT INTO board_patch_requests (request_id, card_id, payload_hash, status, body) VALUES (?1, ?2, ?3, 200, ?4)",
-                    rusqlite::params![rid, id_w, hash_w, stored.to_string()],
+                    "INSERT INTO board_patch_requests (request_id, card_id, payload_hash, status, body) VALUES (?1, ?2, ?3, ?5, ?4)",
+                    rusqlite::params![rid, id_w, hash_w, stored.to_string(), REQ_PENDING],
                 )?;
             }
             finish(
@@ -13828,7 +13860,7 @@ pub async fn patch_item(
                     .store
                     .write_async(move |conn| {
                         conn.execute(
-                            "UPDATE board_patch_requests SET body = ?1 WHERE request_id = ?2",
+                            "UPDATE board_patch_requests SET body = ?1, status = 200 WHERE request_id = ?2",
                             rusqlite::params![full, rid],
                         )?;
                         Ok(no_write())
