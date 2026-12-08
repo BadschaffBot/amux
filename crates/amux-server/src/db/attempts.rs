@@ -161,11 +161,53 @@ pub fn record_lease_change(
             |r| r.get(0),
         )?;
         conn.execute(
-            "INSERT INTO task_attempts (card, attempt, worker, generation, started_at) VALUES (?1,?2,?3,?4,?5)",
-            params![card, next, worker, generation, now],
+            "INSERT INTO task_attempts (card, attempt, worker, generation, started_at, card_version) VALUES (?1,?2,?3,?4,?5,?6)",
+            params![card, next, worker, generation, now, card_version(conn, card)],
         )?;
     }
     Ok(())
+}
+
+/// Version of what a worker is asked to do: sha256 (64 hex) over title, desc and
+/// next_action. A revised card gets a new version; progress logs do not change it.
+/// None when the card cannot be read (the receipt is then "uncertain").
+pub fn card_version(conn: &Connection, card: &str) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    let row = crate::db::board_store::get_issue(conn, card).ok().flatten()?;
+    let mut h = Sha256::new();
+    for part in [row.title.as_str(), row.desc.as_str(), row.next_action.as_deref().unwrap_or("")] {
+        h.update((part.len() as u64).to_le_bytes());
+        h.update(part.as_bytes());
+    }
+    Some(hex::encode(h.finalize()))
+}
+
+/// Closed attempts of one card as admission receipts. Running attempts are not
+/// receipts yet. Attempts recorded before migration 0200 have no version, cannot
+/// be bound to any card version, and are not receipts (they were never gated).
+/// A missing table reads as no receipts.
+pub fn receipts_for_card(
+    conn: &Connection,
+    card: &str,
+) -> rusqlite::Result<Vec<crate::runtime_jobs::pickup_admission::Receipt>> {
+    let q = || -> rusqlite::Result<Vec<_>> {
+        let mut st = conn.prepare(
+            "SELECT attempt, card_version, outcome FROM task_attempts \
+             WHERE card = ?1 AND ended_at IS NOT NULL AND card_version IS NOT NULL ORDER BY attempt ASC",
+        )?;
+        let rows = st.query_map([card], |r| {
+            Ok(crate::runtime_jobs::pickup_admission::Receipt {
+                run_id: Some(format!("attempt-{}", r.get::<_, i64>(0)?)),
+                version: r.get(1)?,
+                outcome: r.get::<_, Option<String>>(2)?.unwrap_or_default(),
+            })
+        })?;
+        rows.collect()
+    };
+    match q() {
+        Err(e) if missing_table(&e) => Ok(Vec::new()),
+        other => other,
+    }
 }
 
 /// Every attempt on one card, oldest first.

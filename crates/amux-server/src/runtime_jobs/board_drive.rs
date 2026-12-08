@@ -4702,6 +4702,7 @@ pub fn select_pickup_with(
     // lane forever — 81 clean todos sat behind refusable heads when measured.
     let mut shells: Vec<(String, String)> = Vec::new();
     let mut skipped: Vec<String> = Vec::new();
+    let mut admission_refused: Vec<&'static str> = Vec::new();
     for id in &ids {
         let Ok(Some(row)) = bs::get_issue(conn, id) else {
             continue;
@@ -4761,6 +4762,26 @@ pub fn select_pickup_with(
             ));
             continue;
         }
+        // CW-2983c: version-bound failure admission. Candidates here are todo
+        // cards, i.e. Execution; review and recovery routes never reach this
+        // loop and `admit` admits them regardless. A card that failed twice at
+        // this exact version is refused; a revised card starts a fresh count.
+        // An unreadable history fails closed (`admit` holds on it).
+        let receipts = crate::db::attempts::receipts_for_card(conn, id).unwrap_or_else(|_| {
+            vec![super::pickup_admission::Receipt {
+                run_id: None,
+                version: None,
+                outcome: "failed".into(),
+            }]
+        });
+        let version = crate::db::attempts::card_version(conn, id).unwrap_or_default();
+        if let super::pickup_admission::Admission::Refuse { reason } =
+            super::pickup_admission::admit(&receipts, &version, super::pickup_admission::Route::Execution)
+        {
+            skipped.push(format!("{id} refused by pickup admission ({reason})"));
+            admission_refused.push(reason);
+            continue;
+        }
         let prompt = pickup_prompt(conn, session, &row);
         return Pickup::Claim {
             card: id.clone(),
@@ -4801,6 +4822,14 @@ pub fn select_pickup_with(
     if let Some(pickup) = backlog_drain_pickup(conn, session, now, skipped.len(), continuation_gate)
     {
         return pickup;
+    }
+    if let Some(reason) = admission_refused.first().copied() {
+        if admission_refused.len() == skipped.len() {
+            return Pickup::None {
+                reason,
+                detail: skipped.join("; "),
+            };
+        }
     }
     Pickup::None {
         reason: "all-candidates-refused",
@@ -14367,6 +14396,73 @@ mod tests {
             Pickup::Claim { card, .. } => Some(card),
             _ => None,
         }
+    }
+
+    // CW-2983c: admission wiring.
+    fn admission_card(conn: &Connection) {
+        conn.execute(
+            "INSERT INTO issues (id,title,desc,status,session,created,updated,owner_type,type) \
+             VALUES ('ADM-1','t','SCOPE: real work','todo','lane',1000000,1000000,'agent','code')",
+            [],
+        )
+        .unwrap();
+    }
+
+    fn add_attempt(conn: &Connection, n: i64, version: Option<&str>, outcome: &str) {
+        conn.execute(
+            "INSERT INTO task_attempts (card,attempt,worker,generation,started_at,ended_at,outcome,card_version) \
+             VALUES ('ADM-1',?1,'lane',1,1,2,?2,?3)",
+            rusqlite::params![n, outcome, version],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn admission_one_failure_still_claims_two_same_version_failures_refuse() {
+        let conn = board_db();
+        admission_card(&conn);
+        let v = crate::db::attempts::card_version(&conn, "ADM-1").unwrap();
+        add_attempt(&conn, 1, Some(&v), "abandoned");
+        assert_eq!(claimed(&select_pickup_with(&conn, "lane", 1_000_000.0, false)), Some("ADM-1"));
+        add_attempt(&conn, 2, Some(&v), "failed");
+        match select_pickup_with(&conn, "lane", 1_000_000.0, false) {
+            Pickup::None { reason, .. } => assert_eq!(reason, "failed-twice-same-version"),
+            other => panic!("expected refusal, got {:?}", claimed(&other)),
+        }
+    }
+
+    #[test]
+    fn admission_revised_card_starts_a_fresh_count() {
+        let conn = board_db();
+        admission_card(&conn);
+        let v = crate::db::attempts::card_version(&conn, "ADM-1").unwrap();
+        add_attempt(&conn, 1, Some(&v), "failed");
+        add_attempt(&conn, 2, Some(&v), "failed");
+        conn.execute("UPDATE issues SET desc='SCOPE: revised' WHERE id='ADM-1'", []).unwrap();
+        assert_eq!(claimed(&select_pickup_with(&conn, "lane", 1_000_000.0, false)), Some("ADM-1"));
+    }
+
+    #[test]
+    fn admission_ready_outcomes_and_legacy_unversioned_attempts_do_not_count() {
+        let conn = board_db();
+        admission_card(&conn);
+        let v = crate::db::attempts::card_version(&conn, "ADM-1").unwrap();
+        add_attempt(&conn, 1, Some(&v), "review");
+        add_attempt(&conn, 2, Some(&v), "done");
+        add_attempt(&conn, 3, None, "abandoned");
+        add_attempt(&conn, 4, None, "abandoned");
+        assert_eq!(claimed(&select_pickup_with(&conn, "lane", 1_000_000.0, false)), Some("ADM-1"));
+    }
+
+    #[test]
+    fn admission_review_and_recovery_routes_bypass_the_gate() {
+        use crate::runtime_jobs::pickup_admission::{admit, Admission, Receipt, Route};
+        let v = "a".repeat(64);
+        let rs: Vec<Receipt> = (0..3)
+            .map(|i| Receipt { run_id: Some(format!("r{i}")), version: Some(v.clone()), outcome: "failed".into() })
+            .collect();
+        assert_eq!(admit(&rs, &v, Route::Review), Admission::Admit);
+        assert_eq!(admit(&rs, &v, Route::Recovery), Admission::Admit);
     }
 
     // prose_dependency was removed (KISS simplification): cards with prose
