@@ -169,7 +169,8 @@ pub fn record_lease_change(
 }
 
 /// Version of what a worker is asked to do: sha256 (64 hex) over title, desc and
-/// next_action. A revised card gets a new version; progress logs do not change it.
+/// next_action. A revised card gets a new version. Progress notes append to desc, so the
+/// PATCH path calls `rebase_card_version` to keep receipts valid across them.
 /// None when the card cannot be read (the receipt is then "uncertain").
 pub fn card_version(conn: &Connection, card: &str) -> Option<String> {
     use sha2::{Digest, Sha256};
@@ -180,6 +181,20 @@ pub fn card_version(conn: &Connection, card: &str) -> Option<String> {
         h.update(part.as_bytes());
     }
     Some(hex::encode(h.finalize()))
+}
+
+/// A progress note appends to desc, which changes `card_version`. Receipts of
+/// the unchanged spec must keep matching, so move them from `old` to the
+/// card's current version. Best effort: a missing table or card is a no-op.
+pub fn rebase_card_version(conn: &Connection, card: &str, old: &str) {
+    if let Some(new) = card_version(conn, card) {
+        if new != old {
+            let _ = conn.execute(
+                "UPDATE task_attempts SET card_version = ?1 WHERE card = ?2 AND card_version = ?3",
+                params![new, card, old],
+            );
+        }
+    }
 }
 
 /// Closed attempts of one card as admission receipts. Running attempts are not
