@@ -15217,7 +15217,17 @@ pub async fn patch_item(
                 next.version = row.version + 1;
             }
             next.updated = now_secs();
+            // A progress note is not a revision: carry the admission receipts of
+            // the unchanged card spec over to the post-append version.
+            let ver_before = (appended_full.is_some()
+                && row.title == next.title
+                && row.next_action == next.next_action)
+                .then(|| crate::db::attempts::card_version(conn, &next.id))
+                .flatten();
             bs::save_patched(conn, &mut next)?;
+            if let Some(old_v) = ver_before {
+                crate::db::attempts::rebase_card_version(conn, &next.id, &old_v);
+            }
             // RR-0052 Invariant 1: the PATCH door is the other lease choke point.
             // After the save, so a refusal above can never leave an attempt behind.
             crate::db::attempts::record_lease_change(

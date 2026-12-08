@@ -14494,6 +14494,21 @@ mod tests {
     }
 
     #[test]
+    fn admission_progress_note_keeps_receipts_valid() {
+        let conn = board_db();
+        admission_card(&conn);
+        let v = crate::db::attempts::card_version(&conn, "ADM-1").unwrap();
+        add_attempt(&conn, 1, Some(&v), "failed");
+        add_attempt(&conn, 2, Some(&v), "failed");
+        conn.execute("UPDATE issues SET desc=desc||char(10)||'progress note' WHERE id='ADM-1'", []).unwrap();
+        crate::db::attempts::rebase_card_version(&conn, "ADM-1", &v);
+        match select_pickup_with(&conn, "lane", 1_000_000.0, false) {
+            Pickup::None { reason, .. } => assert_eq!(reason, "failed-twice-same-version"),
+            other => panic!("expected refusal, got {:?}", claimed(&other)),
+        }
+    }
+
+    #[test]
     fn admission_ready_outcomes_and_legacy_unversioned_attempts_do_not_count() {
         let conn = board_db();
         admission_card(&conn);
