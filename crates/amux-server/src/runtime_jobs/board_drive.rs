@@ -14499,9 +14499,10 @@ mod tests {
         admission_card(&conn);
         let v = crate::db::attempts::card_version(&conn, "ADM-1").unwrap();
         add_attempt(&conn, 1, Some(&v), "failed");
-        add_attempt(&conn, 2, Some(&v), "failed");
         conn.execute("UPDATE issues SET desc=desc||char(10)||'progress note' WHERE id='ADM-1'", []).unwrap();
-        crate::db::attempts::rebase_card_version(&conn, "ADM-1", &v);
+        crate::db::attempts::preserve_card_version(&conn, "ADM-1", &v).unwrap();
+        assert_eq!(crate::db::attempts::card_version(&conn, "ADM-1").as_deref(), Some(v.as_str()));
+        add_attempt(&conn, 2, Some(&v), "failed");
         match select_pickup_with(&conn, "lane", 1_000_000.0, false) {
             Pickup::None { reason, .. } => assert_eq!(reason, "failed-twice-same-version"),
             other => panic!("expected refusal, got {:?}", claimed(&other)),

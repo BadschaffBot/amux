@@ -139,9 +139,8 @@ pub fn record_lease_change(
     Ok(())
 }
 
-/// Version of what a worker is asked to do: sha256 (64 hex) over title, desc and
-/// next_action. A revised card gets a new version. Progress notes append to desc, so the
-/// PATCH path calls `rebase_card_version` to keep receipts valid across them.
+/// Version of what a worker is asked to do. The content hash detects real edits;
+/// the saved version preserves the identity of a spec across progress notes.
 /// None when the card cannot be read (the receipt is then "uncertain").
 pub fn card_version(conn: &Connection, card: &str) -> Option<String> {
     use sha2::{Digest, Sha256};
@@ -151,21 +150,29 @@ pub fn card_version(conn: &Connection, card: &str) -> Option<String> {
         h.update((part.len() as u64).to_le_bytes());
         h.update(part.as_bytes());
     }
-    Some(hex::encode(h.finalize()))
+    let hash = hex::encode(h.finalize());
+    let saved = conn
+        .query_row(
+            "SELECT spec_version FROM admission_card_versions WHERE card = ?1 AND content_hash = ?2",
+            params![card, hash],
+            |r| r.get::<_, String>(0),
+        )
+        .ok();
+    Some(saved.unwrap_or(hash))
 }
 
-/// A progress note appends to desc, which changes `card_version`. Receipts of
-/// the unchanged spec must keep matching, so move them from `old` to the
-/// card's current version. Best effort: a missing table or card is a no-op.
-pub fn rebase_card_version(conn: &Connection, card: &str, old: &str) {
-    if let Some(new) = card_version(conn, card) {
-        if new != old {
-            let _ = conn.execute(
-                "UPDATE task_attempts SET card_version = ?1 WHERE card = ?2 AND card_version = ?3",
-                params![new, card, old],
-            );
-        }
+/// Called after saving an append, in the same transaction as the card write.
+/// The append's new content hash keeps the version the worker was admitted
+/// against, so progress cannot reset the same-version failure count.
+pub fn preserve_card_version(conn: &Connection, card: &str, old: &str) -> rusqlite::Result<()> {
+    conn.execute("DELETE FROM admission_card_versions WHERE card = ?1", [card])?;
+    if let Some(hash) = card_version(conn, card) {
+        conn.execute(
+            "INSERT INTO admission_card_versions (card, content_hash, spec_version) VALUES (?1, ?2, ?3)",
+            params![card, hash, old],
+        )?;
     }
+    Ok(())
 }
 
 /// Closed attempts of one card as admission receipts. Running attempts are not
