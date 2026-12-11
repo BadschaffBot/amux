@@ -1,7 +1,7 @@
 //! Execution-pickup admission against version-bound failure receipts (CW-2983a).
 //!
-//! PURE and not yet wired: nothing here reads the database or changes pickup.
-//! Wiring is CW-2983c; recording the version on receipts is CW-2983b.
+//! PURE decision logic: nothing here reads the database. Wired into
+//! `select_pickup_with` by CW-2983c; attempt rows carry the card version.
 //!
 //! This is the one CW-2983a contract; a sibling receipt-presence module was
 //! dropped so `admit` exists exactly once. A pickup with no receipts is a

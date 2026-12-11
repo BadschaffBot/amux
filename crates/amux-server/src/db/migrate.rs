@@ -909,6 +909,11 @@ const MIGRATIONS: &[Migration] = &[
         name: "0169_task_attempts_card_version",
         sql: include_str!("../../migrations/0169_task_attempts_card_version.sql"),
     },
+    Migration {
+        version: 201,
+        name: "0201_admission_card_versions",
+        sql: include_str!("../../migrations/0201_admission_card_versions.sql"),
+    },
 ];
 
 /// Migrations embedded in THIS binary that the DB has not recorded yet.

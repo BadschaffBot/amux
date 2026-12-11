@@ -14849,8 +14849,7 @@ pub async fn patch_item(
                 next.version = row.version + 1;
             }
             next.updated = now_secs();
-            // A progress note is not a revision: carry the admission receipts of
-            // the unchanged card spec over to the post-append version.
+            // A progress note is not a revision of the admitted work.
             let ver_before = (appended_full.is_some()
                 && row.title == next.title
                 && row.next_action == next.next_action)
@@ -14858,7 +14857,9 @@ pub async fn patch_item(
                 .flatten();
             bs::save_patched(conn, &mut next)?;
             if let Some(old_v) = ver_before {
-                crate::db::attempts::rebase_card_version(conn, &next.id, &old_v);
+                crate::db::attempts::preserve_card_version(conn, &next.id, &old_v)?;
+            } else if row.title != next.title || row.desc != next.desc || row.next_action != next.next_action {
+                conn.execute("DELETE FROM admission_card_versions WHERE card = ?1", [&next.id])?;
             }
             // RR-0052 Invariant 1: the PATCH door is the other lease choke point.
             // After the save, so a refusal above can never leave an attempt behind.
@@ -15960,6 +15961,33 @@ mod af701_archive_guard_tests {
             eprintln!("route {id} -> {status}: {}", String::from_utf8_lossy(&b));
         }
         status
+    }
+
+    #[tokio::test]
+    async fn admission_version_survives_progress_patch_but_not_spec_edits() {
+        let (state, store) = fixture();
+        let id = seed(&store, "lane", "todo");
+        let version = crate::db::attempts::card_version(&store.read().unwrap(), &id).unwrap();
+        for note in ["first failure", "second failure"] {
+            assert_eq!(
+                route(&state, &id, owner_headers("lane"), json!({"desc_append": note})).await,
+                StatusCode::OK
+            );
+            assert_eq!(
+                crate::db::attempts::card_version(&store.read().unwrap(), &id).as_deref(),
+                Some(version.as_str()),
+                "a progress append must not mint a fresh admission version"
+            );
+        }
+        assert_eq!(
+            route(&state, &id, owner_headers("lane"), json!({"title": "revised work"})).await,
+            StatusCode::OK
+        );
+        assert_ne!(
+            crate::db::attempts::card_version(&store.read().unwrap(), &id).as_deref(),
+            Some(version.as_str()),
+            "a spec edit must mint a fresh admission version"
+        );
     }
 
     // Ethan, 2026-09-28: "whenever we approve it needs to be saved across the harness".
