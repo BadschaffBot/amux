@@ -205,9 +205,7 @@ pub fn preserve_card_version(conn: &Connection, card: &str, old: &str) -> rusqli
 }
 
 /// Closed attempts of one card as admission receipts. Running attempts are not
-/// receipts yet. Attempts recorded before migration 0200 have no version, cannot
-/// be bound to any card version, and are not receipts (they were never gated).
-/// A missing table reads as no receipts.
+/// receipts yet. Unversioned failures remain uncertain and fail closed.
 pub fn receipts_for_card(
     conn: &Connection,
     card: &str,
@@ -215,7 +213,7 @@ pub fn receipts_for_card(
     let q = || -> rusqlite::Result<Vec<_>> {
         let mut st = conn.prepare(
             "SELECT attempt, card_version, outcome FROM task_attempts \
-             WHERE card = ?1 AND ended_at IS NOT NULL AND card_version IS NOT NULL ORDER BY attempt ASC",
+             WHERE card = ?1 AND ended_at IS NOT NULL ORDER BY attempt ASC",
         )?;
         let rows = st.query_map([card], |r| {
             Ok(crate::runtime_jobs::pickup_admission::Receipt {
@@ -226,10 +224,7 @@ pub fn receipts_for_card(
         })?;
         rows.collect()
     };
-    match q() {
-        Err(e) if missing_table(&e) => Ok(Vec::new()),
-        other => other,
-    }
+    q()
 }
 
 /// Every attempt on one card, oldest first.

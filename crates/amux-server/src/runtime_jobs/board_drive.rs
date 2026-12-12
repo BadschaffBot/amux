@@ -14459,15 +14459,15 @@ mod tests {
     }
 
     #[test]
-    fn admission_ready_outcomes_and_legacy_unversioned_attempts_do_not_count() {
+    fn admission_ready_outcomes_do_not_count_and_unversioned_failures_hold() {
         let conn = board_db();
         admission_card(&conn);
         let v = crate::db::attempts::card_version(&conn, "ADM-1").unwrap();
         add_attempt(&conn, 1, Some(&v), "review");
         add_attempt(&conn, 2, Some(&v), "done");
-        add_attempt(&conn, 3, None, "abandoned");
-        add_attempt(&conn, 4, None, "abandoned");
         assert_eq!(claimed(&select_pickup_with(&conn, "lane", 1_000_000.0, false)), Some("ADM-1"));
+        add_attempt(&conn, 3, None, "abandoned");
+        assert!(matches!(select_pickup_with(&conn, "lane", 1_000_000.0, false), Pickup::None { reason: "failure-history-uncertain", .. }));
     }
 
     #[test]
