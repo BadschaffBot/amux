@@ -183,7 +183,12 @@ async fn refuse_isolated_caller(
             return err(StatusCode::FORBIDDEN, json!({
                 "error": format!("'{name}' has every board switch off, so it has no board"),
                 "code": "board_off",
-                "how": "Keep task state in your own files. The owner can turn the board back on in the worker's Board tab.",
+                // ONE SHARED RECORD (owner, 2026-12-13; docs/design/task-handoff.md):
+                // private task files drift from the board and nobody can see a
+                // lost task, so the remedy is the explicit switch, not a ledger.
+                "how": format!("Turn your board on explicitly: PATCH /api/sessions/{name}/config {{\"board_enabled\": true, \"reason\": \"<why>\"}}. \
+                                It records only and never types into you. A peer in your reach can do the same for you with a reason, \
+                                and the owner can in the worker's Board tab."),
             }));
         }
         if !name.is_empty() && crate::api::session_verbs::session_is_isolated(&name)
@@ -1694,9 +1699,9 @@ async fn get_contract(
             "atomicity": "the root becomes an epic and all 2-50 children are created in one SQLite writer transaction; any invalid child creates zero",
             "required_per_child": ["unique title", "concrete description", "non-epic type", "p0-p3 priority", "earlier-task dependency indexes", "concrete next_action", "1-12 falsifiable acceptance_criteria"],
             "idempotency": "the normalized plan SHA-256 is durable on the root epic; an identical retry returns idempotent=true and a different retry returns 409 decomposition_plan_conflict",
-            "dependency_execution": "todo/backlog claims are refused until every dependency is resolved: runtime-changing types require verified; other types may finish at done; missing or discarded dependencies remain blocking, and a committed successor is not stranded by unrelated todo queue depth",
+            "dependency_execution": "todo/backlog claims are refused until every dependency is resolved: runtime-changing types require verified; other types may finish at done; missing or discarded dependencies remain blocking, an archived dependency holds a claim but not review or done (listed as dependency_archived with the write that drops it), and a committed successor is not stranded by unrelated todo queue depth",
             "graph": "GET /api/graph/board: versioned snapshot of tasks, workers, artifacts and recorded messages, typed provenance, cycle/missing-reference verification, and deterministic prerequisite-first layers. GET /api/graph/board/verify or amux board graph --check: lightweight structural preflight using the same verifier, without task prose. Structural order is not a workflow readiness or artifact-existence claim. Mutate through board/decompose/artifacts APIs; periodic board.graph_integrity detects legacy corruption.",
-            "completion": "when every required child and linked canonical outcome meets the dependency completion gate (verified for runtime changes; done for other types), board-drive closes the root epic; discarded and quarantined required outcomes do not count as success",
+            "completion": "when every required child and linked canonical outcome meets the dependency completion gate (verified for runtime changes; done for other types), board-drive closes the root epic; discarded and quarantined required outcomes do not count as success, and archived required outcomes are retired and do not hold the root",
         },
         // AMUX-2933 (ts-gke). The list filters WORK and were documented
         // NOWHERE — "discoverable only by guessing", and the cap was worse than
@@ -1758,6 +1763,12 @@ async fn get_contract(
                         this view (archived, deleted, out of scope). x-amux-ids-asked says the \
                         filter ran. The dashboard's change feed patches changed cards with it \
                         in one read instead of one GET per card",
+                "match": "words = cards whose id, title or desc contain every word, \
+                          case-insensitive, over all cards (no terminal cap). x-amux-match and \
+                          x-amux-match-considered say it ran (AF-1789)",
+                "q": "alias of match",
+                "query": "alias of match",
+                "search": "alias of match",
             },
             // NOT a filter — descriptive metadata about what `slim` DROPS, so it
             // lives outside `filters`. It sat inside `filters` from 64a9cb7d until
@@ -13524,10 +13535,10 @@ pub async fn patch_item(
                             // message explaining a refusal and the rule
                             // producing it now read the SAME row, so they cannot
                             // describe different cards.
-                            let dep_state: Option<(String, String)> = match conn.query_row(
-                                "SELECT status, COALESCE(type, '') FROM issues WHERE id=?1 AND deleted IS NULL",
+                            let dep_state: Option<(String, String, bool)> = match conn.query_row(
+                                "SELECT status, COALESCE(type, ''), COALESCE(archived, 0) != 0 FROM issues WHERE id=?1 AND deleted IS NULL",
                                 [dep],
-                                |r| Ok((r.get(0)?, r.get(1)?)),
+                                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                             ) {
                                 Ok(v) => Some(v),
                                 Err(rusqlite::Error::QueryReturnedNoRows) => None,
@@ -13540,7 +13551,44 @@ pub async fn patch_item(
                                     "card": dep,
                                     "fix": format!("{dep} names no card; remove it from depends_on with a reason"),
                                 })),
-                                Some((status, item_type)) if !bs::dependency_is_resolved(&status, &item_type) => {
+                                // RETIRED, not unfinished (AF-1686, GitHub #510).
+                                // An archived card is immutable and never
+                                // dispatched, so nobody can finish it: holding
+                                // review/done on it strands the dependent the
+                                // way a missing card would, and an epic whose
+                                // remaining children were archived as obsolete
+                                // could not close without a hand edit. It is
+                                // listed and releases completion. A claim
+                                // (doing) still waits, because archiving is
+                                // reversible and an unproduced input stays
+                                // unproduced; the fix names the write that
+                                // drops it.
+                                Some((status, item_type, true)) if !bs::dependency_is_resolved(&status, &item_type) => {
+                                    let remaining: Vec<&String> =
+                                        next.depends_on.iter().filter(|d| *d != dep).collect();
+                                    let holds = target == TaskStatus::Doing;
+                                    tracing::info!(
+                                        target: "amux::board", card = %next.id, dependency = %dep,
+                                        to = %target_raw, measured = true, n_considered = next.depends_on.len(),
+                                        verdict = if holds { "archived_dependency_holds_claim" } else { "archived_dependency_released" },
+                                        "board: acceptance preflight weighed an archived dependency"
+                                    );
+                                    missing.push(json!({
+                                        "check": "dependency_archived",
+                                        "blocking": holds,
+                                        "card": dep,
+                                        "status": status,
+                                        "fix": format!(
+                                            "{dep} is archived, so it no longer holds review or done. Drop it from {}'s dependencies: \
+                                             curl -sk -X PATCH -H 'Content-Type: application/json' -H \"X-Amux-Session: $AMUX_SESSION\" \
+                                             -d '{}' \"$(amux url)/api/board/{}\"",
+                                            next.id,
+                                            json!({"depends_on": remaining}),
+                                            next.id
+                                        ),
+                                    }));
+                                }
+                                Some((status, item_type, _)) if !bs::dependency_is_resolved(&status, &item_type) => {
                                     // NAMED, not hardcoded. This parenthetical
                                     // read "code-type work completes at
                                     // verified" for every dependency, including

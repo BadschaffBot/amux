@@ -152,6 +152,20 @@ pub struct DictateQuery {
     dur_ms: Option<String>,
     #[serde(default)]
     mime: Option<String>,
+    /// The device's id for this clip (app.js outbox id): a resend of a clip
+    /// already saved returns the saved row instead of a second one.
+    #[serde(default)]
+    clip: Option<String>,
+}
+
+/// A clip id as stored: letters, digits, `-` and `_`, at most 64. Anything
+/// else is no id, so the take is transcribed as before.
+fn clip_id(raw: Option<&str>) -> String {
+    let c = raw.unwrap_or("").trim();
+    if c.len() > 64 || !c.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_') {
+        return String::new();
+    }
+    c.to_string()
 }
 
 /// Native transcription (audio -> text), ported from py:72079-72145.
@@ -299,6 +313,34 @@ pub async fn dictate(
         .or_else(|| b64_decode_lenient(&b64).ok())
         .filter(|a| !a.is_empty());
     let t0 = std::time::Instant::now();
+    // A clip this server already saved: the answer that was lost on the way
+    // back, not a second transcription and a second row.
+    let clip = clip_id(q.clip.as_deref());
+    if !clip.is_empty() {
+        let store = state.store.clone();
+        let c = clip.clone();
+        let saved = tokio::task::spawn_blocking(move || -> anyhow::Result<Option<(i64, String, i64)>> {
+            let conn = store.read()?;
+            let row = conn.query_row(
+                "SELECT id, text, words FROM dictation_history WHERE clip = ?1",
+                rusqlite::params![c],
+                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?)),
+            );
+            match row {
+                Ok(v) => Ok(Some(v)),
+                Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+                Err(e) => Err(e.into()),
+            }
+        })
+        .await;
+        if let Ok(Ok(Some((id, text, words)))) = saved {
+            tracing::info!(clip = %clip, id, session = %session, measured = true, n_considered = 1,
+                verdict = "dictation_clip_replayed",
+                "[dictation] a clip already transcribed was sent again; returned the saved take");
+            return Json(json!({ "id": id, "text": text, "words": words, "engine": "replayed", "secs": 0.0, "replayed": true }))
+                .into_response();
+        }
+    }
     let mut text = String::new();
     let mut werr = String::new();
     let mut engine = "";
@@ -507,15 +549,15 @@ pub async fn dictate(
     let words = text.split_whitespace().count() as i64;
     let ts = chrono::Utc::now().timestamp_millis();
     let slot: Arc<Mutex<Option<i64>>> = Arc::new(Mutex::new(None));
-    let (slot_w, text_w, session_w) = (slot.clone(), text.clone(), session.clone());
+    let (slot_w, text_w, session_w, clip_w) = (slot.clone(), text.clone(), session.clone(), clip.clone());
     let raw_w = raw_text.unwrap_or_else(|| text.clone());
     let write = state
         .store
         .write_async(move |conn| {
             conn.execute(
-                "INSERT INTO dictation_history (session, ts, text, raw_text, words, dur_ms) \
-                 VALUES (?1,?2,?3,?4,?5,?6)",
-                rusqlite::params![session_w, ts, text_w, raw_w, words, dur_ms],
+                "INSERT INTO dictation_history (session, ts, text, raw_text, words, dur_ms, clip) \
+                 VALUES (?1,?2,?3,?4,?5,?6,?7)",
+                rusqlite::params![session_w, ts, text_w, raw_w, words, dur_ms, clip_w],
             )?;
             let id = conn.last_insert_rowid();
             *slot_w.lock().expect("slot") = Some(id);
@@ -928,6 +970,92 @@ pub async fn list_dict(State(state): State<AppState>) -> Response {
 }
 
 /// Insert outcome carried out of the write closure.
+enum LearnJudgement {
+    Added,
+    Refused(String),
+}
+
+fn learn_judge_timeout_s() -> u64 {
+    std::env::var("AMUX_DICTATION_LEARN_JUDGE_TIMEOUT_S").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(6)
+}
+
+fn learn_judge_prompt(term: &str) -> String {
+    format!(
+        "Someone corrected a dictated word to the text below. A dictation dictionary holds words a speech \
+         recognizer gets wrong: names of people, companies, products and places, brands, acronyms, technical \
+         terms, jargon and unusual spellings. It must not hold everyday words in any language (the speaker may use \
+         more than one), common phrases, numbers, typos, or a sentence fragment.\n\nText: {term}\n\nAnswer with exactly one word: ADD if it belongs in the \
+         dictionary, SKIP if it does not."
+    )
+}
+
+/// ADD is Some(true), SKIP Some(false), anything else None.
+fn judge_answer(answer: &str) -> Option<bool> {
+    let a = answer.trim().trim_matches(|c: char| !c.is_ascii_alphabetic()).to_ascii_uppercase();
+    if a.starts_with("SKIP") {
+        Some(false)
+    } else if a.starts_with("ADD") {
+        Some(true)
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+mod learn_judge_tests {
+    use super::*;
+    #[test]
+    fn the_judges_answer_reads_add_skip_or_unclear() {
+        assert_eq!(judge_answer("ADD"), Some(true));
+        assert_eq!(judge_answer(" **Skip**.\n"), Some(false));
+        assert_eq!(judge_answer("add"), Some(true));
+        assert_eq!(judge_answer("I think so"), None);
+        assert!(learn_judge_prompt("Mixpeek").contains("Text: Mixpeek"));
+    }
+}
+
+/// The meta-task model's yes or no on a learned word. A model that is off
+/// (AMUX_DICTATION_LEARN_JUDGE_TIMEOUT_S=0), slow, failed or unclear leaves the
+/// client's local rules as the decision, and the log says which.
+async fn judge_learned_word(term: &str) -> LearnJudgement {
+    let secs = learn_judge_timeout_s();
+    if secs == 0 {
+        tracing::info!(measured = false, n_considered = 1, why_unmeasured = "judge off", verdict = "dictation_learn_judge_off",
+            "[dictation] learned word added on the local rules alone (AMUX_DICTATION_LEARN_JUDGE_TIMEOUT_S=0)");
+        return LearnJudgement::Added;
+    }
+    let started = std::time::Instant::now();
+    let got = tokio::time::timeout(std::time::Duration::from_secs(secs), super::lookup::helper_answer(&learn_judge_prompt(term))).await;
+    let ms = started.elapsed().as_millis() as u64;
+    let (model, answer) = match got {
+        Ok(Ok(v)) => v,
+        Ok(Err((_, why))) => {
+            tracing::warn!(ms, error = %truncate_chars(&why, 200), measured = false, n_considered = 1, why_unmeasured = "model failed",
+                verdict = "dictation_learn_judge_failed", "[dictation] the meta-task model did not judge a learned word; the local rules decide");
+            return LearnJudgement::Added;
+        }
+        Err(_) => {
+            tracing::warn!(ms, limit_s = secs, measured = false, n_considered = 1, why_unmeasured = "model slow",
+                verdict = "dictation_learn_judge_slow", "[dictation] the meta-task model was slow to judge a learned word; the local rules decide");
+            return LearnJudgement::Added;
+        }
+    };
+    let verdict = judge_answer(&answer);
+    if verdict == Some(false) {
+        tracing::info!(ms, model = %model, measured = true, n_considered = 1, verdict = "dictation_learn_judged_skip",
+            "[dictation] the meta-task model judged a learned word an everyday word; not added");
+        return LearnJudgement::Refused("the meta model judged it an everyday word".into());
+    }
+    if verdict.is_none() {
+        tracing::warn!(ms, model = %model, answer = %truncate_chars(&answer, 80), measured = false, n_considered = 1,
+            why_unmeasured = "unclear answer", verdict = "dictation_learn_judge_unclear", "[dictation] the meta-task model's answer was neither ADD nor SKIP; the local rules decide");
+        return LearnJudgement::Added;
+    }
+    tracing::info!(ms, model = %model, measured = true, n_considered = 1, verdict = "dictation_learn_judged_add",
+        "[dictation] the meta-task model judged a learned word worth adding");
+    LearnJudgement::Added
+}
+
 enum DictInsert {
     Created(i64),
     Already,
@@ -950,6 +1078,15 @@ pub async fn add_dict(State(state): State<AppState>, Json(body): Json<Value>) ->
     );
     if word.is_empty() {
         return err(StatusCode::BAD_REQUEST, json!({ "error": "word required" }));
+    }
+    // A word learned from a correction (the client's local rules already
+    // passed it) is judged by the meta-task model first, as Wispr Flow asks
+    // its server: only the typed word goes, never the sentence or the audio.
+    if body.get("learned").and_then(Value::as_bool) == Some(true) {
+        let term = if correct.is_empty() { word.clone() } else { correct.clone() };
+        if let LearnJudgement::Refused(why) = judge_learned_word(&term).await {
+            return Json(json!({ "ok": true, "added": false, "why": why })).into_response();
+        }
     }
     let slot: Arc<Mutex<Option<DictInsert>>> = Arc::new(Mutex::new(None));
     let slot_w = slot.clone();
@@ -3589,6 +3726,50 @@ pub(crate) mod tests {
         assert_eq!(st, StatusCode::OK, "{r}");
         assert_eq!(r["engine"], json!("xdrop"));
         assert!(r["audio"].is_null(), "{r}");
+        set_overrides(None, None, None);
+    }
+
+    /// Offline and spotty networks (owner, 2026-12-12): a clip resent after
+    /// its answer was lost is answered with the saved take, never a second
+    /// transcription or a second history row.
+    #[tokio::test]
+    async fn dictate_a_resent_clip_returns_the_saved_take() {
+        let _guard = ENGINE_LOCK.lock().await;
+        let (base, log) = fake_upstream(
+            StatusCode::OK,
+            r#"{"candidates": [{"content": {"parts": [{"text": "ship the pricing page"}]}}]}"#,
+        )
+        .await;
+        set_overrides(Some(false), Some("srv-key"), Some(base));
+        let (app, _dir) = app();
+        let audio = base64::engine::general_purpose::STANDARD.encode(b"RIFFfakewav");
+        let body = json!({ "audio": audio, "mime": "audio/wav", "session": "orch", "dur_ms": 1200 });
+
+        let (st, first) = send(&app, "POST", "/api/dictate?clip=dabc123", Some(body.clone())).await;
+        assert_eq!(st, StatusCode::OK, "{first}");
+        assert_eq!(first["text"], json!("ship the pricing page"));
+        let (st, again) = send(&app, "POST", "/api/dictate?clip=dabc123", Some(body.clone())).await;
+        assert_eq!(st, StatusCode::OK, "{again}");
+        assert_eq!(again["replayed"], json!(true), "{again}");
+        assert_eq!(again["id"], first["id"], "the saved row, not a new one");
+        assert_eq!(again["text"], first["text"]);
+        assert_eq!(log.lock().unwrap().len(), 1, "the engine ran once");
+
+        // A device-heard take (the Mac app) is deduplicated the same way.
+        let mac = json!({ "text": "call the research worker", "engine": "apple", "session": "orch" });
+        let (_, m1) = send(&app, "POST", "/api/dictate?clip=mf00d", Some(mac.clone())).await;
+        let (_, m2) = send(&app, "POST", "/api/dictate?clip=mf00d", Some(json!({ "text": "something else", "engine": "apple" }))).await;
+        assert_eq!(m2["replayed"], json!(true), "{m2}");
+        assert_eq!(m2["text"], m1["text"]);
+
+        // No clip, or one that is not an id, is a take of its own as before.
+        let (_, n1) = send(&app, "POST", "/api/dictate", Some(mac.clone())).await;
+        let (_, n2) = send(&app, "POST", "/api/dictate?clip=has%20space", Some(mac.clone())).await;
+        assert!(n1["replayed"].is_null() && n2["replayed"].is_null(), "{n1} {n2}");
+        assert_ne!(n1["id"], n2["id"]);
+
+        let (_, h) = send(&app, "GET", "/api/dictation/history?session=orch&limit=50", None).await;
+        assert_eq!(h["items"].as_array().map(|a| a.len()), Some(4), "two clips and two takes with no id: {h}");
         set_overrides(None, None, None);
     }
 

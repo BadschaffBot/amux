@@ -257,6 +257,29 @@ WORKTREE_TRASH="" reap_idle_worktrees "$FIX/root14@3" 2 0 > "$FIX/out15.txt"
 check "removed in the tick" "no" "$(yn [ -d "$FIX/root14/lane/small" ])"
 check "and not via the trash" "no" "$(yn grep -q 'moved to the trash' "$FIX/out15.txt")"
 
+echo "-- disk under its floor: the worktrees arm leads the plan (RCA 20261213-071129)"
+P="cargo_targets:75 superseded_artifacts:75 claude_tmp:100 user_tmp:30 lane_tmp:30 worktrees:50 fseventsd_churn_census:20"
+check "over the floor: the plan is unchanged" "$P" "$(arm_plan_for_disk 180.0 150 "$P")"
+check "under the floor: worktrees first at 600, nothing else moved or lost" \
+  "worktrees:600 cargo_targets:75 superseded_artifacts:75 claude_tmp:100 user_tmp:30 lane_tmp:30 fseventsd_churn_census:20" "$(arm_plan_for_disk 72.0 150 "$P")"
+check "an unmeasured disk (-1) leaves the plan alone" "$P" "$(arm_plan_for_disk -1 150 "$P")"
+check "WORKTREE_TIGHT_WEIGHT sets the weight" "worktrees:400 cargo_targets:75" "$(WORKTREE_TIGHT_WEIGHT=400 arm_plan_for_disk 10 150 "cargo_targets:75 worktrees:50")"
+
+echo "-- one worktree list per repository per tick"
+LISTS=$(mktemp -d "$FIX/lists.XXXXXX")
+wt_list_once "$FIX/toplevel" "$LISTS" > "$FIX/list-a.txt"
+check "the first read lists the repository's worktrees" "yes" "$(yn grep -q '^worktree ' "$FIX/list-a.txt")"
+check "and is cached once" "1" "$(ls "$LISTS" | grep -c . | tr -d ' ')"
+git -C "$FIX/toplevel" worktree add -q --detach "$FIX/after-cache" main
+check "a later read is the cached list, not a second git call" "no" "$(yn grep -q after-cache <(wt_list_once "$FIX/toplevel" "$LISTS"))"
+git -C "$FIX/toplevel" worktree remove -f "$FIX/after-cache"
+
+echo "-- an active checkout is told from its reflog before any git call (RCA 20261213-111226)"
+git -C "$FIX/toplevel" worktree add -q --detach "$FIX/root16/fresh" main
+reap_idle_worktrees "$FIX/root16" 2 1 > "$FIX/out16.txt"
+check "the fresh one is counted active early" "yes" "$(yn grep -q '1 active told from their reflog before any git call' "$FIX/out16.txt")"
+check "and kept" "yes" "$(yn [ -d "$FIX/root16/fresh" ])"
+
 if [ "$fails" -eq 0 ]; then
   echo "PASS: mac-cleanup-worktrees — all checks passed"
 else

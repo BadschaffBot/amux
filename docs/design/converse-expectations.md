@@ -1,0 +1,212 @@
+# Converse: capability issues and expectations
+
+The owner's running list of what Converse (the voice mode that acts as a worker:
+`ios/AmuxApp/Sources/ConverseBridge.swift`, `ConverseCore.swift`, and the page's
+Converse view in `crates/amux-dashboard/static/app.js`) has to do. Each entry
+names the expectation, when the owner set it, and how to check it. New entries
+go at the bottom with the next number. An entry stays until the owner retires
+it; record status changes under the entry instead of deleting it.
+
+## 1. Offline and spotty networks
+
+Set by the owner, 2026-12-12 (MSG-144749, MSG-144754).
+
+- Converse keeps working when the connection drops and when it comes back.
+- Nothing said is lost, and nothing is sent or transcribed twice.
+- Transcription (conversion) and the steps around it pick up safely after a
+  reconnect: audio taken while offline is queued and processed once.
+
+How to verify: in the iOS simulator and in the e2e suite, take audio with no
+network, cut the connection mid-turn, restore it, and confirm every utterance
+is processed exactly once and the queue drains.
+
+Status: open.
+
+## 2. A dedicated Converse sidecar is the default target
+
+Set by the owner, 2026-12-12 (MSG-144754).
+
+- By default Converse talks to its own sidecar, separate from the worker's chat
+  and its terminal.
+- Converse sends to the terminal or to chat only when the owner asks for that,
+  never on its own.
+- Converse keeps a log of every interaction.
+
+How to verify: start Converse on a worker and confirm nothing reaches the
+terminal or chat until the owner asks; confirm each exchange appears in the
+Converse log.
+
+Status: open (2026-12-12).
+
+Status: built 2026-12-13. Converse's questions go to its own sidecar, `<worker>@converse`, which runs on the Chat tab's engine (the worker's directory, model, flags, rules and vault) with its own conversation and state. `ask_chat` uses the Chat tab and `tell_worker` uses the terminal, and each only when the owner asks. Every exchange, tool call and log event is saved with the conversation.
+
+## 3. Without a board, an internal ledger
+
+Set by the owner, 2026-12-12 (17:49, and restated the same evening).
+
+- An isolated worker, or a worker whose board is off, cannot track issues as
+  board cards. Until such workers get a board path, Converse issues are tracked
+  in this file, and Converse uses worker-scoped APIs where they exist.
+- Prefer amux primitives (files, schedules, messages, memories) over anything new.
+
+How to verify: an isolated worker can record and read a Converse issue with no
+board call, and the record is a file in the repo.
+
+Status: superseded 2026-12-13 (owner: Converse should not keep "its own
+ledger independent of the board"). Tasks go on the worker's board, the one
+shared record. A worker without a board gets one explicitly (records only),
+from itself, from a peer with a reason, or from the owner. See
+`docs/design/task-handoff.md`. This file stays as the owner's specification
+for Converse, not as a task tracker.
+
+## 4. Every worker capability, as chat has
+
+Set by the owner, 2026-12-12.
+
+- Converse can use any worker-scoped capability chat can: peek, dictation,
+  schedules, the terminal, tasks and the like.
+- Converse can make every tool call the worker can make.
+
+How to verify: from Converse, peek a worker, start a dictation, create and
+list a schedule, send to the terminal on request, and read the worker's tasks;
+each succeeds and is logged.
+
+Status: open (2026-12-12).
+
+Status: built 2026-12-13. The voice has the worker's amux tools (`amux_*` as the worker, scoped by its reach and boundaries), `worker_status`, `read_terminal`, `worker_board`, `ask_worker` (sidecar), `ask_chat` and `tell_worker`. Typed text reaches the voice the same way speech does, in the browser and in the iOS app.
+
+## 5. The live output comes first
+
+Set by the owner, 2026-12-12.
+
+- The Converse screen gives most of its space to the real-time output of what
+  Converse is capturing and sending.
+- That output is rich and streams fast.
+- The toggle between transcript and log stays.
+
+How to verify: during a Converse run the live output updates as speech and
+actions happen, with no visible lag, on a 375 px phone and a desktop.
+
+Status: open (2026-12-12).
+
+Status: built 2026-12-13. The hero (robot, title and chips) is gone. One slim status row sits above the transcript, which shows the whole conversation (up to 200 turns) and gets most of the height. The settings start folded behind Voice, and the retention notice moved inside them. On a phone, Type swaps the controls row for a typing bar, so there is still one row below.
+
+## 6. Search and history
+
+Set by the owner, 2026-12-12.
+
+- Search across everything Converse has captured and sent.
+- Previous runs, listed by date, for each worker.
+
+How to verify: a phrase from a past run is found by search, and that run opens
+from the worker's history by its date.
+
+Status: open (2026-12-12).
+
+Status: built 2026-12-13. `GET /api/converse/search?q=&worker=` matches every word of the query against what was said, the log events and the tool calls. The history sidebar has a search box whose results open the run.
+
+## 7. A global Converse page
+
+Set by the owner, 2026-12-12.
+
+- One page lists every Converse run across all workers.
+
+How to verify: runs from two workers both appear on the page, newest first,
+and each opens.
+
+Status: open (2026-12-12).
+
+Status: API built 2026-12-13 (`GET /api/converse/conversations`, every worker's runs, newest first). The page itself is still open.
+
+## 8. A robust peek
+
+Set by the owner, 2026-12-12.
+
+- Converse can view a worker's peek.
+- The peek API returns everything peek shows, the same way over HTTP, MCP and
+  any other surface, and its answer is easy to follow.
+
+How to verify: the same peek read over HTTP and over MCP returns the same
+content, and the response says how much it holds (lines, whether it is the
+current screen only).
+
+Status: open.
+
+## 9. Current state and a real understanding of the work
+
+Set by the owner, 2026-12-13.
+
+- Converse answers from the worker's state now, not from a snapshot taken
+  when the call began.
+- It understands what the worker is doing well enough to explain it, and it
+  is powered by the worker's own tools.
+- It follows current practice for voice agents.
+
+How it is built (current practice, 2026):
+
+- A fast voice model holds the conversation and hands anything that needs
+  reading or reasoning to a strong backend agent through a tool. Here the
+  voice is OpenAI Realtime and the backend is the worker's chat companion
+  (`ask_worker`), which has the worker's files, code and tools. OpenAI's
+  voice-agent guide calls this delegation. Speaking rules live in the voice
+  prompt; the work lives in the backend.
+- Live context. The call polls `GET /api/converse/<worker>/context` every 12
+  seconds. When a fact changes (status, card, open cards, messages, latest
+  reply), the page adds a `[live update]` system item that asks for no reply.
+  Facts are compared with their ages removed, so a ticking clock is not
+  counted as a change. The native iOS call gets the same update through the
+  bridge's `inject` op.
+- `worker_status`, an instant read-only tool, gives the voice the same facts
+  whenever it needs them. The prompt tells it to call this tool before
+  answering any "what is it doing" question.
+- The delegate hears the conversation. An `ask_worker` request carries the
+  recent turns (up to 3000 characters), so the chat answers the question the
+  owner actually asked.
+- The prompt follows OpenAI's Realtime prompting structure: role, tone,
+  keeping current, tools with preambles, confirmation (reads freely, writes
+  after one sentence of intent, "done" only after a tool succeeds), and
+  unclear audio.
+- Semantic VAD (`eagerness: auto`) ends a turn when the thought is finished,
+  so a pause mid-sentence is not taken as the end of the turn.
+
+How to verify: `e2e/converse.spec.ts` (OpenAI Realtime test). An age change
+sends nothing. A status change sends one system item holding only that fact.
+An `ask_worker` request carries the owner's transcribed words. On a live
+call, ask "what is it doing right now" while the worker changes state, and
+the answer names the new state.
+
+Status: built 2026-12-13. Open items:
+
+- `ask_worker` still holds the turn while the chat works (up to 150 s). The
+  next step is to make it asynchronous: return at once, then add the answer
+  and a reply when it lands.
+- The native iOS `inject` op needs the next iOS build.
+
+## 10. Per-worker settings, and the microphone is never left on
+
+Set by the owner, 2026-12-13.
+
+- Voice, personality and an idle auto end are set per worker, with sensible
+  defaults: the server's voice (marin), the default personality, and 5
+  minutes. Every one of them reaches the call. The OpenAI voice and the tone
+  of the instructions come from the mint, and the idle clock runs on the page
+  and natively in the iOS app.
+- A call ends by itself after the idle time with no one talking, no reply
+  playing and no tool running. 0 means never.
+- On iOS the call keeps running while the app is minimized (the native call
+  runs under the audio background mode). The app polls the worker's live
+  context itself, so that continues in the background too.
+- Dictation releases the microphone when the take ends, on the Mac (the bar
+  listens only while fn is held) and on the iPhone (the page stops its tracks,
+  and the app deactivates its audio session so other audio resumes).
+
+How to verify: `e2e/converse.spec.ts` ("per-worker settings stick ...")
+checks the defaults, changes every setting through the form, checks that
+each one sticks after a reload and that a bad value is refused, ends an idle
+call by itself, sends typed text to the voice, and finds the run by search.
+`ConverseCoreTests` checks the native idle clock, typed text and the
+changed-facts diff.
+
+Status: built 2026-12-13. The native pieces (idle end, context polling,
+typing, releasing the audio session after dictation) reach the phone with
+the next iOS app build.

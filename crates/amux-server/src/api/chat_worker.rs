@@ -85,7 +85,28 @@ pub(crate) fn companion_key(worker: &str) -> String {
 /// The worker a lane key is the Chat tab of, or None for any other key.
 pub(crate) fn companion_parent(key: &str) -> Option<&str> {
     key.strip_suffix(COMPANION_SUFFIX)
+        .or_else(|| key.strip_suffix(CONVERSE_SUFFIX))
         .filter(|w| super::session_verbs::valid_session_name(w))
+}
+
+/// CONVERSE'S OWN SIDECAR (owner, 2026-12-12 and 12-13: "by default Converse
+/// talks to its own sidecar, separate from the worker's chat and its
+/// terminal"). `<worker>@converse` is a second companion lane on the same
+/// engine as the Chat tab: the worker's directory, provider, model, launch
+/// flags, rules and vault, with its own conversation and state
+/// (`chat/companions/<worker>.converse.meta.json`), so a voice question never
+/// lands in the Chat tab the owner reads.
+pub(crate) const CONVERSE_SUFFIX: &str = "@converse";
+
+/// The lane key of a worker's Converse sidecar.
+pub(crate) fn converse_key(worker: &str) -> String {
+    format!("{worker}{CONVERSE_SUFFIX}")
+}
+
+/// The worker a companion key (Chat tab or Converse sidecar) belongs to, or
+/// the name itself. For attributing a companion's sends to its worker.
+pub(crate) fn lane_owner(name: &str) -> &str {
+    companion_parent(name).unwrap_or(name)
 }
 
 fn companions_dir() -> std::path::PathBuf {
@@ -94,6 +115,17 @@ fn companions_dir() -> std::path::PathBuf {
 
 fn companion_meta_path(worker: &str) -> std::path::PathBuf {
     companions_dir().join(format!("{worker}.meta.json"))
+}
+
+/// A companion lane's meta file, by its key: the Chat tab's is
+/// `<worker>.meta.json`, the Converse sidecar's `<worker>.converse.meta.json`.
+fn companion_meta_path_for(key: &str) -> Option<std::path::PathBuf> {
+    let worker = companion_parent(key)?;
+    Some(if key.ends_with(CONVERSE_SUFFIX) {
+        companions_dir().join(format!("{worker}.converse.meta.json"))
+    } else {
+        companion_meta_path(worker)
+    })
 }
 
 /// A chat lane's settings. A companion's are derived from its worker: the
@@ -138,10 +170,10 @@ fn parse_env(name: &str) -> super::session_verbs::EnvFile {
 
 /// A chat lane's meta: the worker meta, or a companion's own file.
 pub(crate) fn load_meta(name: &str) -> serde_json::Map<String, Value> {
-    let Some(worker) = companion_parent(name) else {
+    let Some(path) = companion_meta_path_for(name) else {
         return super::session_verbs::load_meta(name);
     };
-    std::fs::read_to_string(companion_meta_path(worker))
+    std::fs::read_to_string(path)
         .ok()
         .and_then(|t| serde_json::from_str::<Value>(&t).ok())
         .and_then(|v| v.as_object().cloned())
@@ -149,14 +181,13 @@ pub(crate) fn load_meta(name: &str) -> serde_json::Map<String, Value> {
 }
 
 fn update_meta(name: &str, updates: &[(&str, Value)]) {
-    let Some(worker) = companion_parent(name) else {
+    let Some(path) = companion_meta_path_for(name) else {
         return super::session_verbs::update_meta(name, updates);
     };
     let mut meta = load_meta(name);
     for (k, v) in updates {
         meta.insert((*k).to_string(), v.clone());
     }
-    let path = companion_meta_path(worker);
     let _ = std::fs::create_dir_all(companions_dir());
     let tmp = path.with_extension(format!("json.{}.tmp", ulid::Ulid::new()));
     let body = serde_json::to_string_pretty(&Value::Object(meta)).unwrap_or_default();
@@ -184,7 +215,7 @@ pub(crate) fn caller_is_person(headers: &axum::http::HeaderMap, caller: &str) ->
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn companion_route(
     state: &AppState,
-    worker: &str,
+    lane: &str,
     is_post: bool,
     action: &str,
     receipt_msg_id: Option<&str>,
@@ -192,7 +223,11 @@ pub(crate) async fn companion_route(
     caller: &str,
     person: bool,
 ) -> Response {
-    let key = companion_key(worker);
+    let key = lane.to_string();
+    let Some(worker) = companion_parent(lane) else {
+        return (StatusCode::BAD_REQUEST, Json(json!({"error": format!("{lane} is not a companion lane")}))).into_response();
+    };
+    let converse = lane.ends_with(CONVERSE_SUFFIX);
     if !env_path(worker).exists() {
         return (StatusCode::NOT_FOUND, Json(json!({"error": format!("worker '{worker}' not found")}))).into_response();
     }
@@ -271,8 +306,8 @@ pub(crate) async fn companion_route(
         state,
         worker,
         &text,
-        "chat",
-        if caller.trim().is_empty() { "chat-companion" } else { caller },
+        if converse { "converse" } else { "chat" },
+        if caller.trim().is_empty() { if converse { "converse-sidecar" } else { "chat-companion" } } else { caller },
         true,
         super::session_verbs::DeliveryMeta::default(),
     )
@@ -364,8 +399,20 @@ impl ChatAdapter {
             return Dispatch::Handled((false, "empty message".into()));
         }
         let lane = lane(name);
+        // A claim whose pane is already gone is released first (the watcher
+        // polls, so it can lag an exit by one poll).
+        if lane.terminal.load(Ordering::SeqCst) {
+            release_if_exited(state, name).await;
+        }
         let ahead = {
             let mut q = lane.queue.lock().unwrap();
+            // NO TWO WRITERS: while the Terminal tab holds the conversation,
+            // the message goes to its pane, exactly as to a coding worker.
+            // Decided under the queue lock, which `terminal_start` claims under.
+            if lane.terminal.load(Ordering::SeqCst) {
+                drop(q);
+                return route_to_terminal(name, &lane, &origin);
+            }
             q.push_back(Queued {
                 text: text.to_string(),
                 origin: match origin {
@@ -478,6 +525,9 @@ struct Lane {
     /// Last native_status sequence sent, so two reports in one millisecond
     /// are not refused as duplicates.
     status_seq: AtomicU64,
+    /// The worker's Terminal tab holds the conversation (see TERMINAL TAB).
+    /// Set and read under the `queue` lock where it races a delivery.
+    terminal: AtomicBool,
 }
 
 impl Lane {
@@ -519,6 +569,7 @@ fn lane(name: &str) -> Arc<Lane> {
                 journal: Mutex::new(Journal::new(&format!("{}-{name}", *EPOCH))),
                 interrupt: AtomicBool::new(false),
                 status_seq: AtomicU64::new(0),
+                terminal: AtomicBool::new(false),
             })
         })
         .clone()
@@ -683,6 +734,11 @@ impl ExecutionAdapter for ChatAdapter {
         if let Some(pid) = pid {
             signal_turn(pid);
         }
+        // Stopping the worker closes its Terminal tab too.
+        if lane.terminal.load(Ordering::SeqCst) {
+            super::session_verbs::chat_terminal_kill(name).await;
+            terminal_released(name, &lane, "worker_stopped");
+        }
         update_meta(name, &[("chat_running", json!(false))]);
         lane.publish(json!({"type": "stopped", "dropped_queued": dropped}));
         crate::api::sessions_legacy::invalidate_sessions_cache();
@@ -708,6 +764,12 @@ impl ExecutionAdapter for ChatAdapter {
     }
 
     async fn interrupt(&self, name: &str) -> Dispatch<(bool, String)> {
+        // With the Terminal tab open there is no headless turn to stop:
+        // Escape / C-c are keys for the pane.
+        let lane = lane(name);
+        if lane.terminal.load(Ordering::SeqCst) && lane.pid.lock().unwrap_or_else(|e| e.into_inner()).is_none() {
+            return Dispatch::Terminal;
+        }
         Dispatch::Handled(interrupt_turn(name))
     }
 
@@ -752,6 +814,23 @@ async fn pump(state: AppState, name: String) {
     loop {
         let next = {
             let mut q = lane.queue.lock().unwrap();
+            // NO TWO WRITERS: a message queued before the Terminal tab opened
+            // (a restart's recovered queue, a delegate's answer) waits for
+            // the terminal to exit; `terminal_closed` drains it.
+            if lane.terminal.load(Ordering::SeqCst) && !q.is_empty() {
+                let held = q.len();
+                drop(q);
+                lane.busy.store(false, Ordering::SeqCst);
+                tracing::info!(session = %name, held, measured = true, n_considered = held,
+                    verdict = "chat_turn_held_terminal_open",
+                    "a queued chat message waits: the Terminal tab holds this conversation");
+                lane.publish(json!({"type": "queued", "ahead": held, "waiting": held, "busy": false, "held": "terminal"}));
+                // The terminal may have closed before busy was released.
+                if !lane.terminal.load(Ordering::SeqCst) && !lane.busy.swap(true, Ordering::SeqCst) {
+                    continue;
+                }
+                return;
+            }
             let item = q.pop_front();
             persist_queue(&name, &q);
             item
@@ -1229,7 +1308,14 @@ the owner's words listed above with their time; do not restate a ruling from you
 scope or goal question, read the governing spec section itself, not a list derived from it. When you have not \
 checked something, say so and name the check. Do not save notes to any memory folder.\n";
 
+#[cfg(test)]
 pub(crate) async fn companion_prompt(state: &AppState, worker: &str, fresh: bool, text: &str) -> String {
+    companion_prompt_for(state, &companion_key(worker), worker, fresh, text).await
+}
+
+/// [`companion_prompt`] for a named companion lane: the Chat tab or the
+/// Converse sidecar carry over their OWN last exchanges.
+pub(crate) async fn companion_prompt_for(state: &AppState, lane: &str, worker: &str, fresh: bool, text: &str) -> String {
     let wenv = parse_env(worker);
     let dir = wenv.get_or("CC_DIR", "").to_string();
     let mut out = String::new();
@@ -1325,7 +1411,7 @@ pub(crate) async fn companion_prompt(state: &AppState, worker: &str, fresh: bool
     let owner_said = state.store.read_async(move |c| Ok(owner_words(c, &w3, 12)?)).await.unwrap_or_default();
     // A fresh conversation (first turn, rotation, reset) carries the last
     // exchanges of this Chat tab over verbatim.
-    let carried: Vec<Value> = if fresh { read_messages(state, &companion_key(worker), 8, None) } else { Vec::new() };
+    let carried: Vec<Value> = if fresh { read_messages(state, lane, 8, None) } else { Vec::new() };
     let last = super::session_verbs::last_assistant_message(worker, 1500);
     let (prompt_state, background) = background_context(state, worker, running, &last).await;
     let touched = touched_cards(state, worker, &last, &activity_log).await;
@@ -1810,7 +1896,7 @@ async fn execute(
     let text: String = if companion_of.is_empty() {
         text.to_string()
     } else {
-        companion_prompt(state, &companion_of, fresh, text).await
+        companion_prompt_for(state, name, &companion_of, fresh, text).await
     };
     let files = TurnFiles::new(turn_id, u32::from(force_fresh));
     let pgid = match spawn_detached(&files, &prelude, provider, &args, &work_dir, &text, &vault_env).await {
@@ -2335,12 +2421,16 @@ pub async fn recover_all(state: &AppState) -> (usize, usize, usize) {
     if let Ok(rd) = std::fs::read_dir(companions_dir()) {
         for e in rd.flatten() {
             let fname = e.file_name().to_string_lossy().into_owned();
-            let Some(worker) = fname.strip_suffix(".meta.json") else { continue };
+            let Some(stem) = fname.strip_suffix(".meta.json") else { continue };
+            let (worker, key) = match stem.strip_suffix(".converse") {
+                Some(w) => (w, converse_key(w)),
+                None => (stem, companion_key(stem)),
+            };
             if !env_path(worker).exists() {
                 continue;
             }
             workers += 1;
-            let (i, r) = recover(state, &companion_key(worker)).await;
+            let (i, r) = recover(state, &key).await;
             interrupted += i;
             resumed += r;
         }
@@ -2361,11 +2451,361 @@ pub async fn recover_all(state: &AppState) -> (usize, usize, usize) {
             continue;
         }
         workers += 1;
+        // A Terminal tab outlives a restart (tmux holds it): take it back
+        // before the queue resumes, so nothing runs headless beside it.
+        readopt_terminal(state, &name).await;
         let (i, r) = recover(state, &name).await;
         interrupted += i;
         resumed += r;
     }
     (workers, interrupted, resumed)
+}
+
+// ---------------------------------------------------------------------------
+// TERMINAL TAB (Ethan, 2026-12-07: "I noticed intent based workers have no
+// terminal tab, fix that."). The mirror image of COMPANION LANES: a coding
+// worker gets a Chat tab, a chat worker gets a Terminal tab.
+//
+// Opening it (`POST /api/sessions/{name}/chat/terminal`, idempotent) starts
+// the worker's provider CLI interactively in a tmux session named and placed
+// exactly as a coding worker's (`amux-<name>`, the fleet socket), resumed on
+// the worker's OWN conversation (`claude --resume <chat_conversation_id>`,
+// `codex resume <chat_codex_thread>`; a worker with none yet gets a fresh
+// conversation whose id is recorded first, so chat continues on it). The
+// existing peek, keys, resize and send pipelines reach that pane unchanged.
+//
+// NO TWO WRITERS on one conversation. The rule: while the terminal is open,
+// the terminal IS the worker. Every delivery (owner send, peer, schedule,
+// steering) goes to its pane as it would to a coding worker
+// (`verdict=chat_deliver_routed_to_terminal`), and no headless turn starts:
+// one already queued waits (`verdict=chat_turn_held_terminal_open`) and runs
+// when the terminal exits. The terminal does not open over a running or
+// queued headless turn (`verdict=chat_terminal_refused_turn_running`, 409).
+// Routing rather than holding: a terminal left open must never turn every
+// message into a wait nobody sees (CLAUDE.md: no permanent waits).
+//
+// When the CLI exits, the tmux session closes (the launch line ends in
+// `exit`), the watcher notices, and chat resumes. If the CLI moved to another
+// conversation (`/clear`, a fresh start), the watcher has been reading its id
+// from Claude Code's process file, and chat adopts it when its transcript
+// exists. The read is a poll (TERMINAL_POLL): a switch made within one poll
+// of the CLI exiting is not seen, and chat stays on the conversation it last
+// knew, which still exists. Codex keeps the thread it resumed; a new Codex thread started in
+// the terminal is not adopted (Codex writes no per-process file to read it
+// from), and chat stays on its own thread.
+//
+// Log signals: `chat_terminal_started` / `chat_terminal_stopped` (with the
+// reason and the conversation adopted), `chat_terminal_readopted` at boot,
+// `chat_terminal_start_failed`.
+// ---------------------------------------------------------------------------
+
+/// How often the watcher looks at an open terminal.
+const TERMINAL_POLL: Duration = Duration::from_millis(1500);
+
+static TERMINAL_WATCHERS: LazyLock<Mutex<std::collections::HashSet<String>>> =
+    LazyLock::new(|| Mutex::new(std::collections::HashSet::new()));
+
+/// argv (after the binary) for the Terminal tab's interactive CLI.
+/// `resumable` = the conversation already has turns; otherwise `conv` is a
+/// new id the CLI is started on.
+fn terminal_args(provider: &str, flags: &str, cc_model: &str, conv: &str, resumable: bool) -> Vec<String> {
+    let model = model_flag(flags).or_else(|| Some(cc_model.to_string()).filter(|m| !m.is_empty()));
+    if provider == "codex" {
+        let mut a: Vec<String> = Vec::new();
+        if !conv.is_empty() {
+            a.push("resume".into());
+        }
+        a.extend(["--model".into(), model.unwrap_or_else(|| super::session_verbs::default_model_for_provider("codex"))]);
+        if flags.contains("--dangerously-bypass-approvals-and-sandbox") || flags.contains("--yolo") {
+            a.push("--dangerously-bypass-approvals-and-sandbox".into());
+        }
+        if !conv.is_empty() {
+            a.push(conv.to_string());
+        }
+        return a;
+    }
+    let mut a: Vec<String> = if resumable {
+        vec!["--resume".into(), conv.to_string()]
+    } else {
+        vec!["--session-id".into(), conv.to_string()]
+    };
+    if let Some(m) = model {
+        a.extend(["--model".into(), m]);
+    }
+    for f in ["--dangerously-skip-permissions", "--allow-dangerously-skip-permissions"] {
+        if flags.split_whitespace().any(|t| t == f) {
+            a.push(f.into());
+        }
+    }
+    a
+}
+
+/// The Claude transcript of `conv` in this worker's folder, if it exists.
+fn claude_transcript_exists(name: &str, conv: &str) -> bool {
+    !conv.is_empty()
+        && super::session_verbs::claude_home()
+            .join("projects")
+            .join(super::session_verbs::project_name(&chat_work_dir(name)))
+            .join(format!("{conv}.jsonl"))
+            .exists()
+}
+
+fn route_to_terminal(name: &str, lane: &Lane, origin: &SendOrigin) -> Dispatch<(bool, String)> {
+    let origin = match origin {
+        SendOrigin::Owner => "owner",
+        SendOrigin::Automation => "automation",
+    };
+    tracing::info!(session = %name, origin, measured = true, n_considered = 1,
+        verdict = "chat_deliver_routed_to_terminal",
+        "the Terminal tab holds this chat worker's conversation; the message goes to its pane");
+    lane.publish(json!({"type": "terminal", "open": true, "routed": origin}));
+    Dispatch::Terminal
+}
+
+/// The terminal is claimed: is its pane really there? A pane found gone is
+/// released here (the watcher may not have run yet). tmux not answering
+/// keeps the claim: a send to a stalled pane fails loudly, a headless turn
+/// beside a live one would not.
+async fn release_if_exited(state: &AppState, name: &str) {
+    // A claim whose start has not finished has no pane YET: `terminal_start`
+    // records `chat_terminal_started` only after the pane exists. Releasing
+    // it here would let the spawn land afterwards as a pane nobody tracks
+    // (land review F1), so a mid-start claim is left to `terminal_start`.
+    if load_meta(name).get("chat_terminal_started").is_none_or(Value::is_null) {
+        tracing::debug!(session = %name, measured = true, n_considered = 1,
+            verdict = "chat_terminal_release_skipped_starting", "a send found the Terminal tab still starting");
+        return;
+    }
+    if super::session_verbs::chat_terminal_alive(name).await == Some(false) {
+        terminal_closed(state, name, "exited_unobserved").await;
+    }
+}
+
+/// The terminal is gone: adopt the conversation it ended on, log, tell the
+/// chat view. False when it was not claimed (already released).
+fn terminal_released(name: &str, lane: &Lane, reason: &str) -> bool {
+    if !lane.terminal.swap(false, Ordering::SeqCst) {
+        return false;
+    }
+    let meta = load_meta(name);
+    let provider = provider_of(name);
+    let previous = meta_str(&meta, "chat_conversation_id");
+    let seen = meta_str(&meta, "chat_terminal_conversation_id");
+    // Adopt only a conversation that exists on disk: an id the CLI was
+    // started on and never wrote to would make the next turn resume nothing.
+    let adopted = provider != "codex" && claude_transcript_exists(name, &seen);
+    let mut updates: Vec<(&str, Value)> = vec![("chat_terminal_started", Value::Null)];
+    if adopted {
+        updates.push(("chat_conversation_id", json!(seen)));
+        updates.push(("cc_conversation_id", json!(seen)));
+        // A conversation with a transcript is resumed, never re-created
+        // with --session-id (which the provider refuses for a used id).
+        updates.push(("chat_turns", json!(meta_i64(&meta, "chat_turns").max(1))));
+    }
+    update_meta(name, &updates);
+    tracing::info!(session = %name, reason, provider = %provider, conversation = %seen, previous = %previous,
+        adopted, changed = adopted && seen != previous, measured = true, n_considered = 1,
+        verdict = "chat_terminal_stopped", "a chat worker's Terminal tab closed; chat resumes");
+    lane.publish(json!({"type": "terminal", "open": false}));
+    true
+}
+
+/// Released, and anything held behind the terminal runs now.
+async fn terminal_closed(state: &AppState, name: &str, reason: &str) {
+    let lane = lane(name);
+    if !terminal_released(name, &lane, reason) {
+        return;
+    }
+    let pending = !lane.queue.lock().unwrap_or_else(|e| e.into_inner()).is_empty();
+    if pending && running(name) && !lane.busy.swap(true, Ordering::SeqCst) {
+        let (st, n) = (state.clone(), name.to_string());
+        tokio::spawn(async move { pump(st, n).await });
+    }
+}
+
+/// Follow an open terminal: record the conversation its CLI is on, and
+/// release it when the pane closes. One watcher per worker.
+fn spawn_terminal_watch(state: &AppState, name: &str) {
+    if !TERMINAL_WATCHERS.lock().unwrap_or_else(|e| e.into_inner()).insert(name.to_string()) {
+        return;
+    }
+    let (state, name) = (state.clone(), name.to_string());
+    tokio::spawn(async move {
+        let lane = lane(&name);
+        let claude = provider_of(&name) != "codex";
+        loop {
+            tokio::time::sleep(TERMINAL_POLL).await;
+            if !lane.terminal.load(Ordering::SeqCst) {
+                break;
+            }
+            match super::session_verbs::chat_terminal_alive(&name).await {
+                Some(true) if claude => {
+                    if let Some(id) = super::session_verbs::chat_terminal_conversation(&name).await {
+                        if id != meta_str(&load_meta(&name), "chat_terminal_conversation_id") {
+                            update_meta(&name, &[("chat_terminal_conversation_id", json!(id))]);
+                        }
+                    }
+                }
+                Some(true) | None => {}
+                Some(false) => {
+                    terminal_closed(&state, &name, "exited").await;
+                    break;
+                }
+            }
+        }
+        TERMINAL_WATCHERS.lock().unwrap_or_else(|e| e.into_inner()).remove(&name);
+    });
+}
+
+/// Boot: a Terminal tab tmux kept through a restart is claimed again.
+async fn readopt_terminal(state: &AppState, name: &str) {
+    if super::session_verbs::chat_terminal_alive(name).await != Some(true) {
+        return;
+    }
+    lane(name).terminal.store(true, Ordering::SeqCst);
+    tracing::info!(session = %name, measured = true, n_considered = 1, verdict = "chat_terminal_readopted",
+        "a chat worker's Terminal tab outlived a server restart; it holds the conversation again");
+    spawn_terminal_watch(state, name);
+}
+
+/// Open (or find open) a chat worker's Terminal tab. Idempotent.
+pub(crate) async fn terminal_start(state: &AppState, name: &str) -> (StatusCode, Value) {
+    if companion_parent(name).is_some()
+        || !super::session_verbs::valid_session_name(name)
+        || !env_path(name).exists()
+    {
+        return (StatusCode::NOT_FOUND, json!({"ok": false, "error": "unknown worker"}));
+    }
+    if super::worker_exec::worker_type_of(name).as_str() != WorkerTypeId::CHAT {
+        return (StatusCode::BAD_REQUEST,
+            json!({"ok": false, "error": "not a chat worker: its Terminal tab is its own terminal"}));
+    }
+    if !running(name) {
+        // Opening a tab is an owner action, like typing into a stopped chat.
+        if let Dispatch::Handled((false, why)) = ChatAdapter.start(state, name).await {
+            return (StatusCode::CONFLICT, json!({"ok": false, "error": why}));
+        }
+    }
+    let lane = lane(name);
+    let alive = super::session_verbs::chat_terminal_alive(name).await;
+    if alive.is_none() {
+        return (StatusCode::SERVICE_UNAVAILABLE, json!({"ok": false, "error": "tmux did not answer; try again shortly"}));
+    }
+    if alive == Some(true) {
+        // Already open (or kept by tmux through a restart): claim it again.
+        lane.terminal.store(true, Ordering::SeqCst);
+        spawn_terminal_watch(state, name);
+        let meta = load_meta(name);
+        return (StatusCode::OK, json!({"ok": true, "started": false, "open": true,
+            "conversation_id": meta_str(&meta, "chat_terminal_conversation_id")}));
+    }
+    if lane.terminal.load(Ordering::SeqCst) {
+        terminal_released(name, &lane, "exited_unobserved");
+    }
+    {
+        let q = lane.queue.lock().unwrap_or_else(|e| e.into_inner());
+        if lane.busy.load(Ordering::SeqCst) || !q.is_empty() {
+            let queued = q.len();
+            tracing::info!(session = %name, queued, measured = true, n_considered = 1,
+                verdict = "chat_terminal_refused_turn_running",
+                "the Terminal tab did not open: a chat turn is running on the same conversation");
+            return (StatusCode::CONFLICT, json!({"ok": false, "reason": "chat_turn_running", "queued": queued,
+                "error": "A chat turn is running on this conversation. The terminal opens when it finishes."}));
+        }
+        lane.terminal.store(true, Ordering::SeqCst);
+    }
+    let provider = provider_of(name);
+    let cfg = parse_env(name);
+    let flags = cfg.get_or("CC_FLAGS", "").to_string();
+    let cc_model = cfg.get_or("CC_MODEL", "").to_string();
+    let meta = load_meta(name);
+    let work_dir = chat_work_dir(name);
+    let _ = std::fs::create_dir_all(&work_dir);
+    let (conv, resumable) = if provider == "codex" {
+        let t = meta_str(&meta, "chat_codex_thread");
+        let r = !t.is_empty();
+        (t, r)
+    } else {
+        let owned = meta_str(&meta, "chat_conversation_id");
+        let has_turns = meta_i64(&meta, "chat_turns") > 0;
+        if owned.is_empty() {
+            let id = new_conversation_id();
+            // Recorded first, as a chat turn does: chat continues on it.
+            update_meta(name, &[("chat_conversation_id", json!(id)), ("cc_conversation_id", json!(id))]);
+            (id, false)
+        } else {
+            let r = has_turns || claude_transcript_exists(name, &owned);
+            (owned, r)
+        }
+    };
+    let mut args = terminal_args(&provider, &flags, &cc_model, &conv, resumable);
+    let isolated = super::session_verbs::env_flag_on(cfg.get("CC_ISOLATED"));
+    let rules = super::session_verbs::worker_rules_args(name, &provider, isolated);
+    if provider == "codex" && resumable {
+        // Options before the thread id: `codex resume [OPTIONS] <id>`.
+        let at = args.len() - 1;
+        args.splice(at..at, rules);
+    } else {
+        args.extend(rules);
+    }
+    let launch = std::iter::once(provider_bin(&provider))
+        .chain(args)
+        .map(|a| sh_quote(&a))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let prelude = super::session_verbs::headless_turn_prelude(name, &provider, &work_dir);
+    let secrets = super::vault_secrets::deliver(&crate::config::amux_home(), name, super::vault_secrets::DeliveryPath::Launch)
+        .map(|d| d.values)
+        .unwrap_or_else(|error| {
+            tracing::warn!(session = %name, %error, measured = false, n_considered = 0,
+                verdict = "vault_delivery_failed", "vault: the Terminal tab opens without its worker's secrets (AMUX-5375)");
+            Vec::new()
+        });
+    if let Err(error) = super::session_verbs::chat_terminal_spawn(name, &work_dir, &prelude, &secrets, &launch).await {
+        // Another open won the race to create the pane: that pane is the
+        // terminal, so the claim stands.
+        if super::session_verbs::chat_terminal_alive(name).await == Some(true) {
+            tracing::info!(session = %name, %error, measured = true, n_considered = 1,
+                verdict = "chat_terminal_already_open", "a concurrent open created the Terminal tab's pane first");
+            spawn_terminal_watch(state, name);
+            return (StatusCode::OK, json!({"ok": true, "started": false, "open": true, "raced": true, "conversation_id": conv}));
+        }
+        tracing::warn!(session = %name, %error, measured = true, n_considered = 1,
+            verdict = "chat_terminal_start_failed", "a chat worker's Terminal tab could not be opened");
+        // Anything that queued while the claim was held runs now.
+        terminal_closed(state, name, "start_failed").await;
+        return (StatusCode::INTERNAL_SERVER_ERROR, json!({"ok": false, "error": error}));
+    }
+    update_meta(name, &[
+        ("chat_terminal_started", json!(crate::config::now_f64())),
+        ("chat_terminal_conversation_id", json!(conv)),
+    ]);
+    let mode = if resumable { "resume" } else { "fresh" };
+    tracing::info!(session = %name, provider = %provider, conversation = %conv, mode, cwd = %work_dir,
+        measured = true, n_considered = 1, verdict = "chat_terminal_started",
+        "a chat worker's Terminal tab opened on its own conversation");
+    lane.publish(json!({"type": "terminal", "open": true}));
+    spawn_terminal_watch(state, name);
+    (StatusCode::OK, json!({"ok": true, "started": true, "open": true, "conversation_id": conv, "mode": mode}))
+}
+
+/// `POST /api/sessions/{name}/chat/terminal`.
+pub(crate) async fn terminal_route(State(state): State<AppState>, AxumPath(name): AxumPath<String>) -> Response {
+    let (code, body) = terminal_start(&state, &name).await;
+    (code, Json(body)).into_response()
+}
+
+/// The `/peek?view=terminal` answer for a chat worker whose terminal is not
+/// open (None = let the terminal pipeline capture the pane). Without this a
+/// closed terminal would be read as a missing worker.
+pub(crate) fn terminal_peek_closed(name: &str) -> Option<Value> {
+    if super::worker_exec::worker_type_of(name).as_str() != WorkerTypeId::CHAT
+        || lane(name).terminal.load(Ordering::SeqCst)
+    {
+        return None;
+    }
+    Some(json!({"name": name, "terminal_open": false, "output": "", "history": "",
+        "message": "The terminal is closed. Open the Terminal tab to start it on this worker's conversation."}))
 }
 
 // ---------------------------------------------------------------------------
@@ -2508,6 +2948,8 @@ pub(crate) async fn history_route(
         "cursor": cursor,
         "stream_ring": ring,
         "conversation_id": meta_str(&load_meta(&name), "chat_conversation_id"),
+        // The Terminal tab holds the conversation: sends go to its pane.
+        "terminal_open": lane.terminal.load(Ordering::SeqCst),
         "messages": messages,
         "has_more": has_more,
         "measured": true,
@@ -2648,6 +3090,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_terminal_tab_runs_the_cli_on_the_workers_own_conversation() {
+        let id = "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee";
+        // Claude, with turns: resumed, interactively (never `-p`).
+        let a = terminal_args("claude", "--model opus --dangerously-skip-permissions", "", id, true);
+        assert_eq!(&a[..2], ["--resume", id], "{a:?}");
+        assert!(a.windows(2).any(|w| w == ["--model", "opus"]), "{a:?}");
+        assert!(a.iter().any(|t| t == "--dangerously-skip-permissions"), "{a:?}");
+        assert!(!a.iter().any(|t| t == "-p" || t == "stream-json"), "an interactive CLI: {a:?}");
+        // No turns yet: started ON the id chat will continue.
+        assert_eq!(&terminal_args("claude", "", "", id, false)[..2], ["--session-id", id]);
+        // Codex: `resume [OPTIONS] <thread>`, or a fresh thread.
+        let c = terminal_args("codex", "--yolo", "gpt-x", "th-1", true);
+        assert_eq!(c.first().map(String::as_str), Some("resume"), "{c:?}");
+        assert_eq!(c.last().map(String::as_str), Some("th-1"), "{c:?}");
+        assert!(c.windows(2).any(|w| w == ["--model", "gpt-x"]), "{c:?}");
+        assert!(!terminal_args("codex", "", "gpt-x", "", false).iter().any(|t| t == "resume"));
+    }
+
+    #[test]
     fn chat_tab_key_belongs_to_its_worker_and_no_worker_can_own_it() {
         // Ethan 2026-09-30: the Chat tab is part of the worker, not a worker.
         // Its key must round-trip to the worker and be a name no real worker
@@ -2659,6 +3120,13 @@ mod tests {
         assert_eq!(companion_parent("mixpeek-override-chat"), None);
         assert_eq!(companion_parent("mixpeek-override"), None);
         assert_eq!(companion_parent("@chat"), None);
+        assert_eq!(companion_parent(&converse_key("mixpeek-override")), Some("mixpeek-override"));
+        assert_eq!(companion_parent("@converse"), None);
+        assert_eq!(lane_owner("w1@converse"), "w1");
+        assert_eq!(lane_owner("w1@chat"), "w1");
+        assert_eq!(lane_owner("w1"), "w1");
+        let (c, v) = (companion_meta_path_for("w1@chat").unwrap(), companion_meta_path_for("w1@converse").unwrap());
+        assert!(c.ends_with("w1.meta.json") && v.ends_with("w1.converse.meta.json"), "separate state: {c:?} {v:?}");
         assert_eq!(companion_parent("../x@chat"), None);
     }
 
@@ -3021,13 +3489,13 @@ mod companion_tests {
         };
         let key = companion_key(w);
         let body = json!({"text": "is the page public?", "msg_id": "m-1"});
-        let r = companion_route(&state, w, true, "send", None, &body, "some-helper", false).await;
+        let r = companion_route(&state, &companion_key(w), true, "send", None, &body, "some-helper", false).await;
         assert_eq!(r.status(), StatusCode::FORBIDDEN, "a lane cannot send into a Chat tab at all");
         assert!(!running(&key));
-        let r = companion_route(&state, w, true, "send", None, &body, "member:ethan@x.com", true).await;
+        let r = companion_route(&state, &companion_key(w), true, "send", None, &body, "member:ethan@x.com", true).await;
         assert_eq!(r.status(), StatusCode::OK, "a signed-in member is a person and starts it");
         assert!(running(&key), "the Chat tab is running after the member's send");
-        let r = companion_route(&state, w, true, "send", None, &body, "member:ethan@x.com", true).await;
+        let r = companion_route(&state, &companion_key(w), true, "send", None, &body, "member:ethan@x.com", true).await;
         let b = axum::body::to_bytes(r.into_body(), usize::MAX).await.unwrap();
         assert_eq!(serde_json::from_slice::<Value>(&b).unwrap()["deduped"], true, "a retry of the same msg_id runs nothing twice");
     }

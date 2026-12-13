@@ -253,39 +253,39 @@ func connectPageHTML(_ config: Config) -> String {
       * { box-sizing: border-box; margin: 0; padding: 0; }
       body {
         font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif;
-        background: #0d1117; color: #e6edf3;
+        background: #212121; color: #eeeeee;
         display: flex; align-items: center; justify-content: center;
         min-height: 100vh;
       }
       .container { width: 380px; }
       h1 { font-size: 1.6rem; font-weight: 700; margin-bottom: 6px; letter-spacing: -0.02em; }
-      .subtitle { color: #8b949e; font-size: 0.85rem; margin-bottom: 28px; }
+      .subtitle { color: #b0b0b0; font-size: 0.85rem; margin-bottom: 28px; }
       .input-row { display: flex; gap: 8px; margin-bottom: 20px; }
       input[type="text"] {
         flex: 1; padding: 10px 14px; border-radius: 8px;
-        border: 1px solid #30363d; background: #161b22; color: #e6edf3;
+        border: 1px solid #3f3f3f; background: #2a2a2a; color: #eeeeee;
         font-size: 0.9rem; outline: none;
       }
-      input[type="text"]:focus { border-color: #58a6ff; }
+      input[type="text"]:focus { border-color: #14ffec; }
       .btn {
         padding: 10px 20px; border-radius: 8px; border: none;
-        background: #238636; color: #fff; font-size: 0.9rem; font-weight: 600; cursor: pointer;
+        background: #14ffec; color: #212121; font-size: 0.9rem; font-weight: 600; cursor: pointer;
       }
-      .btn:hover { background: #2ea043; }
-      .divider { height: 1px; background: #21262d; margin: 4px 0 16px; }
-      .label { font-size: 0.75rem; color: #8b949e; text-transform: uppercase; letter-spacing: 0.04em; margin-bottom: 10px; }
+      .btn:hover { background: #5cfff2; }
+      .divider { height: 1px; background: #3f3f3f; margin: 4px 0 16px; }
+      .label { font-size: 0.75rem; color: #b0b0b0; text-transform: uppercase; letter-spacing: 0.04em; margin-bottom: 10px; }
       .conn-item {
         display: flex; align-items: center; gap: 10px; padding: 10px 12px;
         border-radius: 8px; cursor: pointer; border: 1px solid transparent;
       }
-      .conn-item:hover { background: #161b22; border-color: #30363d; }
+      .conn-item:hover { background: #2a2a2a; border-color: #3f3f3f; }
       .conn-info { flex: 1; min-width: 0; }
       .conn-name { font-size: 0.9rem; font-weight: 600; }
-      .conn-url { font-size: 0.78rem; color: #8b949e; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-      .conn-last { font-size: 0.7rem; color: #3fb950; }
-      .conn-remove { background: none; border: none; color: #8b949e; cursor: pointer; font-size: 0.85rem; padding: 4px; }
-      .conn-remove:hover { color: #f85149; }
-      .empty { color: #8b949e; font-size: 0.85rem; }
+      .conn-url { font-size: 0.78rem; color: #b0b0b0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+      .conn-last { font-size: 0.7rem; color: #4ade80; }
+      .conn-remove { background: none; border: none; color: #b0b0b0; cursor: pointer; font-size: 0.85rem; padding: 4px; }
+      .conn-remove:hover { color: #ff8a8a; }
+      .empty { color: #b0b0b0; font-size: 0.85rem; }
     </style>
     </head>
     <body>
@@ -541,7 +541,7 @@ class DashboardWindowController: NSWindowController, NSWindowDelegate, WKNavigat
         // title bar's height (32 pt) on every launch.
         if let frame = frame { window.setFrame(frame, display: false) }
         window.title = "amux"
-        window.backgroundColor = NSColor(red: 13/255, green: 17/255, blue: 23/255, alpha: 1)
+        window.backgroundColor = NSColor(red: 33/255, green: 33/255, blue: 33/255, alpha: 1)   // amux graphite #212121
         window.minSize = NSSize(width: 480, height: 400)
         window.tabbingIdentifier = "amux"
         // The title bar takes the dashboard's own colour: the page sets
@@ -1254,6 +1254,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNotifi
         startWorkspaceTracking()
         startTabDragTracking()
         startGlobeKey()
+        GlobalDictation.shared.start()
         applyOpenAtLogin()
         hotKeyHandler = { [weak self] in self?.toggleVisible() }
         registerHotKey()
@@ -2343,19 +2344,87 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNotifi
         guard zoomAllWindows || all else { return }
         let lv = min(300, max(25, level))
         let others = allPages.filter { $0 !== src }
-        var dashboard = 0, fallback = 0, pending = others.count
-        func done() {
-            pending -= 1
-            if pending == 0 { dlog("verdict=zoom_all level=\(lv) pages=\(others.count) dashboard=\(dashboard) page_zoom=\(fallback) reset=\(all ? 1 : 0)") }
-        }
         if others.isEmpty { dlog("verdict=zoom_all level=\(lv) pages=0 reset=\(all ? 1 : 0)"); return }
-        for p in others {
+        setZoom(others, level: lv) { dashboard, fallback, waiting in
+            dlog("verdict=zoom_all level=\(lv) pages=\(others.count) dashboard=\(dashboard) page_zoom=\(fallback) waiting=\(waiting) reset=\(all ? 1 : 0)")
+        }
+    }
+
+    /// Puts each of `pages` at `lv` percent and reports how many took the
+    /// dashboard's zoom, how many pageZoom, and how many have no page yet. A
+    /// tab still waiting to load (or unloaded to free memory) is left alone: its
+    /// page reads the level from the shared web storage when it loads, and a
+    /// pageZoom set on its blank stand-in would zoom the dashboard twice.
+    func setZoom(_ pages: [DashboardWindowController], level lv: Int, done: @escaping (Int, Int, Int) -> Void) {
+        var dashboard = 0, fallback = 0, waiting = 0, pending = pages.count
+        func one() { pending -= 1; if pending == 0 { done(dashboard, fallback, waiting) } }
+        if pages.isEmpty { done(0, 0, 0); return }
+        for p in pages {
+            if p.deferredURL != nil || p.discarded { waiting += 1; one(); continue }
             p.webView.evaluateJavaScript("typeof _applyZoom === 'function' ? (_zoomLevel = \(lv), _applyZoom(), 'dashboard') : 'none'") { r, _ in
                 if (r as? String) == "dashboard" { dashboard += 1 } else { p.webView.pageZoom = CGFloat(lv) / 100; fallback += 1 }
-                done()
+                one()
             }
         }
     }
+
+    /// Every page in `w`'s window: each of its tabs and the panes inside them.
+    func windowPages(of w: NSWindow) -> [DashboardWindowController] {
+        var seen = Set<ObjectIdentifier>()
+        var out: [DashboardWindowController] = []
+        for tw in w.tabbedWindows ?? [w] {
+            for c in controllers where c.window === tw {
+                for p in pages(under: c) where seen.insert(ObjectIdentifier(p)).inserted { out.append(p) }
+            }
+        }
+        return out
+    }
+
+    /// A zoom from the Settings window (its + and −, or Reset; app.js _zoomShare).
+    /// Settings belongs to the amux window you were in, the one Arrange acts on:
+    /// every tab and pane of that window takes the level whatever View > Zoom All
+    /// Windows says (Ethan, 2026-12-09: "when I change zoom/reset it should change
+    /// it for all tabs for that window"). Other windows follow as a zoom from a
+    /// tab does: Reset always, + and − with Zoom All Windows on.
+    func zoomFromSettings(level: Int, reset: Bool) {
+        let lv = min(300, max(25, level))
+        guard let w = arrangeTarget else {
+            dlog("verdict=settings_zoom_window level=\(lv) reset=\(reset ? 1 : 0) measured=0 n_considered=0 why_unmeasured=no_amux_window")
+            return
+        }
+        let mine = windowPages(of: w)
+        let tabs = (w.tabbedWindows ?? [w]).count
+        let wide = zoomAllWindows || reset
+        setZoom(mine, level: lv) { dashboard, fallback, waiting in
+            dlog("verdict=settings_zoom_window level=\(lv) reset=\(reset ? 1 : 0) measured=1 n_considered=\(mine.count) tabs=\(tabs) reached=\(dashboard + fallback) dashboard=\(dashboard) page_zoom=\(fallback) waiting=\(waiting) other_windows=\(wide ? 1 : 0)")
+        }
+        guard wide else { return }
+        let ids = Set(mine.map { ObjectIdentifier($0) })
+        let others = allPages.filter { !ids.contains(ObjectIdentifier($0)) }
+        setZoom(others, level: lv) { dashboard, fallback, waiting in
+            dlog("verdict=zoom_all level=\(lv) pages=\(others.count) dashboard=\(dashboard) page_zoom=\(fallback) waiting=\(waiting) reset=\(reset ? 1 : 0) source=settings")
+        }
+    }
+
+    /// The level of the tab shown in the window Settings belongs to, so the
+    /// Settings window's + and − start from what that window shows.
+    func settingsZoomSync(_ settingsPage: WKWebView) {
+        guard let w = arrangeTarget, let c = controllers.first(where: { $0.window === w }) else {
+            dlog("verdict=settings_zoom_synced measured=0 why_unmeasured=no_amux_window")
+            return
+        }
+        c.webView.evaluateJavaScript("typeof _zoomLevel === 'number' ? _zoomLevel : 0") { r, _ in
+            let n = (r as? NSNumber)?.intValue ?? 0
+            guard n > 0 else { dlog("verdict=settings_zoom_synced measured=0 why_unmeasured=window_page_has_no_zoom"); return }
+            settingsPage.evaluateJavaScript("typeof _applyZoom !== 'function' ? -1 : _zoomLevel === \(n) ? 0 : (_zoomLevel = \(n), _applyZoom(), 1)") { r, _ in
+                // -1 or nothing: the page is still loading; didFinish syncs it again.
+                let ch = (r as? NSNumber)?.intValue ?? -1
+                if ch < 0 { dlog("verdict=settings_zoom_synced measured=0 why_unmeasured=settings_page_not_ready level=\(n)"); return }
+                dlog("verdict=settings_zoom_synced measured=1 level=\(n) changed=\(ch) view=\(c.viewHash)")
+            }
+        }
+    }
+
     @objc func zoomIn(_ sender: Any?) { zoom("zoomIn") { $0.pageZoom = min(3, $0.pageZoom + 0.1) } }
     @objc func zoomOut(_ sender: Any?) { zoom("zoomOut") { $0.pageZoom = max(0.5, $0.pageZoom - 0.1) } }
     @objc func zoomReset(_ sender: Any?) { zoom("resetZoom") { $0.pageZoom = 1 } }

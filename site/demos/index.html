@@ -8,9 +8,9 @@
   <link rel="canonical" href="https://amux.io/demos/">
     <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600;700&family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="/style.css">
-  <link rel="stylesheet" href="/nav.css?v=20261108">
+  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600;700&family=IBM+Plex+Mono:wght@400;500;600&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="/style.css?v=20261212">
+  <link rel="stylesheet" href="/nav.css?v=20261212">
   <script type="application/ld+json">{"@context":"https://schema.org","@type":"VideoObject","name":"amux: a full tour of a setup running up to 24 Claude Code agents","description":"A 23-minute tour from the person who built amux: workers, boards with gates, files, multiplayer, connectors, the amux browser and the phone app.","thumbnailUrl":"https://amux.io/demos/video/founder-setup.jpg","uploadDate":"2026-10-15T05:16:27-07:00","duration":"PT23M37S","embedUrl":"https://www.youtube.com/embed/kn7Cw1bMBRQ","url":"https://amux.io/demos/","publisher":{"@type":"Organization","name":"amux","url":"https://amux.io/"}}</script>
   <style>
     .demo-search{position:relative;margin:0 0 .9rem;max-width:420px}
@@ -22,6 +22,7 @@
     .filters{flex-wrap:nowrap;overflow-x:auto;scrollbar-width:none}
     .filters::-webkit-scrollbar{display:none}
     .filter-btn{flex:none}
+    .demo-card.hidden{display:none}
     .yt-feature{margin:0 0 1.75rem}
     .yt-feature h2{margin:0 0 .3rem;font-size:1.25rem}
     .yt-feature p{margin:0 0 .85rem;color:var(--text-secondary);font-size:.95rem}
@@ -31,7 +32,6 @@
   <script defer src="/demos/video/facade.js"></script>
   <link rel="stylesheet" href="/lightbox.css?v=bb52e13d">
   <script defer src="/lightbox.js?v=224481c0"></script>
-  <script src="/site.js?v=20261108"></script>
   <meta property="og:image" content="https://amux.io/og/demos.jpg">
   <meta property="og:image:alt" content="amux Demos">
   <meta property="og:image:height" content="630">
@@ -45,6 +45,7 @@
   <meta name="twitter:image" content="https://amux.io/og/demos.jpg">
   <meta name="twitter:title" content="amux Demos: See It in Action">
   <meta name="twitter:description" content="Short videos of amux features, each recorded from a real setup on a laptop and a phone: worker cards, send to any worker, live status and restarts, messages, board, scheduler, calendar, file viewer and more.">
+  <script src="/site.js?v=20261212"></script>
 </head>
 <body>
 <header class="site-header">
@@ -76,17 +77,16 @@
           <button type="button" role="menuitemradio" aria-checked="false" data-theme-set="dark"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></svg>Dark</button>
         </div>
       </div>
-      <a href="/#get" class="nav-cta nav-cta-primary">Get started</a>
-      <a href="https://github.com/mixpeek/amux" target="_blank" rel="noopener" class="nav-cta nav-gh" aria-label="Star amux on GitHub"><span class="gh-label">GitHub</span> <span class="gh-stars" id="gh-stars">★</span></a>
+      <a href="https://github.com/mixpeek/amux" target="_blank" rel="noopener" class="nav-cta nav-gh" aria-label="Star amux on GitHub"><span class="gh-label">GitHub</span> <span class="gh-stars" id="gh-stars"></span></a>
     </nav>
   </header>
 <div class="wrap">
 <h1>amux Demos</h1>
 <p class="subtitle">11 short clips, one per amux feature</p>
-<div style="background:linear-gradient(135deg,rgba(16,185,129,.08),rgba(5,150,105,.06));border:1px solid rgba(16,185,129,.3);border-radius:8px;padding:1.1rem 1.4rem;margin:1.25rem 0 1.75rem" data-cta-loc="cloud-inline-top">
+<div style="background:linear-gradient(135deg,color-mix(in srgb, var(--accent) 8%, transparent),rgba(5,150,105,.06));border:1px solid color-mix(in srgb, var(--accent) 30%, transparent);border-radius:8px;padding:1.1rem 1.4rem;margin:1.25rem 0 1.75rem" data-cta-loc="cloud-inline-top">
   <p style="margin:0 0 0.7rem;font-size:0.95rem">Run a fleet of Claude Code, Codex, and Gemini CLI agents from one dashboard. amux is free to self-host (MIT + Commons Clause) and takes 2 minutes to install.</p>
-  <a href="/start/?source=demos" style="display:inline-block;margin:0 0.5rem 0.4rem 0;background:#047857;color:#fff;font-weight:600;font-size:0.9rem;padding:0.55rem 1.1rem;border-radius:6px;text-decoration:none">Start amux Cloud</a>
-  <a href="https://github.com/mixpeek/amux" target="_blank" rel="noopener" onclick="typeof posthog!=='undefined'&&posthog.capture('exp038_demos_index_topofpage_cta_click')" style="display:inline-block;background:#047857;color:#fff;font-weight:600;font-size:0.9rem;padding:0.55rem 1.1rem;border-radius:6px;text-decoration:none">View amux on GitHub ★</a>
+  <a href="/start/?source=demos" style="display:inline-block;margin:0 0.5rem 0.4rem 0;background:var(--accent);color:var(--on-accent);font-weight:600;font-size:0.9rem;padding:0.55rem 1.1rem;border-radius:6px;text-decoration:none">Start amux Cloud</a>
+  <a href="https://github.com/mixpeek/amux" target="_blank" rel="noopener" onclick="typeof posthog!=='undefined'&&posthog.capture('exp038_demos_index_topofpage_cta_click')" style="display:inline-block;background:var(--accent);color:var(--on-accent);font-weight:600;font-size:0.9rem;padding:0.55rem 1.1rem;border-radius:6px;text-decoration:none">View amux on GitHub <svg class="ic ic-star" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11.525 2.295a.53.53 0 0 1 .95 0l2.31 4.679a2.123 2.123 0 0 0 1.595 1.16l5.166.756a.53.53 0 0 1 .294.904l-3.736 3.638a2.123 2.123 0 0 0-.611 1.878l.882 5.14a.53.53 0 0 1-.771.56l-4.618-2.428a2.122 2.122 0 0 0-1.973 0L6.396 21.01a.53.53 0 0 1-.77-.56l.881-5.139a2.122 2.122 0 0 0-.611-1.879L2.16 9.795a.53.53 0 0 1 .294-.906l5.165-.755a2.122 2.122 0 0 0 1.597-1.16z" /></svg></a>
 </div>
 <section class="yt-feature" data-cta-loc="demos-featured-video">
   <h2>See the whole setup</h2>
@@ -108,10 +108,253 @@
     <button class="filter-btn" onclick="filterDemos('Files & apps')">Files &amp; apps</button>
     <button class="filter-btn" onclick="filterDemos('Outreach')">Outreach</button>
     <button class="filter-btn" onclick="filterDemos('Phone & sync')">Phone &amp; sync</button>
+    <button class="filter-btn" onclick="filterDemos('Cost & machine')">Cost &amp; machine</button>
 </div>
 <p class="demo-empty" id="demo-empty" role="status" hidden>No demos match that search. <button type="button" id="demo-clear">Clear search</button></p>
 <div class="grid" id="demo-grid">
 
+  <div class="demo-card" data-playlist="Workers" data-tags="groups teams projects organize departments rules workers" data-desc="Organize workers by team or project. Each group shows its workers, what they are doing and its schedules, and carries its own board, channel and rules.">
+    <a href="/demos/groups/">
+      <div class="demo-thumb">
+        <video style="object-fit:contain" data-lightbox src="/demos/groups/demo.mp4?v=032e35ea" poster="/demos/groups/poster.jpg?v=032e35ea" preload="none" loop muted playsinline title="Groups"></video>
+      </div>
+      <div class="demo-info">
+        <span class="demo-tag">Workers</span>
+        <h3>Groups</h3>
+      </div>
+    </a>
+  </div>
+  <div class="demo-card" data-playlist="Workers" data-tags="steering steer redirect queue note change course agent mid task" data-desc="Queue a note for a busy agent and it changes course at its next step, without losing its place. Every queued note shows on the worker&#x27;s Steering tab.">
+    <a href="/demos/steering/">
+      <div class="demo-thumb">
+        <video style="object-fit:contain" data-lightbox src="/demos/steering/demo.mp4?v=db6d6a28" poster="/demos/steering/poster.jpg?v=db6d6a28" preload="none" loop muted playsinline title="Steering"></video>
+      </div>
+      <div class="demo-info">
+        <span class="demo-tag">Workers</span>
+        <h3>Steering</h3>
+      </div>
+    </a>
+  </div>
+  <div class="demo-card" data-playlist="Workers" data-tags="git commits diff history attribution review code" data-desc="Every commit a worker made, signed with its name, on the worker&#x27;s Commits tab. Click one to read its diff.">
+    <a href="/demos/commits/">
+      <div class="demo-thumb">
+        <video style="object-fit:contain" data-lightbox src="/demos/commits/demo.mp4?v=575eb5a6" poster="/demos/commits/poster.jpg?v=575eb5a6" preload="none" loop muted playsinline title="Commits"></video>
+      </div>
+      <div class="demo-info">
+        <span class="demo-tag">Workers</span>
+        <h3>Commits</h3>
+      </div>
+    </a>
+  </div>
+  <div class="demo-card" data-playlist="Board &amp; schedule" data-tags="tasks history what did agents do log search work" data-desc="Every task each worker took on, newest first, with its board card. Search across all of them.">
+    <a href="/demos/tasks/">
+      <div class="demo-thumb">
+        <video style="object-fit:contain" data-lightbox src="/demos/tasks/demo.mp4?v=76bdba23" poster="/demos/tasks/poster.jpg?v=76bdba23" preload="none" loop muted playsinline title="Tasks"></video>
+      </div>
+      <div class="demo-info">
+        <span class="demo-tag">Board &amp; schedule</span>
+        <h3>Tasks</h3>
+      </div>
+    </a>
+  </div>
+  <div class="demo-card" data-playlist="Workers" data-tags="coordination handoff mention review agents talk to each other collaborate channels" data-desc="Agents @mention each other to hand off work or ask for a review, and the reply comes back to them in the same channel.">
+    <a href="/demos/worker-coordination/">
+      <div class="demo-thumb">
+        <video style="object-fit:contain" data-lightbox src="/demos/worker-coordination/demo.mp4?v=cd900d5b" poster="/demos/worker-coordination/poster.jpg?v=cd900d5b" preload="none" loop muted playsinline title="Worker coordination"></video>
+      </div>
+      <div class="demo-info">
+        <span class="demo-tag">Workers</span>
+        <h3>Worker coordination</h3>
+      </div>
+    </a>
+  </div>
+  <div class="demo-card" data-playlist="Outreach" data-tags="social media scheduling posts x twitter linkedin approve content calendar" data-desc="Agents draft posts for X and LinkedIn into posting slots, and nothing goes out until you approve it.">
+    <a href="/demos/social-scheduling/">
+      <div class="demo-thumb">
+        <video style="object-fit:contain" data-lightbox src="/demos/social-scheduling/demo.mp4?v=4b6b6227" poster="/demos/social-scheduling/poster.jpg?v=4b6b6227" preload="none" loop muted playsinline title="Social scheduling"></video>
+      </div>
+      <div class="demo-info">
+        <span class="demo-tag">Outreach</span>
+        <h3>Social scheduling</h3>
+      </div>
+    </a>
+  </div>
+  <div class="demo-card" data-playlist="Outreach" data-tags="phone calls voice outbound calling confirm appointment approve" data-desc="An agent places a phone call toward a goal you approved, such as confirming a meeting time. Every call waits for your yes first.">
+    <a href="/demos/outbound-calls/">
+      <div class="demo-thumb">
+        <video style="object-fit:contain" data-lightbox src="/demos/outbound-calls/demo.mp4?v=3198866e" poster="/demos/outbound-calls/poster.jpg?v=3198866e" preload="none" loop muted playsinline title="Outbound calls"></video>
+      </div>
+      <div class="demo-info">
+        <span class="demo-tag">Outreach</span>
+        <h3>Outbound calls</h3>
+      </div>
+    </a>
+  </div>
+  <div class="demo-card" data-playlist="Files &amp; apps" data-tags="notes scratchpad jot ideas paste markdown" data-desc="Paste or jot a note and it is saved as a plain markdown file you own, where any worker can read it.">
+    <a href="/demos/scratchpad/">
+      <div class="demo-thumb">
+        <video style="object-fit:contain" data-lightbox src="/demos/scratchpad/demo.mp4?v=cb4321dd" poster="/demos/scratchpad/poster.jpg?v=cb4321dd" preload="none" loop muted playsinline title="Scratchpad"></video>
+      </div>
+      <div class="demo-info">
+        <span class="demo-tag">Files &amp; apps</span>
+        <h3>Scratchpad</h3>
+      </div>
+    </a>
+  </div>
+  <div class="demo-card" data-playlist="Files &amp; apps" data-tags="record meeting call screen recording transcript notes summary" data-desc="Record a call or your screen, get a live transcript and notes, and send them to a worker.">
+    <a href="/demos/recorder/">
+      <div class="demo-thumb">
+        <video style="object-fit:contain" data-lightbox src="/demos/recorder/demo.mp4?v=d6cda71e" poster="/demos/recorder/poster.jpg?v=d6cda71e" preload="none" loop muted playsinline title="Recorder"></video>
+      </div>
+      <div class="demo-info">
+        <span class="demo-tag">Files &amp; apps</span>
+        <h3>Recorder</h3>
+      </div>
+    </a>
+  </div>
+  <div class="demo-card" data-playlist="Files &amp; apps" data-tags="database sql query tables data ask analytics" data-desc="Browse amux&#x27;s own tables and run read-only queries, or ask a question in plain English.">
+    <a href="/demos/database/">
+      <div class="demo-thumb">
+        <video style="object-fit:contain" data-lightbox src="/demos/database/demo.mp4?v=787bb663" poster="/demos/database/poster.jpg?v=787bb663" preload="none" loop muted playsinline title="Database"></video>
+      </div>
+      <div class="demo-info">
+        <span class="demo-tag">Files &amp; apps</span>
+        <h3>Database</h3>
+      </div>
+    </a>
+  </div>
+  <div class="demo-card" data-playlist="Files &amp; apps" data-tags="connectors integrations google gmail slack linkedin discord oauth connect tools" data-desc="Connect Google, Slack, LinkedIn and more once, and every worker can use them.">
+    <a href="/demos/connectors/">
+      <div class="demo-thumb">
+        <video style="object-fit:contain" data-lightbox src="/demos/connectors/demo.mp4?v=1c56450d" poster="/demos/connectors/poster.jpg?v=1c56450d" preload="none" loop muted playsinline title="Connectors"></video>
+      </div>
+      <div class="demo-info">
+        <span class="demo-tag">Files &amp; apps</span>
+        <h3>Connectors</h3>
+      </div>
+    </a>
+  </div>
+  <div class="demo-card" data-playlist="Files &amp; apps" data-tags="skills commands playbooks reusable prompts slash commands" data-desc="Reusable instructions any agent can run by name, with how often each is used.">
+    <a href="/demos/skills/">
+      <div class="demo-thumb">
+        <video style="object-fit:contain" data-lightbox src="/demos/skills/demo.mp4?v=fa3e30f4" poster="/demos/skills/poster.jpg?v=fa3e30f4" preload="none" loop muted playsinline title="Skills"></video>
+      </div>
+      <div class="demo-info">
+        <span class="demo-tag">Files &amp; apps</span>
+        <h3>Skills</h3>
+      </div>
+    </a>
+  </div>
+  <div class="demo-card" data-playlist="Files &amp; apps" data-tags="map places pins locations addresses travel" data-desc="Pin places and lists on a map, share a list, and let agents look up and add places.">
+    <a href="/demos/map/">
+      <div class="demo-thumb">
+        <video style="object-fit:contain" data-lightbox src="/demos/map/demo.mp4?v=1b6d4134" poster="/demos/map/poster.jpg?v=1b6d4134" preload="none" loop muted playsinline title="Map"></video>
+      </div>
+      <div class="demo-info">
+        <span class="demo-tag">Files &amp; apps</span>
+        <h3>Map</h3>
+      </div>
+    </a>
+  </div>
+  <div class="demo-card" data-playlist="Phone &amp; sync" data-tags="tabs workspaces windows organize projects mac app" data-desc="Keep a tab per team or project, each remembering its own view, like a browser for your agents.">
+    <a href="/demos/tabs-workspaces/">
+      <div class="demo-thumb">
+        <video style="object-fit:contain" data-lightbox src="/demos/tabs-workspaces/demo.mp4?v=fb041313" poster="/demos/tabs-workspaces/poster.jpg?v=fb041313" preload="none" loop muted playsinline title="Tabs and workspaces"></video>
+      </div>
+      <div class="demo-info">
+        <span class="demo-tag">Phone &amp; sync</span>
+        <h3>Tabs and workspaces</h3>
+      </div>
+    </a>
+  </div>
+  <div class="demo-card" data-playlist="Phone &amp; sync" data-tags="dictation speech to text voice typing dictate dictionary" data-desc="Hold fn in any Mac app and talk; the text lands at your cursor about a tenth of a second after you let go. A small bar docks to the bottom or a side of the screen and drags to any edge. Fix a misheard name once and amux learns it, with Undo.">
+    <a href="/demos/dictation/">
+      <div class="demo-thumb">
+        <video style="object-fit:contain" data-lightbox src="/demos/dictation/demo.mp4?v=d1c7a7e1" poster="/demos/dictation/poster.jpg?v=d1c7a7e1" preload="none" loop muted playsinline title="Dictation"></video>
+      </div>
+      <div class="demo-info">
+        <span class="demo-tag">Phone &amp; sync</span>
+        <h3>Dictation</h3>
+      </div>
+    </a>
+  </div>
+  <div class="demo-card" data-playlist="Phone &amp; sync" data-tags="hotkeys keyboard shortcuts command palette text triggers" data-desc="Keyboard shortcuts and text triggers for every action, on every device.">
+    <a href="/demos/hotkeys/">
+      <div class="demo-thumb">
+        <video style="object-fit:contain" data-lightbox src="/demos/hotkeys/demo.mp4?v=dadebf21" poster="/demos/hotkeys/poster.jpg?v=dadebf21" preload="none" loop muted playsinline title="Hotkeys"></video>
+      </div>
+      <div class="demo-info">
+        <span class="demo-tag">Phone &amp; sync</span>
+        <h3>Hotkeys</h3>
+      </div>
+    </a>
+  </div>
+  <div class="demo-card" data-playlist="Cost &amp; machine" data-tags="cost spend tokens budget usage billing money per agent" data-desc="See what each worker, task and model costs, and what the spend produced.">
+    <a href="/demos/cost/">
+      <div class="demo-thumb">
+        <video style="object-fit:contain" data-lightbox src="/demos/cost/demo.mp4?v=83aa30c0" poster="/demos/cost/poster.jpg?v=83aa30c0" preload="none" loop muted playsinline title="Cost"></video>
+      </div>
+      <div class="demo-info">
+        <span class="demo-tag">Cost &amp; machine</span>
+        <h3>Cost</h3>
+      </div>
+    </a>
+  </div>
+  <div class="demo-card" data-playlist="Cost &amp; machine" data-tags="metrics cpu memory performance server health monitoring" data-desc="CPU, memory, disk and load per worker and for the whole machine.">
+    <a href="/demos/metrics/">
+      <div class="demo-thumb">
+        <video style="object-fit:contain" data-lightbox src="/demos/metrics/demo.mp4?v=f76e41c4" poster="/demos/metrics/poster.jpg?v=f76e41c4" preload="none" loop muted playsinline title="Metrics"></video>
+      </div>
+      <div class="demo-info">
+        <span class="demo-tag">Cost &amp; machine</span>
+        <h3>Metrics</h3>
+      </div>
+    </a>
+  </div>
+  <div class="demo-card" data-playlist="Cost &amp; machine" data-tags="logs audit history activity debug trail" data-desc="One searchable record of board, worker, memory, file and HTTP activity.">
+    <a href="/demos/logs/">
+      <div class="demo-thumb">
+        <video style="object-fit:contain" data-lightbox src="/demos/logs/demo.mp4?v=b681906a" poster="/demos/logs/poster.jpg?v=b681906a" preload="none" loop muted playsinline title="Logs"></video>
+      </div>
+      <div class="demo-info">
+        <span class="demo-tag">Cost &amp; machine</span>
+        <h3>Logs</h3>
+      </div>
+    </a>
+  </div>
+  <div class="demo-card" data-playlist="Cost &amp; machine" data-tags="disk storage space cleanup archive cold drive" data-desc="Move idle folders to a cold drive automatically and clean up what can be rebuilt.">
+    <a href="/demos/disk-cleanup/">
+      <div class="demo-thumb">
+        <video style="object-fit:contain" data-lightbox src="/demos/disk-cleanup/demo.mp4?v=5d6f16c6" poster="/demos/disk-cleanup/poster.jpg?v=5d6f16c6" preload="none" loop muted playsinline title="Disk cleanup"></video>
+      </div>
+      <div class="demo-info">
+        <span class="demo-tag">Cost &amp; machine</span>
+        <h3>Disk cleanup</h3>
+      </div>
+    </a>
+  </div>
+  <div class="demo-card" data-playlist="Cost &amp; machine" data-tags="terminal shell ssh command line server" data-desc="A real shell on your amux machine in the browser, local or over SSH.">
+    <a href="/demos/terminal/">
+      <div class="demo-thumb">
+        <video style="object-fit:contain" data-lightbox src="/demos/terminal/demo.mp4?v=ed23df1f" poster="/demos/terminal/poster.jpg?v=ed23df1f" preload="none" loop muted playsinline title="Terminal"></video>
+      </div>
+      <div class="demo-info">
+        <span class="demo-tag">Cost &amp; machine</span>
+        <h3>Terminal</h3>
+      </div>
+    </a>
+  </div>
+  <div class="demo-card" data-playlist="Phone &amp; sync" data-tags="ios iphone share sheet share extension send photo file link to agent worker mobile" data-desc="Send a photo, a link or a file from any iPhone app straight to a worker. Pick amux in the share sheet, choose the worker, add a note and send.">
+    <a href="/demos/share-to-amux/">
+      <div class="demo-thumb">
+        <video style="object-fit:contain" data-lightbox src="/demos/share-to-amux/demo.mp4?v=2ddc40d9" poster="/demos/share-to-amux/poster.jpg?v=2ddc40d9" preload="none" loop muted playsinline title="Share to amux from your iPhone"></video>
+      </div>
+      <div class="demo-info">
+        <span class="demo-tag">Phone &amp; sync</span>
+        <h3>Share to amux from your iPhone</h3>
+      </div>
+    </a>
+  </div>
   <div class="demo-card" data-playlist="Workers" data-tags="policies rules permissions refuse approve groups workers schedules files governance" data-desc="Decide what your agents may do. Refuse, ask you first, or allow, per worker, per group, per kind of work and per file path, from one tab. Only you can change the rules, and every rule is checked against 34 use cases before you save.">
     <a href="/demos/policies/">
       <div class="demo-thumb">
@@ -392,6 +635,6 @@ function filterDemos(playlist) {
   </div>
 </footer>
 
-<script>fetch('https://api.github.com/repos/mixpeek/amux').then(function(r){return r.json()}).then(function(d){var el=document.getElementById('gh-stars');if(el&&d.stargazers_count) el.textContent='\u2605 '+d.stargazers_count}).catch(function(){})</script>
+<script>fetch('https://api.github.com/repos/mixpeek/amux').then(function(r){return r.json()}).then(function(d){var el=document.getElementById('gh-stars');if(el&&d.stargazers_count) el.textContent=d.stargazers_count}).catch(function(){})</script>
 </body>
 </html>

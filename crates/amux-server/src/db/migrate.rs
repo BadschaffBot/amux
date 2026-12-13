@@ -1061,13 +1061,18 @@ const MIGRATIONS: &[Migration] = &[
     },
     Migration {
         version: 200,
-        name: "0200_task_attempts_card_version",
-        sql: include_str!("../../migrations/0200_task_attempts_card_version.sql"),
+        name: "0200_dictation_history_clip",
+        sql: include_str!("../../migrations/0200_dictation_history_clip.sql"),
     },
     Migration {
         version: 201,
-        name: "0201_admission_card_versions",
-        sql: include_str!("../../migrations/0201_admission_card_versions.sql"),
+        name: "0201_task_attempts_card_version",
+        sql: include_str!("../../migrations/0201_task_attempts_card_version.sql"),
+    },
+    Migration {
+        version: 202,
+        name: "0202_admission_card_versions",
+        sql: include_str!("../../migrations/0202_admission_card_versions.sql"),
     },
 ];
 

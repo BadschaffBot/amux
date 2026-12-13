@@ -2375,6 +2375,85 @@ pub(crate) struct BackgroundJob {
     pub label: String,
     pub elapsed_s: i64,
     pub waiting: bool,
+    /// A wait loop on a process pattern (`while pgrep -f X`): the pattern and
+    /// how many processes on the machine match it now, any worker's.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub waits_on: Option<WaitsOn>,
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub(crate) struct WaitsOn {
+    pub pattern: String,
+    pub matching_now: usize,
+    /// How many of those matches are other Bash-tool shells whose own text
+    /// names the pattern: wait loops like this one, which pgrep sees too.
+    pub other_loops: usize,
+}
+
+/// The process pattern a wait loop polls: `while pgrep -f "X"` / `until !
+/// pgrep X`. AF-1843, 12-12: amux-app read as "land_gate.py, waiting" for six
+/// hours. The job was `while pgrep -f "land_gate.py"; do sleep 15; done`,
+/// which waits until NO lane on the machine runs a gate, and gates run all
+/// day; the label named the script it waited on as if it were the job.
+fn watch_pgrep_pattern(cmd: &str) -> Option<String> {
+    let c = strip_env_settings(cmd);
+    let mut rest = c[c.find("pgrep ")? + 6..].trim_start();
+    // Skip flags (`-f`, `-x`); the first other word is the pattern.
+    while rest.starts_with('-') {
+        rest = rest.split_once(char::is_whitespace).map_or("", |(_, r)| r).trim_start();
+    }
+    // A quoted pattern may hold spaces: take it to its closing quote.
+    let pat = match rest.chars().next()? {
+        q @ ('"' | '\'') => rest[1..].split(q).next()?,
+        _ => rest.split(|ch: char| ch.is_whitespace() || matches!(ch, ';' | '>' | '&' | '|')).next()?,
+    };
+    (!pat.is_empty()).then(|| pat.to_string())
+}
+
+/// Count, from `ps -axo pid=,args=` over the WHOLE machine, the processes each
+/// pgrep wait loop is waiting out, and say it in the label. A process counts
+/// when its command line holds the pattern and it is neither a pgrep nor a
+/// Bash-tool shell whose own text names the pattern (the loop itself and its
+/// kin). af2ae34c5 counted from the lanes' own shells only and said "0 now"
+/// beside two running gates. A loop past 30 minutes with matches still
+/// running logs wait_loop_on_shared_pattern.
+fn recount_waits(jobs: &mut BTreeMap<String, Vec<BackgroundJob>>, all_args: &str) {
+    let procs: Vec<(&str, &str)> = all_args.lines()
+        .filter_map(|l| l.trim_start().split_once(char::is_whitespace).map(|(pid, a)| (pid, a.trim())))
+        .filter(|(_, a)| !a.is_empty())
+        .collect();
+    for (session, list) in jobs.iter_mut() {
+        for j in list.iter_mut() {
+            let Some(w) = j.waits_on.as_mut() else { continue };
+            // What the loop's own pgrep sees: everything naming the pattern
+            // but pgrep itself and this loop's shell (its ancestor, which BSD
+            // pgrep skips). OTHER wait loops count: on 12-13 five loops of
+            // mxp-solutions-pages, each `while pgrep -f tiles_round.py`, had
+            // waited 7.5-8.3 h with no tiles_round.py running, each kept alive
+            // by the others' shells. decb2790b left those shells out and read
+            // "0 now" beside them.
+            let hits: Vec<&str> = procs.iter()
+                .filter(|(pid, a)| *pid != j.pid && a.contains(w.pattern.as_str()) && !a.starts_with("pgrep") && !a.contains("/pgrep "))
+                .map(|(_, a)| *a)
+                .collect();
+            w.matching_now = hits.len();
+            w.other_loops = hits.iter().filter(|a| a.contains("eval '") && a.contains("pgrep")).count();
+            j.label = if w.other_loops > 0 {
+                format!("waiting until no {} runs ({} now, {} of them wait loops like this one)", w.pattern, w.matching_now, w.other_loops)
+            } else {
+                format!("waiting until no {} runs ({} now)", w.pattern, w.matching_now)
+            };
+            if j.elapsed_s > 300 && w.matching_now > 0 && w.matching_now == w.other_loops {
+                tracing::warn!(session = %session, pid = %j.pid, pattern = %w.pattern, loops = w.other_loops,
+                    waited_s = j.elapsed_s, measured = true, n_considered = procs.len(), verdict = "wait_loops_hold_each_other",
+                    "wait loops on one pattern are keeping each other alive: each pgrep sees the others' shells, and nothing else matches, so none of them will end");
+            } else if j.elapsed_s > 1800 && w.matching_now > 0 {
+                tracing::warn!(session = %session, pid = %j.pid, pattern = %w.pattern, matching_now = w.matching_now,
+                    waited_s = j.elapsed_s, measured = true, n_considered = procs.len(), verdict = "wait_loop_on_shared_pattern",
+                    "a worker's wait loop is waiting for a process pattern to vanish machine-wide, and it is still running; other lanes may keep it alive for good");
+            }
+        }
+    }
 }
 
 /// session -> the pids of the Bash-tool shells directly under its `claude`.
@@ -2508,7 +2587,16 @@ fn background_jobs_from_ps(shells: &BTreeMap<String, Vec<String>>, ps_args: &str
     for (session, pids) in shells {
         let mut jobs: Vec<BackgroundJob> = pids.iter().filter_map(|p| by_pid.get(p).map(|(secs, args)| {
             let cmd = shell_command(args);
-            BackgroundJob { pid: p.clone(), label: job_label(&cmd), elapsed_s: *secs, waiting: is_watch_command(&cmd) }
+            let waiting = is_watch_command(&cmd);
+            // The count needs every process on the machine, which this `ps`
+            // (only the lanes' own shells) does not have: recount_waits fills it.
+            let waits_on = waiting.then(|| watch_pgrep_pattern(&cmd)).flatten()
+                .map(|pattern| WaitsOn { pattern, matching_now: 0, other_loops: 0 });
+            let label = match &waits_on {
+                Some(w) => format!("waiting until no {} runs", w.pattern),
+                None => job_label(&cmd),
+            };
+            BackgroundJob { pid: p.clone(), label, elapsed_s: *secs, waiting, waits_on }
         })).collect();
         jobs.sort_by_key(|j| std::cmp::Reverse(j.elapsed_s));
         if !jobs.is_empty() { out.insert(session.clone(), jobs); }
@@ -3069,6 +3157,15 @@ impl FleetSignals {
                             .stderr(std::process::Stdio::null());
                         if let Some(args_out) = run_bounded(c, probe_budget(), "ps/jobs") {
                             background_jobs = background_jobs_from_ps(&shells, &args_out);
+                            if background_jobs.values().flatten().any(|j| j.waits_on.is_some()) {
+                                let mut all = std::process::Command::new("ps");
+                                all.args(["-axo", "pid=,args="])
+                                    .stdout(std::process::Stdio::piped())
+                                    .stderr(std::process::Stdio::null());
+                                if let Some(all_args) = run_bounded(all, probe_budget(), "ps/wait-patterns") {
+                                    recount_waits(&mut background_jobs, &all_args);
+                                }
+                            }
                             // A shell running a script is work even while that
                             // script sleeps between writes; only lanes whose
                             // every job is a watch loop stay "only waiting".
@@ -5782,7 +5879,7 @@ pub(crate) fn invalidate_if_built_before(ts: f64) -> bool {
 /// same isolation and local-member filters apply as on the full list.
 /// True for a Chat tab's companion session, which the share picker hides.
 fn is_chat_companion_row(name: &str, companion_of: Option<&str>) -> bool {
-    name.ends_with("@chat") || companion_of.is_some_and(|c| !c.trim().is_empty())
+    super::chat_worker::companion_parent(name).is_some() || companion_of.is_some_and(|c| !c.trim().is_empty())
 }
 
 async fn picker_sessions() -> String {
@@ -6969,8 +7066,11 @@ pub(super) fn python_fleet_sessions(signals: &FleetSignals) -> Vec<serde_json::V
             // Why a `waiting` lane is waiting, and proof a lane is genuinely
             // busy: the dashboard renders both — a status with no visible
             // reason is a status nobody can act on (ethos rule 4).
-            "composer_stuck_since": meta["composer_stuck_since"].as_i64().unwrap_or(0),
-            "composer_preview": meta["composer_preview"].as_str().unwrap_or(""),
+            // Only while the lane runs: a stopped lane has no composer, and its
+            // last stamp read as stuck text for 43 and 89 days (mxp-gs12
+            // "/exit", lifecycle-haiku-r3-0915 a shell job line; 12-13).
+            "composer_stuck_since": if is_running { meta["composer_stuck_since"].as_i64().unwrap_or(0) } else { 0 },
+            "composer_preview": if is_running { meta["composer_preview"].as_str().unwrap_or("") } else { "" },
             "agents_working": signals.subagents_working(&name),
             // Published so the toggle can render its CURRENT state instead of
             // guessing, and so a value supplied by a group or global layer shows
@@ -11910,8 +12010,41 @@ Checked, nothing of mine was at risk, no action needed from you.
         let args = format!("102 1:02:05 {}\n202 3:00 {}\n",
             wrap("cd /w && bash etl_rest2.sh"), wrap("until grep -q done log; do sleep 15; done"));
         let jobs = super::background_jobs_from_ps(&shells, &args);
-        assert_eq!(jobs["tsp"], vec![super::BackgroundJob { pid: "102".into(), label: "etl_rest2.sh".into(), elapsed_s: 3725, waiting: false }]);
+        assert_eq!(jobs["tsp"], vec![super::BackgroundJob { pid: "102".into(), label: "etl_rest2.sh".into(), elapsed_s: 3725, waiting: false, waits_on: None }]);
         assert!(jobs["lfv"][0].waiting, "an until/sleep loop only waits");
+
+        // AF-1843: a loop waiting for a pattern to vanish machine-wide says
+        // so, with how many processes match now (two other lanes' gates here),
+        // instead of wearing the name of the script it waits on.
+        // The jobs `ps` holds ONLY the lanes' own shells, as in production;
+        // af2ae34c5's fixture put the gates in that same text and passed while
+        // the live count read 0 beside two running gates.
+        let loop_cmd = wrap("while pgrep -f \"land_gate.py\" >/dev/null; do sleep 15; done");
+        let args = format!("102 6:11:39 {loop_cmd}\n");
+        let only_tsp: std::collections::BTreeMap<String, Vec<String>> = [("tsp".to_string(), vec!["102".to_string()])].into();
+        let mut waits = super::background_jobs_from_ps(&only_tsp, &args);
+        assert_eq!(waits["tsp"][0].label, "waiting until no land_gate.py runs", "no count before the machine-wide read");
+        let machine = format!("102 {loop_cmd}\n301 python3 scripts/land_gate.py\n302 /usr/bin/Python scripts/land_gate.py\n303 pgrep -f land_gate.py\n304 /bin/zsh\n");
+        super::recount_waits(&mut waits, &machine);
+        let j = &waits["tsp"][0];
+        assert!(j.waiting);
+        assert_eq!(j.waits_on, Some(super::WaitsOn { pattern: "land_gate.py".into(), matching_now: 2, other_loops: 0 }),
+            "the two gates; not the loop's own shell, not pgrep");
+
+        // Loops that hold each other (12-13, mxp-solutions-pages): with no
+        // tiles_round.py running, each loop still sees the other's shell.
+        let a = wrap("while pgrep -f tiles_round.py >/dev/null; do sleep 30; done");
+        let two: std::collections::BTreeMap<String, Vec<String>> = [("msp".to_string(), vec!["501".to_string(), "502".to_string()])].into();
+        let mut held = super::background_jobs_from_ps(&two, &format!("501 8:00:00 {a}\n502 7:30:00 {a}\n"));
+        super::recount_waits(&mut held, &format!("501 {a}\n502 {a}\n503 pgrep -f tiles_round.py\n"));
+        for j in &held["msp"] {
+            assert_eq!(j.waits_on.as_ref().map(|w| (w.matching_now, w.other_loops)), Some((1, 1)), "{}", j.pid);
+            assert_eq!(j.label, "waiting until no tiles_round.py runs (1 now, 1 of them wait loops like this one)");
+        }
+        assert_eq!(j.label, "waiting until no land_gate.py runs (2 now)");
+        assert_eq!(super::watch_pgrep_pattern("until ! pgrep -f 'cargo test'; do sleep 5; done").as_deref(), Some("cargo test"));
+        assert_eq!(super::watch_pgrep_pattern("while pgrep -x node>/dev/null; do sleep 5; done").as_deref(), Some("node"));
+        assert_eq!(super::watch_pgrep_pattern("until grep -q done log; do sleep 15; done"), None);
 
         // On the row: the jobs, with their age.
         let mut s = signals();
@@ -11924,9 +12057,9 @@ Checked, nothing of mine was at risk, no action needed from you.
         // AF-1730: 89 jobs became a 44-65 KB session read. Running ones first, then the oldest, five at most.
         let mut many = Vec::new();
         for i in 0..40 {
-            many.push(super::BackgroundJob { pid: format!("{}", 1000 + i), label: format!("w{i}"), elapsed_s: i, waiting: true });
+            many.push(super::BackgroundJob { pid: format!("{}", 1000 + i), label: format!("w{i}"), elapsed_s: i, waiting: true, waits_on: None });
         }
-        many.push(super::BackgroundJob { pid: "9".into(), label: "build".into(), elapsed_s: 1, waiting: false });
+        many.push(super::BackgroundJob { pid: "9".into(), label: "build".into(), elapsed_s: 1, waiting: false, waits_on: None });
         let mut s = signals();
         s.background_jobs.insert("tsp".into(), many);
         let p = s.status_projection("tsp", "idle", "report", &serde_json::Map::new());

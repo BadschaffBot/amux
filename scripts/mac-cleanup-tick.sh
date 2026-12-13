@@ -562,6 +562,13 @@ CPU_IDLE_MAX_PCT=${AMUX_CLEANUP_CPU_IDLE_MAX_PCT:-25}   # high load only counts 
 # the niced share sampled now.
 NICED_PS_CMD=${AMUX_CLEANUP_NICED_PS_CMD:-ps -axo nice=,%cpu=}
 NICED_MIN=${AMUX_CLEANUP_NICED_MIN:-10}
+# Load counts queued niced threads and threads waiting off the CPU, and the
+# tick can only subtract the RUNNING niced CPU, so a load over the cores still
+# read as contention while normal-priority work had room (cpu RCA
+# 20261212-101111: load15 32-36/28 while normal-priority work used 850-1690%
+# of 2800%). A cpu constraint therefore also needs normal-priority CPU over
+# this share of the cores.
+CPU_NORMAL_SHARE=${AMUX_CLEANUP_CPU_NORMAL_SHARE:-0.75}
 # The same holds for one process: a hog at nice >= NICED_MIN yields the CPU to
 # every worker, so it is reported, not escalated (hog RCAs 20261101-184920 and
 # 20261106-135859: a research lane's build_runs.py and backend's clf_screen.py,
@@ -2590,14 +2597,28 @@ worktree_trash_delete_bg() { # [reaped into it this tick]
   echo "mac-cleanup: worktree trash: $now reaped this tick moved there; $n entr(ies) in $t, deleting in the background (pid $pid, nice 15, outside the tick's budget) (verdict=worktree_trash_delete_started)"
 }
 
+# wt_list_once <toplevel> <cache dir>: `git worktree list --porcelain`, read once
+# per repository per tick. A worktree this tick removes stays listed; the list is
+# only read to confirm a candidate is a real worktree, and `git worktree remove`
+# re-checks it.
+wt_list_once() {
+  local f="$2/$(printf '%s' "$1" | tr -c 'A-Za-z0-9' '_')"
+  [ -f "$f" ] || git -C "$1" worktree list --porcelain > "$f" 2>/dev/null || true
+  cat "$f"
+}
+
 reap_idle_worktrees() { # <roots> <idle_hours> <dry:0|1>
   local roots=$1 idle_h=$2 dry=${3:-0}
   local cands lsofsnap t0 d rc n_notreal=0 n_dirty=0 n_unmerged=0 n_active=0 n_open=0 n_unk=0 n_over=0 n_fail=0 handles=measured
   local gitdir toplevel head remote_hit real_d wt_line wt_path real_wt found_self up cherry crc n_landed=0 how trc n_trashed=0
   local judged_db="${STATE_DIR:-${TMPDIR:-/tmp}}/worktree-judged.tsv" judged_now
+  local n_active_early=0
   WORKTREES_FOUND=0; WORKTREES_ELIGIBLE=0; WORKTREES_REAPED=0
   t0=$(date +%s)
   cands=$(mktemp "${TMPDIR:-/tmp}/wt-cands.XXXXXX"); lsofsnap=$(mktemp "${TMPDIR:-/tmp}/wt-lsof.XXXXXX")
+  # One `git worktree list` per repository per tick, not per candidate: 1.1 s
+  # each on mixpeek's 208 worktrees, a third of a judgment (RCA 20261213-071129).
+  local wtlists; wtlists=$(mktemp -d "${TMPDIR:-/tmp}/wt-lists.XXXXXX")
   find_detached_worktrees "$roots" "$WORKTREE_DEPTH" "$WORKTREE_SCAN_S" > "$cands"
   sort -u "$cands" -o "$cands"
   judged_now=$(mktemp "${TMPDIR:-/tmp}/wt-judged.XXXXXX")
@@ -2613,7 +2634,7 @@ reap_idle_worktrees() { # <roots> <idle_hours> <dry:0|1>
   if $LSOF_CMD > "$lsofsnap" 2>/dev/null && [ -s "$lsofsnap" ]; then :; else handles=UNMEASURED; fi
   if [ "$handles" = UNMEASURED ]; then
     echo "mac-cleanup: scratch worktrees: found ${WORKTREES_FOUND} under ${WORKTREE_ROOTS_SCANNED} root(s), scan complete=${WORKTREE_SCAN_COMPLETE}, open handles UNMEASURED (lsof produced nothing): reaped 0, nothing is deleted without it"
-    rm -f -- "${cands:?}" "${lsofsnap:?}" "${judged_now:-}"; return 0
+    rm -f -- "${cands:?}" "${lsofsnap:?}" "${judged_now:-}"; rm -rf -- "${wtlists:?}"; return 0
   fi
   while IFS= read -r d; do
     [ -d "$d" ] || continue
@@ -2621,6 +2642,15 @@ reap_idle_worktrees() { # <roots> <idle_hours> <dry:0|1>
     printf '%s\t%s\n' "$(date +%s)" "$d" >> "$judged_now"
     gitdir=$(sed -n 's/^gitdir: //p' "$d/.git" 2>/dev/null)
     [ -n "$gitdir" ] && [ -d "$gitdir" ] || { n_notreal=$((n_notreal+1)); continue; }
+    # A checkout whose HEAD or reflog moved inside the idle window is active: say
+    # so before any git command. Judging one costs about 3.5 s of git at load 50
+    # (worktree list, for-each-ref, cherry, status), and the 11:13 tick on 12-13
+    # spent 178 s judging 43 of 120 while landed, idle ones waited for rotation
+    # (Mac RCA 20261213-111226). The same check runs again below; this one only
+    # moves it ahead of the cost.
+    if [ -n "$(find "$gitdir/HEAD" "$gitdir/logs/HEAD" -mmin "-$(( idle_h * 60 ))" -print 2>/dev/null | head -1)" ]; then
+      n_active=$((n_active+1)); n_active_early=$((n_active_early+1)); continue
+    fi
     # The worktree's own admin dir names the real repo toplevel two levels up
     # (.../.git/worktrees/<name>). Resolving it there, not by trusting $d, means
     # a worktree pointed at by a stale or hand-edited .git file cannot walk this
@@ -2640,7 +2670,7 @@ reap_idle_worktrees() { # <roots> <idle_hours> <dry:0|1>
       case "$wt_line" in worktree\ *) wt_path=${wt_line#worktree } ;; *) continue ;; esac
       real_wt=$(cd "$wt_path" 2>/dev/null && pwd -P) || continue
       if [ "$real_wt" = "$real_d" ]; then found_self=yes; break; fi
-    done < <(git -C "$toplevel" worktree list --porcelain 2>/dev/null)
+    done < <(wt_list_once "$toplevel" "$wtlists")
     [ "$found_self" = yes ] || { n_notreal=$((n_notreal+1)); continue; }
     head=$(git -C "$d" rev-parse HEAD 2>/dev/null)
     [ -n "$head" ] || { n_dirty=$((n_dirty+1)); continue; }
@@ -2697,7 +2727,7 @@ reap_idle_worktrees() { # <roots> <idle_hours> <dry:0|1>
       n_fail=$((n_fail+1)); echo "mac-cleanup:   FAILED to remove worktree $d (git worktree remove refused -- left in place)"
     fi
   done < "$cands"
-  echo "mac-cleanup: scratch worktrees: found ${WORKTREES_FOUND} under ${WORKTREE_ROOTS_SCANNED} root(s), scan complete=${WORKTREE_SCAN_COMPLETE} (${WORKTREES_FROM_REGISTRY:-0} from git's worktree registry), eligible ${WORKTREES_ELIGIBLE}, reaped ${WORKTREES_REAPED}, kept: not-a-real-worktree ${n_notreal}, dirty ${n_dirty}, unmerged ${n_unmerged}, active ${n_active}, open ${n_open}, unmeasured ${n_unk}, over budget ${n_over}, failed ${n_fail}; eligible because their commits landed under new shas ${n_landed}$([ "$n_over" -gt 0 ] && echo "; the ${n_over} not judged go first next tick (verdict=worktree_judged_rotated)")"
+  echo "mac-cleanup: scratch worktrees: found ${WORKTREES_FOUND} under ${WORKTREE_ROOTS_SCANNED} root(s), scan complete=${WORKTREE_SCAN_COMPLETE} (${WORKTREES_FROM_REGISTRY:-0} from git's worktree registry), eligible ${WORKTREES_ELIGIBLE}, reaped ${WORKTREES_REAPED}, kept: not-a-real-worktree ${n_notreal}, dirty ${n_dirty}, unmerged ${n_unmerged}, active ${n_active}, open ${n_open}, unmeasured ${n_unk}, over budget ${n_over}, failed ${n_fail}; ${n_active_early} active told from their reflog before any git call; eligible because their commits landed under new shas ${n_landed}$([ "$n_over" -gt 0 ] && echo "; the ${n_over} not judged go first next tick (verdict=worktree_judged_rotated)")"
   [ "$dry" = 1 ] || worktree_trash_delete_bg "$n_trashed"
   # The ledger keeps this pass's judgements and the earlier ones of candidates
   # still present; a removed or vanished checkout drops out. getline in BEGIN,
@@ -2710,7 +2740,7 @@ reap_idle_worktrees() { # <roots> <idle_hours> <dry:0|1>
         !($2 in now) && ($2 in cur)' "$judged_db"
     } > "$judged_db.tmp.$$" && mv -f "$judged_db.tmp.$$" "$judged_db"
   fi
-  rm -f -- "${cands:?}" "${lsofsnap:?}" "${judged_now:?}"
+  rm -f -- "${cands:?}" "${lsofsnap:?}" "${judged_now:?}"; rm -rf -- "${wtlists:?}"
 }
 
 # ── Claude Code session temp dirs (DESKT-77) ────────────────────────────────
@@ -2949,8 +2979,14 @@ swap_burn_note() { # <burn_gbh> <swap_total_prev_mb> <swap_total_now_mb> <hours_
 niced_cpu_pct() { # -> the CPU percent held at nice >= NICED_MIN right now, or -1 unmeasured
   $NICED_PS_CMD 2>/dev/null | awk -v m="$NICED_MIN" 'NF>=2 {n++; if ($1+0 >= m) s+=$2} END{ if (n) printf "%.0f", s+0; else print -1 }'
 }
-cpu_over_after_niced() { # <load15> <ncpu> <niced_pct>: true while the load less the niced share is still over CPU_SHARE
-  awk -v l="$1" -v n="$2" -v p="$3" -v cs="$CPU_SHARE" 'BEGIN{ if (p < 0) exit 0; exit !(n > 0 && (l - p/100)/n > cs) }'
+normal_cpu_pct() { # -> the CPU percent held below nice NICED_MIN right now, or -1 unmeasured
+  $NICED_PS_CMD 2>/dev/null | awk -v m="$NICED_MIN" 'NF>=2 {n++; if ($1+0 < m) s+=$2} END{ if (n) printf "%.0f", s+0; else print -1 }'
+}
+cpu_over_after_niced() { # <load15> <ncpu> <niced_pct> [normal_pct]: true while the load less the niced share is still over CPU_SHARE and normal-priority work holds over CPU_NORMAL_SHARE of the cores
+  awk -v l="$1" -v n="$2" -v p="$3" -v q="${4:--1}" -v cs="$CPU_SHARE" -v ns="$CPU_NORMAL_SHARE" 'BEGIN{
+    if (p < 0 || n <= 0) exit 0
+    if ((l - p/100)/n <= cs) exit 1
+    exit !(q < 0 || q/100/n > ns) }'
 }
 classify_constraints() { # <disk_free_gb> <burn> <hours_to_full> <pressure> <swap_free_mb> <load15> <ncpu> <family_exceeds:0|1> <swap_total_mb> [cpu_idle_pct]
   awk -v df="$1" -v b="$2" -v h="$3" -v pr="$4" -v sw="$5" -v l="$6" -v n="$7" -v fam="$8" -v swt="$9" -v idle="${10:--1}" -v imax="$CPU_IDLE_MAX_PCT" \
@@ -3973,6 +4009,23 @@ effective_target_idle_h() { # <disk_free_gb> <normal_h> <tight_free_gb> <tight_h
   awk -v f="$1" -v n="$2" -v t="$3" -v h="$4" 'BEGIN{ if (f >= 0 && f < t && h < n) print h; else print n }'
 }
 
+# arm_plan_for_disk <free_gb> <floor_gb> <plan>: with the disk under its floor,
+# the worktrees arm moves to the front of the plan at WORKTREE_TIGHT_WEIGHT, and
+# the tick runs it before the cargo-target arm (Mac RCA 20261213-071129). It ran
+# last on a weight of 50: each hourly tick judged about 20 of 101-118 detached
+# checkouts (about 3.5 s each), reaped 0-7, and skipped the arm outright when the
+# arms before it used the time, while lanes made a 4.3 GB checkout every 15-30
+# minutes and free fell 30 G an hour. The cargo-target arm found nothing then.
+# 600, not 150: at 150 the first tick after bb97508c2 gave it 57 s of the 185 s
+# left, its scan took nearly all of that, and it judged 2 of 114.
+arm_plan_for_disk() {
+  awk -v f="$1" -v t="$2" -v plan="$3" -v w="${WORKTREE_TIGHT_WEIGHT:-600}" 'BEGIN{
+    if (!(f >= 0 && f < t)) { print plan; exit }
+    n = split(plan, e, " "); out = "worktrees:" w
+    for (i = 1; i <= n; i++) if (e[i] !~ /^worktrees:/ && e[i] != "") out = out " " e[i]
+    print out }'
+}
+
 [ "${AMUX_CLEANUP_LIB_ONLY:-0}" = "1" ] && return 0 2>/dev/null
 
 # Counters the cleanup arms set. Zero here, because tick_arm can skip any arm and
@@ -4176,6 +4229,14 @@ tgt_idle=$(effective_target_idle_h "$tgt_free" "$TARGET_IDLE_H" "$TARGET_TIGHT_F
 if [ "$tgt_idle" != "$TARGET_IDLE_H" ]; then
   echo "mac-cleanup: disk tight (${tgt_free}G free, under ${TARGET_TIGHT_FREE_GB}G): build output idle ${tgt_idle}h is reclaimable this tick, not ${TARGET_IDLE_H}h"
 fi
+WORKTREES_RAN=0
+plan_now=$(arm_plan_for_disk "$tgt_free" "$DISK_FLOOR_GB" "$TICK_ARM_PLAN")
+if [ "$plan_now" != "$TICK_ARM_PLAN" ]; then
+  TICK_ARM_PLAN=$plan_now
+  echo "mac-cleanup: disk under its ${DISK_FLOOR_GB}G floor (${tgt_free}G free): the worktrees arm runs first, at ${WORKTREE_TIGHT_WEIGHT:-600} of the plan (verdict=worktree_arm_first_disk_tight)"
+  tick_arm "worktrees" WORKTREE_SCAN_S WORKTREE_BUDGET_S && reap_idle_worktrees "$WORKTREE_ROOTS" "$WORKTREE_IDLE_H" "$DRY"
+  WORKTREES_RAN=1
+fi
 tick_arm "cargo targets" TARGET_SCAN_S TARGET_BUDGET_S && reap_idle_cargo_targets "$TARGET_ROOTS" "$tgt_idle" "$DRY"
 tick_arm "superseded artifacts" TARGET_SCAN_S TARGET_BUDGET_S && superseded_keep "$SUPERSEDED_KEEP" "$TARGET_KEEP" "$(( ${AMUX_CARGO_MAX_TARGET_GB:-64} * 1048576 ))" \
   && prune_superseded_artifacts "$TARGET_ROOTS" "$SUPERSEDED_KEEP_EFFECTIVE" "$SUPERSEDED_MIN_AGE_MIN" "$DRY" "$TARGET_BUDGET_S" \
@@ -4214,7 +4275,7 @@ if [ "$vm_level" -ge 2 ]; then stop_idle_vms "$DRY" "memory pressure $vm_level";
 elif [ "$tgt_idle" != "$TARGET_IDLE_H" ]; then stop_idle_vms "$DRY" "disk under ${TARGET_TIGHT_FREE_GB}G"; fi
 # The scan is capped with the budget (Mac self RCA 20261127-095953): only the
 # budget was, so a 60s scan ran on a 23-28s share and skipped the census after it.
-tick_arm "worktrees" WORKTREE_SCAN_S WORKTREE_BUDGET_S && reap_idle_worktrees "$WORKTREE_ROOTS" "$WORKTREE_IDLE_H" "$DRY"
+[ "$WORKTREES_RAN" = 1 ] || { tick_arm "worktrees" WORKTREE_SCAN_S WORKTREE_BUDGET_S && reap_idle_worktrees "$WORKTREE_ROOTS" "$WORKTREE_IDLE_H" "$DRY"; }
 
 # ── act: thin APFS local snapshots when the disk is tight ────────────────────
 disk_free_gb=$(df -k /System/Volumes/Data 2>/dev/null | awk 'NR==2{ printf "%.1f", $4/1048576 }')
@@ -4436,10 +4497,13 @@ if awk -v l="$load15" -v n="$ncpu" -v cs="$CPU_SHARE" -v i="$cpu_idle" -v m="$CP
 fi
 # A load carried by niced work (the deploy builder) is not contention.
 if printf '%s\n' "$verdicts" | grep -q '^cpu '; then
-  niced_pct=$(niced_cpu_pct)
+  niced_pct=$(niced_cpu_pct); normal_pct=$(normal_cpu_pct)
   if ! cpu_over_after_niced "$load15" "$ncpu" "$niced_pct"; then
     verdicts=$(printf '%s\n' "$verdicts" | grep -v '^cpu ' || true)
     echo "mac-cleanup: load15=${load15}/${ncpu} is over ${CPU_SHARE} of cores but ${niced_pct}% of CPU runs at nice ${NICED_MIN} or lower priority, which yields to every worker: not contention (verdict=load_is_niced_work)"
+  elif ! cpu_over_after_niced "$load15" "$ncpu" "$niced_pct" "$normal_pct"; then
+    verdicts=$(printf '%s\n' "$verdicts" | grep -v '^cpu ' || true)
+    echo "mac-cleanup: load15=${load15}/${ncpu} stays over ${CPU_SHARE} of cores after the ${niced_pct}% niced, but normal-priority work uses only ${normal_pct}% of $((ncpu*100))% (share ${CPU_NORMAL_SHARE}): the load over the cores is queued niced work or threads waiting off the CPU, not contention for normal work (verdict=load_not_normal_contention)"
   fi
 fi
 # Say so when a low swap reading was let through because swap can still grow,

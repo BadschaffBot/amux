@@ -73,6 +73,7 @@ pub fn routes() -> Router<AppState> {
         .route("/sequences/{id}/preview", get(preview_route))
         .route("/sequences/{id}/progress", get(progress_route))
         .route("/sequences/{id}/stop", post(stop))
+        .route("/sequences/{id}/replan", post(replan_route))
         .route("/contacts/{id}/brief", get(brief_route))
 }
 
@@ -445,6 +446,12 @@ pub(crate) fn first_name(name: &str) -> String {
 /// Whether a person can be reached on a channel at all: an address on their
 /// record for email, X, LinkedIn and phone channels, or a channel row of that
 /// kind for the rest. Offline channels (post, event, in_person) always can.
+/// A channel a step cannot use without an address on file. LinkedIn and X
+/// are not on it: a worker can find the person there by name.
+fn needs_address(channel: &str) -> bool {
+    matches!(channel, "email" | "phone" | "sms" | "whatsapp" | "imessage")
+}
+
 pub(crate) fn reachable(conn: &rusqlite::Connection, contact: &str, channel: &str) -> bool {
     let col = match channel {
         "email" => "email",
@@ -744,12 +751,33 @@ fn take_carried_draft(conn: &rusqlite::Connection, contact: &str, seq: &str, cha
     Ok(Some(text))
 }
 
+/// A skipped touch's result that says its channel cannot reach the person.
+fn marked_unreachable(result: &str) -> bool {
+    result.trim_start().get(..12).is_some_and(|p| p.eq_ignore_ascii_case("unreachable:"))
+}
+
 /// After the assignee skips a sequence touch: when the person has no step they
 /// could enter at (entry_step), the enrollment reads `unreachable`, so they can
 /// be enrolled again once an address is found. Otherwise it stays as it is.
+///
+/// A skip whose result begins `unreachable:` says the step's channel cannot
+/// reach the person, so their next step is planned. Any other skip (discarded,
+/// stopped, replied, blank) plans nothing. gtm-campaigns, 2026-12-13: a skip
+/// that moves everyone on would send the next step to people a worker meant
+/// to stop.
 pub(crate) fn skip_touch(conn: &rusqlite::Connection, touch: &str) -> rusqlite::Result<bool> {
-    let row: Option<(String, String)> = conn.query_row("SELECT sequence, contact_id FROM crm_touches WHERE id=?1", [touch], |r| Ok((r.get(0)?, r.get(1)?))).ok();
-    let Some((seq, contact)) = row.filter(|(s, c)| !s.is_empty() && !c.is_empty()) else { return Ok(false) };
+    let row: Option<(String, String, String)> = conn
+        .query_row("SELECT sequence, contact_id, result FROM crm_touches WHERE id=?1", [touch], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+        .ok();
+    let Some((seq, contact, result)) = row.filter(|(s, c, _)| !s.is_empty() && !c.is_empty()) else { return Ok(false) };
+    if marked_unreachable(&result) {
+        let next = advance(conn, touch)?;
+        tracing::info!(target: "amux::crm", sequence = %seq, contact = %contact, touch = %touch, planned = next.is_some(), measured = true, n_considered = 1,
+            verdict = "crm_skip_unreachable_advanced", "a step skipped as unreachable moves the person on to their next step");
+        if next.is_some() {
+            return Ok(false);
+        }
+    }
     let Some((steps, _)) = steps_of(conn, &seq) else { return Ok(false) };
     let channels = entry_channels(&steps);
     if entry_step(conn, &contact, &channels).is_some() {
@@ -765,22 +793,53 @@ pub(crate) fn skip_touch(conn: &rusqlite::Connection, touch: &str) -> rusqlite::
 }
 
 /// After a touch is done: plan its sequence's next step, or finish the enrollment.
-/// A next step that waits for an accept is not planned until the connect is
-/// accepted ([`on_accepted`]); the enrollment stays active meanwhile.
+/// A step that waits for an accept the connect before it has not had is held
+/// back alone: it is planned when the accept is recorded ([`on_accepted`]), and
+/// the steps after it go on, due by their own `day` from this touch.
+/// gtm-campaigns, 2026-12-12: holding everything after it meant nobody who had
+/// not accepted ever got the sequence's emails (SEQ-29, SEQ-34: 1 accept of 28
+/// connects). A step already planned (a DM planned on an accept) is passed over,
+/// so it is never planned twice. When only held steps are left, the enrollment
+/// stays active for the accept.
 pub(crate) fn advance(conn: &rusqlite::Connection, touch: &str) -> rusqlite::Result<Option<String>> {
-    let row: Option<(String, String, i64, String, bool)> = conn
-        .query_row("SELECT sequence, contact_id, step, assignee, accepted_at IS NOT NULL FROM crm_touches WHERE id=?1", [touch],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))
+    let row: Option<(String, String, i64, String)> = conn
+        .query_row("SELECT sequence, contact_id, step, assignee FROM crm_touches WHERE id=?1", [touch],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
         .ok();
-    let Some((seq, contact, step, assignee, accepted)) = row else { return Ok(None) };
+    let Some((seq, contact, step, assignee)) = row else { return Ok(None) };
     if seq.is_empty() || contact.is_empty() || !enrolled(conn, &seq, &contact) {
         return Ok(None);
     }
-    let n = step as usize + 1;
-    if !accepted && steps_of(conn, &seq).and_then(|(s, _)| s.get(n - 1).cloned()).is_some_and(|s| waits_for_accept(&s)) {
-        tracing::info!(target: "amux::crm", sequence = %seq, contact = %contact, touch = %touch, step = n, measured = true, n_considered = 1,
-            verdict = "crm_sequence_waiting_for_accept", "the next step waits for this connect to be accepted; it is planned when the accept is recorded");
-        return Ok(None);
+    let steps = steps_of(conn, &seq).map(|(s, _)| s).unwrap_or_default();
+    let mut n = step as usize + 1;
+    let mut held: Option<usize> = None;
+    while n <= steps.len() {
+        if planned_step(conn, &seq, &contact, n) {
+            n += 1;
+        } else if waits_for_accept(&steps[n - 1]) && !connect_accepted(conn, &seq, &contact, n - 1) {
+            held.get_or_insert(n);
+            n += 1;
+        } else if needs_address(steps[n - 1]["channel"].as_str().unwrap_or("")) && !reachable(conn, &contact, steps[n - 1]["channel"].as_str().unwrap_or("")) {
+            // A step on a channel the person has no address for could never go
+            // out (12-13: replan planned 15 SEQ-34 emails for people with no
+            // email). It is passed over, like a held DM, and named in the log.
+            // LinkedIn and X are left alone: the person can be found by name.
+            tracing::info!(target: "amux::crm", sequence = %seq, contact = %contact, step = n, measured = true, n_considered = 1,
+                verdict = "crm_sequence_step_unreachable", "step {n} is on a channel this person cannot be reached on; it is passed over");
+            n += 1;
+        } else {
+            break;
+        }
+    }
+    if let Some(h) = held {
+        let past = n <= steps.len();
+        tracing::info!(target: "amux::crm", sequence = %seq, contact = %contact, touch = %touch, step = h, next = n, measured = true, n_considered = 1,
+            verdict = "crm_sequence_waiting_for_accept",
+            "step {h} waits for its connect to be accepted and is planned when the accept is recorded; {}",
+            if past { "the steps after it go on" } else { "no other step is left, so the enrollment stays active for the accept" });
+        if !past {
+            return Ok(None);
+        }
     }
     let next = plan_next(conn, &seq, &contact, n, &assignee)?;
     if let Some(id) = &next {
@@ -800,17 +859,16 @@ pub(crate) fn on_accepted(conn: &rusqlite::Connection, touch: &str) -> rusqlite:
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))
         .ok();
     let Some((seq, contact, step, assignee, status)) = row else { return Ok(None) };
-    if seq.is_empty() || contact.is_empty() || status != "done" || !enrolled(conn, &seq, &contact) {
+    // A finished enrollment still takes its held DM: the steps after it went on
+    // without it (advance) and may all be done before the person accepts.
+    if seq.is_empty() || contact.is_empty() || status != "done" || !(enrolled(conn, &seq, &contact) || finished(conn, &seq, &contact)) {
         return Ok(None);
     }
     let n = step as usize + 1;
     if !steps_of(conn, &seq).and_then(|(s, _)| s.get(n - 1).cloned()).is_some_and(|s| waits_for_accept(&s)) {
         return Ok(None);
     }
-    let planned: bool = conn
-        .query_row("SELECT 1 FROM crm_touches WHERE sequence=?1 AND contact_id=?2 AND step=?3 AND deleted IS NULL", rusqlite::params![&seq, &contact, n as i64], |_| Ok(true))
-        .unwrap_or(false);
-    if planned {
+    if planned_step(conn, &seq, &contact, n) {
         return Ok(None);
     }
     let next = plan_next(conn, &seq, &contact, n, &assignee)?;
@@ -819,6 +877,25 @@ pub(crate) fn on_accepted(conn: &rusqlite::Connection, touch: &str) -> rusqlite:
             verdict = "crm_sequence_advanced_on_accept", "a connect was accepted and the step waiting for it is planned");
     }
     Ok(next)
+}
+
+fn finished(conn: &rusqlite::Connection, seq: &str, contact: &str) -> bool {
+    conn.query_row("SELECT status='finished' FROM crm_enrollments WHERE sequence_id=?1 AND contact_id=?2", [seq, contact], |r| r.get(0))
+        .unwrap_or(false)
+}
+
+/// Step `n` (1-based) already has a touch for this person.
+fn planned_step(conn: &rusqlite::Connection, seq: &str, contact: &str, n: usize) -> bool {
+    conn.query_row("SELECT 1 FROM crm_touches WHERE sequence=?1 AND contact_id=?2 AND step=?3 AND deleted IS NULL",
+        rusqlite::params![seq, contact, n as i64], |_| Ok(true))
+        .unwrap_or(false)
+}
+
+/// The connect at step `n` (1-based) was accepted.
+fn connect_accepted(conn: &rusqlite::Connection, seq: &str, contact: &str, n: usize) -> bool {
+    conn.query_row("SELECT 1 FROM crm_touches WHERE sequence=?1 AND contact_id=?2 AND step=?3 AND deleted IS NULL AND accepted_at IS NOT NULL",
+        rusqlite::params![seq, contact, n as i64], |_| Ok(true))
+        .unwrap_or(false)
 }
 
 fn enrolled(conn: &rusqlite::Connection, seq: &str, contact: &str) -> bool {
@@ -1613,6 +1690,69 @@ async fn stop(State(state): State<AppState>, Path(id): Path<String>, Json(body):
     }
 }
 
+/// Plan the next step for every active person in a sequence who has no open
+/// touch, as if their last done touch had just been marked done. Recovery for
+/// enrollments the planner left with nothing planned: on 12-12 a DM waiting on
+/// an accept held back every later step (5bac5d6cf fixed the planner), and the
+/// people already held behind it would never move by themselves, because the
+/// planner runs only when a touch is marked done. Plans only; every send keeps
+/// its usual approval. Returns what it planned and whom it considered.
+/// What [`replan`] planned (touch ids) and how many active people it considered.
+type Replanned = (Vec<String>, usize);
+
+pub(crate) fn replan(conn: &rusqlite::Connection, seq: &str) -> rusqlite::Result<Replanned> {
+    let people: Vec<String> = conn
+        .prepare("SELECT contact_id FROM crm_enrollments WHERE sequence_id=?1 AND status='active' ORDER BY contact_id")?
+        .query_map([seq], |r| r.get(0))?
+        .filter_map(Result::ok)
+        .collect();
+    let mut planned = vec![];
+    for contact in &people {
+        let open: bool = conn
+            .query_row("SELECT 1 FROM crm_touches WHERE sequence=?1 AND contact_id=?2 AND deleted IS NULL AND status IN ('planned','drafted','approved') LIMIT 1",
+                [seq, contact.as_str()], |_| Ok(true))
+            .unwrap_or(false);
+        if open {
+            continue;
+        }
+        // The last step that went out, or that was skipped as unreachable
+        // (marked_unreachable); any other skip plans nothing.
+        let last: Option<String> = conn
+            .prepare("SELECT id, status, result FROM crm_touches WHERE sequence=?1 AND contact_id=?2 AND deleted IS NULL AND status IN ('done','skipped') ORDER BY step DESC")?
+            .query_map([seq, contact.as_str()], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)))?
+            .filter_map(Result::ok)
+            .find(|(_, st, res)| st == "done" || marked_unreachable(res))
+            .map(|(id, _, _)| id);
+        if let Some(t) = last {
+            planned.extend(advance(conn, &t)?);
+        }
+    }
+    tracing::info!(target: "amux::crm", sequence = %seq, planned = planned.len(), measured = true, n_considered = people.len(),
+        verdict = "crm_sequence_replanned", "active people with nothing planned had their next step planned from their last done touch");
+    Ok((planned, people.len()))
+}
+
+async fn replan_route(State(state): State<AppState>, Path(id): Path<String>) -> Response {
+    let out: Arc<Mutex<Option<Replanned>>> = Arc::new(Mutex::new(None));
+    let w = out.clone();
+    let res = state
+        .store
+        .write_async(move |conn| {
+            let r = replan(conn, &id)?;
+            let applied = !r.0.is_empty();
+            *slot(&w) = Some(r);
+            Ok(WriteOutcome { applied, events: if applied { vec![ev("crm_sequence", &id, MutationKind::Updated)] } else { vec![] } })
+        })
+        .await;
+    match res {
+        Ok(_) => {
+            let (planned, n) = slot(&out).take().unwrap_or_default();
+            Json(json!({ "ok": true, "planned": planned, "n_considered": n, "measured": true })).into_response()
+        }
+        Err(e) => internal(e),
+    }
+}
+
 /// Companies with no domain get the one their people's work email shares, so
 /// their website can be watched and lookalikes found (the first cohort's five
 /// companies had none, 2026-11-24). Only a domain no other company holds.
@@ -1937,6 +2077,161 @@ mod tests {
 
     // Owner, 2026-11-30 (via mixpeek-ops-server): connect every RB2B visitor with
     // a note, and DM only the ones who accept. A day count fired the DM either way.
+    #[tokio::test]
+    async fn a_held_dm_holds_back_only_itself_and_later_steps_go_on() {
+        // gtm-campaigns, 2026-12-12: a DM waiting on an accept held back every
+        // step after it, so nobody who had not accepted got the emails.
+        let (app, _state, _) = app_with_people().await;
+        let owner = [("authorization", "Bearer owner-secret")];
+        let w = [("x-amux-session", "ops")];
+        let (st, s) = call(&app, "POST", "/sequences", &w, Some(json!({"name": "connect then email", "steps": [
+            {"day": 0, "channel": "linkedin", "action": "connect", "template": "Hi {first_name}."},
+            {"day": 1, "channel": "linkedin", "action": "dm", "after": "accepted", "template": "Thanks for connecting."},
+            {"day": 3, "channel": "email", "action": "email", "template": "Subject: hi\n\nHi {first_name}."}]}))).await;
+        assert_eq!(st, StatusCode::CREATED, "{s}");
+        let seq = s["id"].as_str().unwrap().to_string();
+        let person = |name: &str, slug: &str| json!({"name": name, "linkedin": format!("linkedin.com/in/{slug}"), "email": format!("{slug}@example.test")});
+        let touches = |c: String| { let app = app.clone(); async move {
+            let (_, t) = call(&app, "GET", &format!("/touches?contact_id={c}"), &[("x-amux-session", "ops")], None).await;
+            t.as_array().unwrap().clone() } };
+        let step_of = |t: &[Value], n: i64| t.iter().find(|x| x["step"].as_i64() == Some(n)).cloned();
+
+        // Not accepted: the DM is held, the email is planned, due 3 days from the connect.
+        let (_, p) = call(&app, "POST", "/contacts", &owner, Some(person("Ann Held", "ann-held"))).await;
+        let ann = p["id"].as_str().unwrap().to_string();
+        let (_, e) = call(&app, "POST", &format!("/sequences/{seq}/enroll"), &w, Some(json!({"contact_ids": [ann]}))).await;
+        let connect = e["enrolled"][0]["touch_id"].as_str().unwrap().to_string();
+        call(&app, "POST", &format!("/touches/{connect}/approve"), &owner, None).await;
+        call(&app, "POST", &format!("/touches/{connect}/done"), &w, Some(json!({"result": "sent"}))).await;
+        let t = touches(ann.clone()).await;
+        assert!(step_of(&t, 2).is_none(), "the DM waits for the accept: {t:?}");
+        let email = step_of(&t, 3).expect("the email after the held DM is planned");
+        let in3 = (chrono::Local::now() + chrono::Duration::days(3)).format("%Y-%m-%d").to_string();
+        assert_eq!(email["due_date"].as_str(), Some(in3.as_str()), "{email}");
+
+        // The accept then plans the DM, and finishing the DM plans no second email.
+        let (_, a) = call(&app, "POST", &format!("/touches/{connect}/accepted"), &w, None).await;
+        let dm = a["planned"].as_str().expect("the held DM is planned on the accept").to_string();
+        call(&app, "POST", &format!("/touches/{dm}/approve"), &owner, None).await;
+        call(&app, "POST", &format!("/touches/{dm}/done"), &w, Some(json!({"result": "sent"}))).await;
+        let t = touches(ann.clone()).await;
+        assert_eq!(t.iter().filter(|x| x["step"].as_i64() == Some(3)).count(), 1, "one email, never two: {t:?}");
+
+        // An accept after the rest is done still gets the DM.
+        let (_, p) = call(&app, "POST", "/contacts", &owner, Some(person("Bo Late", "bo-late"))).await;
+        let bo = p["id"].as_str().unwrap().to_string();
+        let (_, e) = call(&app, "POST", &format!("/sequences/{seq}/enroll"), &w, Some(json!({"contact_ids": [bo]}))).await;
+        let c2 = e["enrolled"][0]["touch_id"].as_str().unwrap().to_string();
+        call(&app, "POST", &format!("/touches/{c2}/approve"), &owner, None).await;
+        call(&app, "POST", &format!("/touches/{c2}/done"), &w, Some(json!({"result": "sent"}))).await;
+        let em = step_of(&touches(bo.clone()).await, 3).unwrap()["id"].as_str().unwrap().to_string();
+        call(&app, "POST", &format!("/touches/{em}/approve"), &owner, None).await;
+        call(&app, "POST", &format!("/touches/{em}/done"), &w, Some(json!({"result": "sent"}))).await;
+        let (_, a) = call(&app, "POST", &format!("/touches/{c2}/accepted"), &w, None).await;
+        assert!(a["planned"].as_str().is_some(), "a late accept plans the held DM: {a}");
+    }
+
+    #[tokio::test]
+    async fn replan_plans_the_next_step_for_people_left_with_nothing_planned() {
+        // People held before 5bac5d6cf had their connect done and nothing
+        // planned; replan moves them, and leaves anyone with an open touch alone.
+        let (app, state, _) = app_with_people().await;
+        let owner = [("authorization", "Bearer owner-secret")];
+        let w = [("x-amux-session", "ops")];
+        let (_, s) = call(&app, "POST", "/sequences", &w, Some(json!({"name": "stuck", "steps": [
+            {"day": 0, "channel": "linkedin", "action": "connect", "template": "Hi."},
+            {"day": 1, "channel": "linkedin", "action": "dm", "after": "accepted", "template": "Thanks."},
+            {"day": 3, "channel": "email", "action": "email", "template": "Subject: hi\n\nHi."}]}))).await;
+        let seq = s["id"].as_str().unwrap().to_string();
+        let (_, p) = call(&app, "POST", "/contacts", &owner, Some(json!({"name": "Cal Stuck", "linkedin": "linkedin.com/in/cal-stuck", "email": "cal@example.test"}))).await;
+        let cal = p["id"].as_str().unwrap().to_string();
+        let (_, e) = call(&app, "POST", &format!("/sequences/{seq}/enroll"), &w, Some(json!({"contact_ids": [cal]}))).await;
+        let connect = e["enrolled"][0]["touch_id"].as_str().unwrap().to_string();
+        call(&app, "POST", &format!("/touches/{connect}/approve"), &owner, None).await;
+        call(&app, "POST", &format!("/touches/{connect}/done"), &w, Some(json!({"result": "sent"}))).await;
+
+        // An open touch: replan plans nothing.
+        let (st, r) = call(&app, "POST", &format!("/sequences/{seq}/replan"), &w, None).await;
+        assert_eq!(st, StatusCode::OK, "{r}");
+        assert_eq!((r["planned"].as_array().unwrap().len(), r["n_considered"].as_i64()), (0, Some(1)), "{r}");
+
+        // The old planner's state: connect done, nothing planned after it.
+        let (seq2, cal2) = (seq.clone(), cal.clone());
+        state.store.write_async(move |c| {
+            c.execute("UPDATE crm_touches SET deleted=1 WHERE sequence=?1 AND contact_id=?2 AND step>1", [&seq2, &cal2])?;
+            Ok(WriteOutcome { applied: true, events: vec![] })
+        }).await.unwrap();
+        let (_, r) = call(&app, "POST", &format!("/sequences/{seq}/replan"), &w, None).await;
+        let planned = r["planned"].as_array().unwrap();
+        assert_eq!(planned.len(), 1, "{r}");
+        let (_, t) = call(&app, "GET", &format!("/touches?contact_id={cal}"), &w, None).await;
+        let row = t.as_array().unwrap().iter().find(|x| x["id"] == planned[0]).unwrap().clone();
+        assert_eq!((row["step"].as_i64(), row["channel"].as_str()), (Some(3), Some("email")), "the email past the held DM: {row}");
+    }
+
+    /// gtm-campaigns, 2026-12-13: only a skip marked `unreachable:` moves the
+    /// person on, on the skip itself and in a replan. Discarded, stopped,
+    /// replied and blank skips plan nothing.
+    #[tokio::test]
+    async fn only_a_skip_marked_unreachable_plans_the_next_step() {
+        let (app, state, _) = app_with_people().await;
+        let owner = [("authorization", "Bearer owner-secret")];
+        let w = [("x-amux-session", "ops")];
+        let steps = json!([
+            {"day": 0, "channel": "linkedin", "action": "connect", "template": "Hi."},
+            {"day": 3, "channel": "email", "action": "email", "template": "Subject: hi\n\nHi."}]);
+        for (n, result, via_replan, plans) in [
+            (0, "discarded", false, false), (1, "stopped", false, false), (2, "stopped: they replied", false, false), (3, "", false, false),
+            (4, "unreachable: LinkedIn required an email to invite", false, true), (5, "Unreachable: no profile", false, true),
+            (6, "", true, false), (7, "discarded", true, false), (8, "unreachable: LinkedIn required an email to invite", true, true)] {
+            let (_, s) = call(&app, "POST", "/sequences", &w, Some(json!({"name": format!("skip {n}"), "steps": steps}))).await;
+            let seq = s["id"].as_str().unwrap().to_string();
+            let (_, p) = call(&app, "POST", "/contacts", &owner, Some(json!({"name": format!("Both {n}"), "email": format!("both{n}@acme.io"), "linkedin": format!("linkedin.com/in/both-{n}")}))).await;
+            let pid = p["id"].as_str().unwrap().to_string();
+            let (_, e) = call(&app, "POST", &format!("/sequences/{seq}/enroll"), &w, Some(json!({"contact_ids": [pid.clone()]}))).await;
+            let touch = e["enrolled"][0]["touch_id"].as_str().unwrap().to_string();
+            if via_replan {
+                // A skip recorded before this rule: the replan reads it.
+                let (t, r) = (touch.clone(), result.to_string());
+                state.store.write_async(move |c| {
+                    c.execute("UPDATE crm_touches SET status='skipped', result=?2 WHERE id=?1", [&t, &r])?;
+                    Ok(WriteOutcome { applied: true, events: vec![] })
+                }).await.unwrap();
+                let (st, _) = call(&app, "POST", &format!("/sequences/{seq}/replan"), &owner, None).await;
+                assert_eq!(st, StatusCode::OK);
+            } else {
+                let (st, _) = call(&app, "PATCH", &format!("/touches/{touch}"), &w, Some(json!({"status": "skipped", "result": result}))).await;
+                assert_eq!(st, StatusCode::OK);
+            }
+            let (_, t) = call(&app, "GET", &format!("/touches?contact_id={pid}"), &w, None).await;
+            let step2 = t.as_array().unwrap().iter().any(|x| x["step"].as_i64() == Some(2) && matches!(x["status"].as_str(), Some("planned" | "drafted" | "approved")));
+            assert_eq!(step2, plans, "skip {result:?} (replan: {via_replan}) plans step 2: {plans}; {t}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_later_step_the_person_cannot_be_reached_on_is_passed_over() {
+        // 12-13: replan planned SEQ-34's day-7 email for 15 people with no email address.
+        let (app, _state, _) = app_with_people().await;
+        let owner = [("authorization", "Bearer owner-secret")];
+        let w = [("x-amux-session", "ops")];
+        let (_, s) = call(&app, "POST", "/sequences", &w, Some(json!({"name": "li only", "steps": [
+            {"day": 0, "channel": "linkedin", "action": "connect", "template": "Hi."},
+            {"day": 3, "channel": "email", "action": "email", "template": "Subject: hi\n\nHi."},
+            {"day": 5, "channel": "event", "action": "invite", "template": "Office hours invite."}]}))).await;
+        let seq = s["id"].as_str().unwrap().to_string();
+        let (_, p) = call(&app, "POST", "/contacts", &owner, Some(json!({"name": "Li Only", "linkedin": "linkedin.com/in/li-only"}))).await;
+        let li = p["id"].as_str().unwrap().to_string();
+        let (_, e) = call(&app, "POST", &format!("/sequences/{seq}/enroll"), &w, Some(json!({"contact_ids": [li]}))).await;
+        let connect = e["enrolled"][0]["touch_id"].as_str().unwrap().to_string();
+        call(&app, "POST", &format!("/touches/{connect}/approve"), &owner, None).await;
+        call(&app, "POST", &format!("/touches/{connect}/done"), &w, Some(json!({"result": "sent"}))).await;
+        let (_, t) = call(&app, "GET", &format!("/touches?contact_id={li}"), &w, None).await;
+        let steps: Vec<i64> = t.as_array().unwrap().iter().filter_map(|x| x["step"].as_i64()).collect();
+        assert!(!steps.contains(&2), "no email for a person with no address: {t}");
+        assert!(steps.contains(&3), "the step after it, on a channel that reaches them, is planned: {t}");
+    }
+
     #[tokio::test]
     async fn a_dm_step_after_accepted_waits_for_the_connect_to_be_accepted() {
         let (app, state, _) = app_with_people().await;

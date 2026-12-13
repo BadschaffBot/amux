@@ -1254,6 +1254,10 @@ pub const TIMESTAMP_COLUMNS: &[(&str, &str, bool)] = &[
     ("crm_touches", "approved_at", false),
     ("crm_touches", "done_at", false),
     ("crm_touches", "due_announced_at", false),
+    // 0198 (AMUX-557): api/crm_seq_approval.rs writes now_secs(), epoch seconds.
+    ("crm_sequences", "approved_at", false),
+    ("crm_sequences", "paused_at", false),
+    ("crm_touches", "window_opened_at", false),
     // 0175: api/outbound.rs writes now_f64() as i64, epoch seconds.
     ("outbound_requests", "created_at", false),
     ("outbound_requests", "decided_at", false),
@@ -4127,6 +4131,118 @@ pub fn host_memory_not_critical(
     }
 }
 
+/// AF-1683 (#505): macOS's fseventsd held a 74 GB footprint (65 GB of it
+/// compressed or swapped) for four days while swap sat at 97%, and nothing in
+/// amux named it. One failing result per non-worker process that has held at
+/// least `hog_share` of RAM by footprint for `hog_secs`, keyed by name and
+/// pid; an explicit pass for each one that cleared, so its incident heals
+/// when the process exits or shrinks instead of waiting out the absent-entity
+/// hour. A worker is never a hog here: shedding a worker's load is the
+/// resources boundary's job. Unknown until a footprint sample exists.
+/// One program a `com.amux.*` launchd job runs, compared with origin/main.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct LaunchdProgram {
+    pub job: String,
+    pub path: String,
+    /// `matches`, `stale` (differs, and its checkout has been behind main for
+    /// over an hour), `catching_up` (differs, checkout behind for under an
+    /// hour), `outside_repo` or `unreadable`.
+    pub verdict: String,
+    pub behind_s: Option<i64>,
+}
+
+/// AF-1826: a launchd job runs a script from a checkout, and a checkout that
+/// is not origin/main runs old code forever. Measured 12-12:
+/// com.amux.amuxhelper-poll ran the shared checkout's amuxhelper-poll.sh (1891
+/// commits behind), which pulled the whole board every 5 minutes, ~73 GB a day,
+/// six weeks after main's copy stopped (5f2fa607b).
+pub fn host_launchd_jobs_run_main(programs: Option<&[LaunchdProgram]>) -> Vec<InvariantResult> {
+    const ID: &str = "host.launchd_jobs_run_main";
+    let Some(programs) = programs else {
+        return vec![InvariantResult::unknown(ID, "no LaunchAgents directory on this host")
+            .evidence(json!({"measured": false, "n_considered": 0, "why_unmeasured": "no ~/Library/LaunchAgents"}))];
+    };
+    let stale: Vec<&LaunchdProgram> = programs.iter().filter(|p| p.verdict == "stale").collect();
+    if stale.is_empty() {
+        return vec![InvariantResult::pass(ID)
+            .evidence(json!({"measured": true, "n_considered": programs.len(), "programs": programs}))];
+    }
+    stale
+        .iter()
+        .map(|p| {
+            InvariantResult::fail(
+                ID,
+                "every com.amux.* launchd job runs the bytes on origin/main",
+                format!(
+                    "{} runs {}, which differs from origin/main and whose checkout has been behind main for {} min; \
+                     point the job at ~/.amux/activation-source (the builder keeps it on main)",
+                    p.job, p.path, p.behind_s.unwrap_or(0) / 60
+                ),
+            )
+            .entity(format!("{} {}", p.job, p.path))
+            .evidence(json!({"measured": true, "n_considered": programs.len(), "program": p}))
+        })
+        .collect()
+}
+
+pub fn host_no_process_hoards_memory(m: Option<&crate::runtime_jobs::host_guard::MemoryHolders>) -> Vec<InvariantResult> {
+    const ID: &str = "host.no_process_hoards_memory";
+    let Some(m) = m else {
+        return vec![InvariantResult::unknown(ID, "the host guard has not sampled process footprints yet")];
+    };
+    if !m.measured {
+        return vec![InvariantResult::unknown(
+            ID,
+            m.why_unmeasured.clone().unwrap_or_else(|| "process footprints were not measured".into()),
+        )
+        .evidence(json!({"measured": false, "n_considered": m.n_considered}))];
+    }
+    if m.ram_total_mb.is_none() {
+        // Footprints were read; only the RAM total that turns them into a
+        // share was not, so the share test is what went unmeasured.
+        return vec![InvariantResult::unknown(ID, "the host's RAM total was not read, so no footprint can be judged as a share of it")
+            .evidence(json!({"measured": true, "n_considered": m.n_considered, "ram_total_mb": null,
+                             "why_unmeasured": "RAM total unread"}))];
+    }
+    let mut out: Vec<InvariantResult> = m
+        .hogs
+        .iter()
+        .map(|h| {
+            let remedy = if h.kind == "system" {
+                "a macOS daemon: a restart of that process or a reboot frees it, and that is the owner's call"
+            } else {
+                "not a worker: whoever owns it decides whether it restarts"
+            };
+            InvariantResult::fail(
+                ID,
+                format!("no non-worker process holds {:.0}% or more of RAM by footprint for {}s", 100.0 * m.hog_share, m.hog_secs),
+                format!(
+                    "{} ({}) has held a {:.1} GB footprint ({:.0}% of RAM, {:.1} GB resident) for {}s; {}",
+                    h.name,
+                    crate::runtime_jobs::host_guard::kind_phrase(&h.kind, h.worker.as_deref()),
+                    h.footprint_mb / 1024.0,
+                    100.0 * h.share_of_ram,
+                    h.resident_mb / 1024.0,
+                    h.held_over_share_s.unwrap_or(0),
+                    remedy,
+                ),
+            )
+            .entity(crate::runtime_jobs::host_guard::holder_key(h))
+            .evidence(json!({"holder": h, "measured": true, "n_considered": m.n_considered, "sampled_at": m.sampled_at}))
+        })
+        .collect();
+    out.extend(m.cleared.iter().map(|c| {
+        InvariantResult::pass(ID).entity(c.key.clone()).evidence(json!({"cleared_at": c.cleared_at}))
+    }));
+    if m.hogs.is_empty() {
+        out.push(InvariantResult::pass(ID).evidence(json!({
+            "measured": true, "n_considered": m.n_considered, "largest": m.largest,
+            "hog_share": m.hog_share, "hog_secs": m.hog_secs,
+        })));
+    }
+    out
+}
+
 /// The after-the-fact half of AMUX-3397: a fresh `.panic` artifact in the
 /// diagnostic-reports directory means the host died out from under the fleet,
 /// and the incident should be READ off amux instead of reconstructed from
@@ -5996,11 +6112,42 @@ pub fn frustration_cards_are_reachable(
     local_prefixes: &BTreeSet<String>,
     source: &str,
 ) -> Vec<InvariantResult> {
+    frustration_cards_are_reachable_bounded(
+        rows,
+        cardless_lines,
+        local_prefixes,
+        &std::collections::BTreeMap::new(),
+        source,
+    )
+}
+
+/// The numeric part of a card id (`AMUX-4685` -> 4685).
+fn card_number(id: &str) -> Option<u64> {
+    id.rsplit_once('-').and_then(|(_, n)| n.parse().ok())
+}
+
+/// AMUX-441. Same check, plus `local_max`: the highest number this board has
+/// ever minted per prefix. An id whose prefix we mint but whose number is
+/// ABOVE that maximum was never a card here, so it cannot be a dangling handle
+/// on this board: it came from another install that shares the prefix (the
+/// shared ledger cites 26 such ids). It is context, like a foreign prefix.
+/// A prefix missing from `local_max` keeps the old rule.
+pub fn frustration_cards_are_reachable_bounded(
+    rows: &[LedgerRow],
+    cardless_lines: &[(usize, String)],
+    local_prefixes: &BTreeSet<String>,
+    local_max: &std::collections::BTreeMap<String, u64>,
+    source: &str,
+) -> Vec<InvariantResult> {
     const ID: &str = "frustrations.cards_are_reachable";
     let mut dangling: Vec<&LedgerRow> = Vec::new();
     let mut foreign: Vec<&LedgerRow> = Vec::new();
     for r in rows.iter().filter(|r| r.card_status.is_none()) {
-        if local_prefixes.contains(card_prefix(&r.card)) {
+        let beyond = match (local_max.get(card_prefix(&r.card)), card_number(&r.card)) {
+            (Some(max), Some(n)) => n > *max,
+            _ => false,
+        };
+        if local_prefixes.contains(card_prefix(&r.card)) && !beyond {
             dangling.push(r);
         } else {
             foreign.push(r);
@@ -6320,6 +6467,20 @@ pub fn frustration_retired_entries_stay_retired(
 #[cfg(test)]
 mod negative_controls {
     use super::*;
+
+    /// AF-1826: com.amux.amuxhelper-poll ran a 6-week-old copy of its script.
+    #[test]
+    fn a_launchd_job_on_a_stale_checkout_fails_and_one_catching_up_does_not() {
+        let p = |job: &str, verdict: &str, behind: Option<i64>| LaunchdProgram {
+            job: job.into(), path: format!("/x/{job}.sh"), verdict: verdict.into(), behind_s: behind };
+        let r = host_launchd_jobs_run_main(Some(&[p("com.amux.a", "matches", None), p("com.amux.b", "catching_up", Some(300))]));
+        assert_eq!((r.len(), r[0].status), (1, Status::Pass), "{r:?}");
+        let r = host_launchd_jobs_run_main(Some(&[p("com.amux.a", "matches", None), p("com.amux.amuxhelper-poll", "stale", Some(3_600_000))]));
+        assert_eq!(r.len(), 1);
+        assert_eq!(r[0].status, Status::Fail);
+        assert!(r[0].observed.contains("com.amux.amuxhelper-poll") && r[0].observed.contains("activation-source"), "{}", r[0].observed);
+        assert_eq!(host_launchd_jobs_run_main(None)[0].status, Status::Unknown);
+    }
     use crate::invariants::Status;
 
     // -- AF-191: the frustrations ledger vs the board -----------------------
@@ -6496,6 +6657,23 @@ mod negative_controls {
         // every ordinary failure carries a "0 sit behind an ARCHIVED card ()"
         // clause and the signal is diluted on the rows that fire most often.
         assert!(!r3[0].observed.contains("ARCHIVED"), "{}", r3[0].observed);
+    }
+
+    /// AMUX-441: a local prefix with a number above anything this board ever
+    /// minted is another install's id, context rather than a dangling handle.
+    #[test]
+    fn a_local_prefix_id_beyond_the_boards_maximum_is_context() {
+        let local: BTreeSet<String> = ["AMUX"].iter().map(|s| s.to_string()).collect();
+        let max: std::collections::BTreeMap<String, u64> =
+            [("AMUX".to_string(), 600u64)].into_iter().collect();
+        let other = vec![lrow(2983, "AMUX-4685", "open", None)];
+        let r = frustration_cards_are_reachable_bounded(&other, &[], &local, &max, "worktree");
+        assert_eq!(r[0].status, Status::Pass, "{:?}", r[0].observed);
+        assert_eq!(r[0].evidence["foreign_prefix"].as_array().map(Vec::len), Some(1));
+        // At or below the maximum and absent: still a dangling handle.
+        let gone = vec![lrow(10, "AMUX-40", "fixed", None)];
+        let r = frustration_cards_are_reachable_bounded(&gone, &[], &local, &max, "worktree");
+        assert_eq!(r[0].status, Status::Fail);
     }
 
     /// AF-191, in the shape amux's hand classification produced: an id whose
@@ -9387,6 +9565,35 @@ mod negative_controls {
             no_fresh_kernel_panic(&[], 7.0 * 86400.0, NOW)[0].status,
             Status::Pass
         );
+    }
+
+    /// AF-1683 (#505): the fseventsd specimen fails by name with its remedy,
+    /// a cleared holder heals by name, and no sample is unknown, never a pass.
+    #[test]
+    fn a_system_daemon_hoarding_ram_fails_by_name_and_clears_by_name() {
+        use crate::runtime_jobs::host_guard::{ClearedHolder, MemoryHolder, MemoryHolders};
+        let hog = MemoryHolder {
+            pid: 412, name: "fseventsd".into(), command: "/usr/sbin/fseventsd".into(), kind: "system".into(), worker: None,
+            footprint_mb: 75776.0, resident_mb: 9728.0, compressed_mb: 66560.0, share_of_ram: 0.771, held_over_share_s: Some(3700),
+        };
+        let mut m = MemoryHolders {
+            measured: true, why_unmeasured: None, n_considered: 20, source: "top".into(), ram_total_mb: Some(98304.0),
+            holders: vec![hog.clone()], largest: None, hogs: vec![hog], cleared: vec![], hog_share: 0.25, hog_secs: 3600,
+            sample_ms: 900, sampled_at: 1,
+        };
+        let r = host_no_process_hoards_memory(Some(&m));
+        assert_eq!(r.len(), 1, "{r:?}");
+        assert_eq!((r[0].status, r[0].entity_key.as_str()), (Status::Fail, "fseventsd:412"));
+        assert!(r[0].observed.contains("fseventsd (the system, not a worker) has held a 74.0 GB footprint")
+            && r[0].observed.contains("reboot") && r[0].observed.contains("owner"), "{}", r[0].observed);
+        m.hogs.clear();
+        m.cleared = vec![ClearedHolder { key: "fseventsd:412".into(), cleared_at: 2 }];
+        let r = host_no_process_hoards_memory(Some(&m));
+        assert!(r.iter().any(|x| x.status == Status::Pass && x.entity_key == "fseventsd:412"), "{r:?}");
+        assert!(r.iter().all(|x| x.status == Status::Pass));
+        assert_eq!(host_no_process_hoards_memory(None)[0].status, Status::Unknown);
+        m.measured = false;
+        assert_eq!(host_no_process_hoards_memory(Some(&m))[0].status, Status::Unknown);
     }
 
     /// The pressure check carries the kernel's verdict: only critical fails,

@@ -107,6 +107,10 @@ jobs:
         run: python3 scripts/test-ci-checks.py
       - name: the shared-checkout guard's own matrix
         run: python3 ./scripts/git-hooks/test_git_shared_guard.py
+      - name: a land-review finding outside the diff does not block (AF-1798)
+        run: python3 scripts/test_land_review_outside_diff.py
+      - name: the land gate runs the repo-wide checks a change touches (AF-1821)
+        run: python3 scripts/test-land-gate-checks-leg.py
       # A public repo: no job a pull request can trigger may run on a self-hosted
       # runner (docs/design/cicd-two-minutes.md, Z9).
       - name: no self-hosted job is reachable from a pull request
@@ -803,7 +807,7 @@ jobs:
       - name: land precheck verdict and attributed cancel (1/8)
         run: |
           set -uo pipefail
-          python3 scripts/test-land-gate-revert-first.py && bash scripts/test-land-waiter-replayed.sh && python3 scripts/test-land-gate-rust-classify.py && python3 scripts/test-land-gate-host-and-assets.py && bash scripts/test-land-gate-capped.sh && python3 scripts/test-land-gate-rank.py && bash scripts/test-land-precheck-verdict.sh && bash scripts/test-land-requeue.sh && bash scripts/test-land-cancel-for.sh && bash scripts/test-land-blame.sh && bash scripts/test-land-cancel-holder.sh && bash scripts/test-land-cancel-in-batch.sh && bash scripts/test-land-batch-other-clone.sh
+          python3 scripts/test-land-gate-revert-first.py && bash scripts/test-land-waiter-replayed.sh && python3 scripts/test-land-gate-rust-classify.py && python3 scripts/test-land-gate-build-scope.py && python3 scripts/test-land-gate-host-and-assets.py && python3 scripts/test-land-gate-e2e-server.py && bash scripts/test-land-gate-capped.sh && python3 scripts/test-land-gate-rank.py && bash scripts/test-land-precheck-verdict.sh && bash scripts/test-land-requeue.sh && bash scripts/test-land-cancel-for.sh && bash scripts/test-land-blame.sh && bash scripts/test-land-cancel-holder.sh && bash scripts/test-land-cancel-in-batch.sh && bash scripts/test-land-batch-other-clone.sh
       - name: land precheck verdict and attributed cancel (2/8)
         run: |
           set -uo pipefail
