@@ -368,7 +368,12 @@ where
         let fallback = self.fallback_host.clone();
         Box::pin(async move {
             let mut first = [0u8; 1];
-            let n = stream.peek(&mut first).await?;
+            let n =
+                tokio::time::timeout(std::time::Duration::from_secs(5), stream.peek(&mut first))
+                    .await
+                    .map_err(|_| {
+                        std::io::Error::new(std::io::ErrorKind::TimedOut, "first byte timed out")
+                    })??;
             if n == 1 && first[0] != 0x16 {
                 // Plain HTTP: read the head. OAuth callbacks are SERVED in
                 // place (see is_oauth_callback_path — a 301 into https strands

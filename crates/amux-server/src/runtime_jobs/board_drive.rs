@@ -9999,6 +9999,16 @@ pub async fn debug_board_drive(
     axum::extract::State(state): axum::extract::State<AppState>,
 ) -> axum::response::Response {
     use axum::response::IntoResponse;
+    tokio::task::spawn_blocking(move || debug_board_drive_response(&state.store))
+        .await
+        .unwrap_or_else(|error| {
+            tracing::error!(%error, "board-drive diagnostics task failed");
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR.into_response()
+        })
+}
+
+fn debug_board_drive_response(store: &crate::db::Store) -> axum::response::Response {
+    use axum::response::IntoResponse;
     let report = last_report();
     let now = now_f64();
     // Fleet-wide backlog: how many lanes are sitting on eligible cards right
@@ -10009,8 +10019,8 @@ pub async fn debug_board_drive(
     // never opened, and the `if let Ok` below makes the second a silent path.
     // `lanes_considered` is None exactly when nothing was examined.
     let mut lanes_considered: Option<usize> = None;
-    if let Ok(conn) = state.store.read() {
-        let lanes = crate::api::session_verbs::all_lane_names();
+    let lanes = crate::api::session_verbs::all_lane_names();
+    if let Ok(conn) = store.read() {
         lanes_considered = Some(lanes.len());
         for lane in lanes {
             let n = eligible_todo_count(&conn, &lane, crate::config::now_f64());
@@ -10023,13 +10033,13 @@ pub async fn debug_board_drive(
         .iter()
         .filter_map(|v| v["session"].as_str().map(str::to_string))
         .collect();
-    let capture_shells = state.store.read().ok().map(|c| capture_shell_cost(&c));
-    let queue_shape = state.store.read().ok().map(|c| fleet_queue_shape(&c));
+    let capture_shells = store.read().ok().map(|c| capture_shell_cost(&c));
+    let queue_shape = store.read().ok().map(|c| fleet_queue_shape(&c));
     // AF-319: the nudge loop's own cost and its feedback state, on the endpoint
     // that already answers "what is this loop doing". A throttle nobody can
     // audit is the shape ethos rule 6 warns about, and the measurement that
     // motivated this had to be reconstructed from cmd_history by hand.
-    let nudge_feedback = state.store.read().ok().map(|c| nudge_feedback_report(&c));
+    let nudge_feedback = store.read().ok().map(|c| nudge_feedback_report(&c));
     let body = json!({
         "note": "per-lane trace of the board -> worker drive loop; `reason` says why a lane \
                  was passed over. A skip that leaves no trace is indistinguishable from a loop \
