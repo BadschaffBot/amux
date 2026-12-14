@@ -1054,25 +1054,26 @@ fn plan_attribution(conn: &rusqlite::Connection, now: i64) -> rusqlite::Result<A
     // claim_windows requires.
     let claims: Vec<(String, String, i64)> = {
         let mut stmt = conn.prepare(
-            "SELECT session, data, ts FROM ( \
-                 SELECT session, data, CAST(ts AS INTEGER) AS ts, \
-                        ROW_NUMBER() OVER (PARTITION BY session ORDER BY CAST(ts AS INTEGER) DESC) AS rn \
-                 FROM session_events \
-                 WHERE type='task.claimed' AND COALESCE(session,'') <> '' AND CAST(ts AS INTEGER) < ?1) \
-             WHERE rn = 1 \
-             UNION ALL \
-             SELECT session, data, CAST(ts AS INTEGER) FROM session_events \
-             WHERE type='task.claimed' AND COALESCE(session,'') <> '' \
-               AND CAST(ts AS INTEGER) BETWEEN ?1 AND ?2 \
-             UNION ALL \
-             SELECT session, data, ts FROM ( \
-                 SELECT session, data, CAST(ts AS INTEGER) AS ts, \
-                        ROW_NUMBER() OVER (PARTITION BY session ORDER BY CAST(ts AS INTEGER)) AS rn \
-                 FROM session_events \
+            "SELECT session, data, its FROM ( \
+                 SELECT session, data, its, rts, id FROM ( \
+                     SELECT session, data, CAST(ts AS INTEGER) AS its, ts AS rts, id, \
+                            ROW_NUMBER() OVER (PARTITION BY session ORDER BY ts DESC, id DESC) AS rn \
+                     FROM session_events \
+                     WHERE type='task.claimed' AND COALESCE(session,'') <> '' AND CAST(ts AS INTEGER) < ?1) \
+                 WHERE rn = 1 \
+                 UNION ALL \
+                 SELECT session, data, CAST(ts AS INTEGER), ts, id FROM session_events \
                  WHERE type='task.claimed' AND COALESCE(session,'') <> '' \
-                   AND CAST(ts AS INTEGER) > ?2) \
-             WHERE rn = 1 \
-             ORDER BY 1, 3",
+                   AND CAST(ts AS INTEGER) BETWEEN ?1 AND ?2 \
+                 UNION ALL \
+                 SELECT session, data, its, rts, id FROM ( \
+                     SELECT session, data, CAST(ts AS INTEGER) AS its, ts AS rts, id, \
+                            ROW_NUMBER() OVER (PARTITION BY session ORDER BY ts, id) AS rn \
+                     FROM session_events \
+                     WHERE type='task.claimed' AND COALESCE(session,'') <> '' \
+                       AND CAST(ts AS INTEGER) > ?2) \
+                 WHERE rn = 1) \
+             ORDER BY session, rts, id",
         )?;
         let rows = stmt.query_map(rusqlite::params![lo, hi], |r| {
             Ok((
@@ -2011,6 +2012,26 @@ mod tests {
 
         attribute_tasks(&st).await.unwrap();
         assert_eq!(task_counts(&st).get("AMUX-3"), Some(&(extra as i64)), "the tail is attributed");
+    }
+
+    #[tokio::test]
+    async fn same_second_claims_pick_the_latest_predecessor_by_full_timestamp() {
+        let st = store();
+        st.write(move |conn| {
+            // Two claims in the SAME second on one lane, fractional ts, inserted
+            // out of id order: the later one (1000.9, card B) must own the turn.
+            conn.execute(
+                "INSERT INTO session_events (ts, session, type, data, source) VALUES \
+                 (1000.9, 'lane-s', 'task.claimed', '{\"issue\":\"B\"}', 't'), \
+                 (1000.1, 'lane-s', 'task.claimed', '{\"issue\":\"A\"}', 't')",
+                [],
+            )?;
+            insert_turn(conn, 1005, "lane-s", "same-sec", 1);
+            Ok(WriteOutcome { applied: true, events: vec![] })
+        }).unwrap();
+        attribute_tasks(&st).await.unwrap();
+        assert_eq!(task_counts(&st).get("B"), Some(&1));
+        assert_eq!(task_counts(&st).get("A"), None);
     }
 
     #[tokio::test]
