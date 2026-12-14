@@ -14849,10 +14849,9 @@ pub async fn patch_item(
                 next.version = row.version + 1;
             }
             next.updated = now_secs();
-            // A progress note is not a revision of the admitted work.
-            let ver_before = (appended_full.is_some()
-                && row.title == next.title
-                && row.next_action == next.next_action)
+            // Progress notes and next_action changes do not revise the work.
+            let ver_before = (row.title == next.title
+                && (row.desc == next.desc || appended_full.is_some()))
                 .then(|| crate::db::attempts::card_version(conn, &next.id))
                 .flatten();
             bs::save_patched(conn, &mut next)?;
@@ -15980,6 +15979,23 @@ mod af701_archive_guard_tests {
             );
         }
         assert_eq!(
+            route(&state, &id, owner_headers("lane"), json!({"next_action": "try again"})).await,
+            StatusCode::OK
+        );
+        assert_eq!(
+            crate::db::attempts::card_version(&store.read().unwrap(), &id).as_deref(),
+            Some(version.as_str()),
+            "changing next_action must not reset the admission version"
+        );
+        assert_eq!(
+            route(&state, &id, owner_headers("lane"), json!({"desc_append": "more progress", "next_action": "review"})).await,
+            StatusCode::OK
+        );
+        assert_eq!(
+            crate::db::attempts::card_version(&store.read().unwrap(), &id).as_deref(),
+            Some(version.as_str())
+        );
+        assert_eq!(
             route(&state, &id, owner_headers("lane"), json!({"title": "revised work"})).await,
             StatusCode::OK
         );
@@ -15987,6 +16003,16 @@ mod af701_archive_guard_tests {
             crate::db::attempts::card_version(&store.read().unwrap(), &id).as_deref(),
             Some(version.as_str()),
             "a spec edit must mint a fresh admission version"
+        );
+        let revised = crate::db::attempts::card_version(&store.read().unwrap(), &id).unwrap();
+        assert_eq!(
+            route(&state, &id, owner_headers("lane"), json!({"desc": "revised specification", "next_action": "implement"})).await,
+            StatusCode::OK
+        );
+        assert_ne!(
+            crate::db::attempts::card_version(&store.read().unwrap(), &id).as_deref(),
+            Some(revised.as_str()),
+            "a description replacement must mint a fresh version even with next_action"
         );
     }
 
