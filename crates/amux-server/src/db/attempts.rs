@@ -49,7 +49,8 @@ pub fn ensure_table(conn: &Connection) -> rusqlite::Result<()> {
             outcome     TEXT,
             to_status   TEXT,
             ended_by    TEXT,
-            reason      TEXT
+            reason      TEXT,
+            card_version TEXT
         );
         CREATE UNIQUE INDEX IF NOT EXISTS idx_task_attempts_card_attempt ON task_attempts(card, attempt);
         CREATE UNIQUE INDEX IF NOT EXISTS idx_task_attempts_running ON task_attempts(card) WHERE ended_at IS NULL;
