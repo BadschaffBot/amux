@@ -910,9 +910,9 @@ const MIGRATIONS: &[Migration] = &[
         sql: include_str!("../../migrations/0169_task_attempts_card_version.sql"),
     },
     Migration {
-        version: 201,
-        name: "0201_admission_card_versions",
-        sql: include_str!("../../migrations/0201_admission_card_versions.sql"),
+        version: 170,
+        name: "0170_admission_card_versions",
+        sql: include_str!("../../migrations/0170_admission_card_versions.sql"),
     },
 ];
 
