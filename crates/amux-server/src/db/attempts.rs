@@ -9,16 +9,11 @@
 //! attempt log and the lease can only disagree when a path bypasses both.
 //! [`reconcile_orphans`] closes those.
 //!
-//! WHY THE TABLE IS ENSURED HERE AND NOT IN A NUMBERED MIGRATION. On
-//! 2026-09-14 the live database recorded migration 69 as
-//! `0069_worker_lifecycle`, applied by a dirty build from the shared checkout
-//! while origin/main registered only 68 (AMUX-4533). `migrate.rs` skips a
-//! version it has already applied without reading the name, so a
-//! `0069_task_attempts` landing on origin would boot green on that box and
-//! never create this table, and every lease change would then fail its write
-//! transaction. `CREATE TABLE IF NOT EXISTS` at the point of use cannot be
-//! skipped that way. Move it into a migration once the version collision is
-//! resolved on origin.
+//! The table is created by migration 0176. It used to be ensured here, at the
+//! point of use, because `migrate.rs` skipped a version it had already applied
+//! without reading the name (AMUX-4533: a dirty build recorded 69 as
+//! `0069_worker_lifecycle`). The runner now detects that mismatch and applies
+//! the registered migration, so the workaround is gone.
 //!
 //! Outcome vocabulary (NULL while the attempt runs):
 //! done | review | blocked | parked | needs_input | failed | discarded |
@@ -33,29 +28,6 @@ use std::collections::HashMap;
 
 /// The actor the lease reaper advances as. An attempt it ends is `abandoned`.
 pub const LEASE_REAPER_ACTOR: &str = "amux:lease-reaper";
-
-/// Create the table and its indexes if absent. Cheap (a no-op parse once the
-/// table exists) and only called on lease changes, which are rare next to reads.
-pub fn ensure_table(conn: &Connection) -> rusqlite::Result<()> {
-    conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS task_attempts (
-            id          INTEGER PRIMARY KEY AUTOINCREMENT,
-            card        TEXT    NOT NULL,
-            attempt     INTEGER NOT NULL,
-            worker      TEXT    NOT NULL,
-            generation  INTEGER NOT NULL,
-            started_at  INTEGER NOT NULL,
-            ended_at    INTEGER,
-            outcome     TEXT,
-            to_status   TEXT,
-            ended_by    TEXT,
-            reason      TEXT
-        );
-        CREATE UNIQUE INDEX IF NOT EXISTS idx_task_attempts_card_attempt ON task_attempts(card, attempt);
-        CREATE UNIQUE INDEX IF NOT EXISTS idx_task_attempts_running ON task_attempts(card) WHERE ended_at IS NULL;
-        CREATE INDEX IF NOT EXISTS idx_task_attempts_worker ON task_attempts(worker, started_at);",
-    )
-}
 
 /// A read against a database where no lease has changed since this shipped has
 /// no table yet. That is "no attempts", not an error.
@@ -138,7 +110,6 @@ pub fn record_lease_change(
     if prev_holder == new_holder {
         return Ok(());
     }
-    ensure_table(conn)?;
     if prev_holder.is_some() {
         let outcome = outcome_for(to_status, actor, new_holder.is_some());
         close_running(conn, card, outcome, to_status, actor, reason, now)?;
@@ -161,11 +132,70 @@ pub fn record_lease_change(
             |r| r.get(0),
         )?;
         conn.execute(
-            "INSERT INTO task_attempts (card, attempt, worker, generation, started_at) VALUES (?1,?2,?3,?4,?5)",
-            params![card, next, worker, generation, now],
+            "INSERT INTO task_attempts (card, attempt, worker, generation, started_at, card_version) VALUES (?1,?2,?3,?4,?5,?6)",
+            params![card, next, worker, generation, now, card_version(conn, card)],
         )?;
     }
     Ok(())
+}
+
+/// Version of what a worker is asked to do. The content hash detects real edits;
+/// the saved version preserves the identity of a spec across progress notes.
+/// None when the card cannot be read (the receipt is then "uncertain").
+pub fn card_version(conn: &Connection, card: &str) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    let row = crate::db::board_store::get_issue(conn, card).ok().flatten()?;
+    let mut h = Sha256::new();
+    for part in [row.title.as_str(), row.desc.as_str(), row.next_action.as_deref().unwrap_or("")] {
+        h.update((part.len() as u64).to_le_bytes());
+        h.update(part.as_bytes());
+    }
+    let hash = hex::encode(h.finalize());
+    let saved = conn
+        .query_row(
+            "SELECT spec_version FROM admission_card_versions WHERE card = ?1 AND content_hash = ?2",
+            params![card, hash],
+            |r| r.get::<_, String>(0),
+        )
+        .ok();
+    Some(saved.unwrap_or(hash))
+}
+
+/// Called after saving an append, in the same transaction as the card write.
+/// The append's new content hash keeps the version the worker was admitted
+/// against, so progress cannot reset the same-version failure count.
+pub fn preserve_card_version(conn: &Connection, card: &str, old: &str) -> rusqlite::Result<()> {
+    conn.execute("DELETE FROM admission_card_versions WHERE card = ?1", [card])?;
+    if let Some(hash) = card_version(conn, card) {
+        conn.execute(
+            "INSERT INTO admission_card_versions (card, content_hash, spec_version) VALUES (?1, ?2, ?3)",
+            params![card, hash, old],
+        )?;
+    }
+    Ok(())
+}
+
+/// Closed attempts of one card as admission receipts. Running attempts are not
+/// receipts yet. Unversioned failures remain uncertain and fail closed.
+pub fn receipts_for_card(
+    conn: &Connection,
+    card: &str,
+) -> rusqlite::Result<Vec<crate::runtime_jobs::pickup_admission::Receipt>> {
+    let q = || -> rusqlite::Result<Vec<_>> {
+        let mut st = conn.prepare(
+            "SELECT attempt, card_version, outcome FROM task_attempts \
+             WHERE card = ?1 AND ended_at IS NOT NULL ORDER BY attempt ASC",
+        )?;
+        let rows = st.query_map([card], |r| {
+            Ok(crate::runtime_jobs::pickup_admission::Receipt {
+                run_id: Some(format!("attempt-{}", r.get::<_, i64>(0)?)),
+                version: r.get(1)?,
+                outcome: r.get::<_, Option<String>>(2)?.unwrap_or_default(),
+            })
+        })?;
+        rows.collect()
+    };
+    q()
 }
 
 /// Every attempt on one card, oldest first.
@@ -270,7 +300,6 @@ pub fn open_holds_for_worker(conn: &Connection, worker: &str) -> rusqlite::Resul
 /// Returns how many were closed, which the reaper publishes: a steady nonzero
 /// count names a bypass path worth routing through `advance`.
 pub fn reconcile_orphans(conn: &Connection, now: i64) -> rusqlite::Result<usize> {
-    ensure_table(conn)?;
     conn.execute(
         "UPDATE task_attempts SET ended_at = ?1, outcome = 'orphaned', ended_by = 'amux:attempt-reconcile', \
              to_status = (SELECT status FROM issues i WHERE i.id = task_attempts.card), \

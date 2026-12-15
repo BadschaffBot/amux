@@ -17,82 +17,11 @@ use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
-/// WorkerState -> the Python status vocabulary the SPA's badges render.
-fn python_status(state_json: &str) -> &'static str {
-    let value: serde_json::Value = serde_json::from_str(state_json).unwrap_or_default();
-    match value.get("state").and_then(serde_json::Value::as_str) {
-        Some("active") => "active",
-        Some("idle") => "idle",
-        Some("waiting") => "waiting",
-        Some("rate_limited") => "rate_limited",
-        Some("error") => "error",
-        Some("starting") => "starting",
-        _ => "", // stopped renders as blank in the legacy wire format
-    }
-}
+// The status derivation (AMUX-2589) and the Python status vocabulary live in
+// `api::worker_projection`, the one place a worker record is computed.
+use super::worker_projection::python_status;
 
-// ---- status derivation (AMUX-2589) ---------------------------------------
-//
-// Python's `status` is its scanner's judgment (pane regex) overridden by a
-// fresh self-report (amux-server.py:20201-20263). The Rust server runs no
-// scanner (D1: scrapers are the deviation, not the goal), so the honest
-// equivalents are, in Python-precedence order:
-//   base:  the Python scanner's own LAST PERSISTED judgment — the
-//          session.working/idle/waiting transition it writes to
-//          `session_events` (py:20268-20270, the D1 report-endpoint shape:
-//          a durable store the producer already writes) — guarded against
-//          staleness (pre-restart events discarded; an `active` with no
-//          pane output for AMUX_ACTIVE_HEARTBEAT_S is not active);
-//          falling back to tmux activity (<60s = active, else idle).
-//   over:  self_report when fresh, with Python's ASYMMETRIC freshness
-//          (py:20233-20263): `idle` does not decay (the only exit is a
-//          prompt, which fires UserPromptSubmit -> a new report; window
-//          AMUX_HOOKS_LIVE_IDLE_S=86400), `active`/`waiting` do
-//          (AMUX_HOOKS_LIVE_S=1800), and a stale `active` report (older
-//          than the heartbeat, AMUX_ACTIVE_HEARTBEAT_S=120) never
-//          overrides — a long turn is byte-identical to a wedged one.
-//   last:  CONTRADICTION — physical evidence overrides a stale `idle`
-//          (AMUX-2646, below).
-//   "" :   not running.
-//
-// AMUX-2646 — "it is running but says idle". The asymmetric window above
-// says an `idle` report never decays, on the reasoning that "the only exit
-// from idle is a prompt, and every prompt fires UserPromptSubmit". That
-// premise is false in at least four reachable ways, and each of them leaves
-// a lane permanently mislabelled because nothing else in the derivation
-// could ever disagree:
-//
-//   1. The UserPromptSubmit POST is best-effort (`curl -m 2`, no retry). The
-//      server re-execs on every save of its own source on a shared checkout,
-//      so a dropped report is routine, not exotic.
-//   2. `report_post` then REFUSES every `tool-hook` heartbeat for the rest of
-//      the turn ("a heartbeat must not resurrect a finished turn",
-//      AMUX-2538) — the one signal that could self-heal is suppressed by
-//      design, correctly, for a different reason.
-//   3. Anything can write any state for any session over `/report`; a hand
-//      -run hook test wrote `{"state":"idle","source":"stop-hook-test"}` onto
-//      a LIVE working lane and it stuck for 1076s until a human noticed.
-//   4. Work resumes without a prompt: a backgrounded command re-invoking the
-//      agent, a resumed session, a hookless provider (gemini/codex) whose
-//      stale claude-era report outlives its hooks.
-//
-// A claim that no evidence can contradict is not a status, it is an axiom.
-// So `idle` still survives SILENCE for the full 24h — a parked lane must not
-// be re-scraped forever, which is the asymmetry's real purpose — but it does
-// not survive CONTRADICTION: a pane that is unambiguously mid-turn AND has
-// painted within AMUX_IDLE_CONTRADICTION_S overrides an idle report older
-// than that same window. Both halves are required, and the "has painted"
-// half is what keeps this from re-reading a parked lane's scrollback: a lane
-// that quotes "esc to interrupt" in a transcript it wrote hours ago (a real
-// self-block here, AMUX-2642) emits no output, so it is never probed.
-//
-// KNOWN residual, measured 2026-08-09 against the live fleet (114/116
-// exact): Python emits "" for a RUNNING session whose pane shows no
-// recognizable agent UI (claude exited to a shell). That cell exists only
-// in the pane regex; this derivation reads idle for it. Re-implementing
-// the regex would deepen D1, so the residual is documented, not coded away.
-
-fn env_secs(name: &str, default: f64) -> f64 {
+pub(super) fn env_secs(name: &str, default: f64) -> f64 {
     std::env::var(name)
         .ok()
         .and_then(|v| v.parse().ok())
@@ -552,10 +481,33 @@ fn derive_waiting_reason(raw: &str) -> &'static str {
         return "";
     }
     let low = current.to_lowercase();
-    if low.contains("do you want to proceed") || low.contains("approve") {
+    // Gemini CLI asks "Allow execution of [Shell]?" even under --yolo when it
+    // reads a flag as untrusted input; reported as plain user_input, a stalled
+    // gemini lane looked like one idle at a question (mixpeek-optimize-neon,
+    // 11-29, AF-1464).
+    if low.contains("do you want to proceed")
+        || low.contains("approve")
+        || low.contains("allow execution")
+    {
         return "permission_prompt";
     }
     "user_input"
+}
+
+/// The question a waiting pane is asking, for `waiting_prompt`: the last line
+/// of the current selector that ends in `?`, box-drawing stripped, capped.
+fn waiting_prompt_text(raw: &str) -> Option<String> {
+    let clean = strip_ansi(raw);
+    let lines: Vec<_> = clean.lines().collect();
+    let start = lines
+        .iter()
+        .rposition(|l| matches!(l.trim(), "❯" | "›"))
+        .unwrap_or_else(|| lines.len().saturating_sub(12));
+    lines[start..]
+        .iter()
+        .map(|l| l.trim_matches(|c: char| c.is_whitespace() || "│╭╮╰╯─".contains(c)))
+        .rfind(|l| l.ends_with('?'))
+        .map(|l| l.chars().take(160).collect())
 }
 
 /// Preview enrichment must not downgrade quota/errors/stopped to human input.
@@ -591,6 +543,14 @@ fn apply_preview_waiting_status(v: &mut serde_json::Value, raw: &str) {
     ) {
         v["waiting_reason"] = json!(wr);
         v["status"] = json!("waiting");
+        if let Some(q) = waiting_prompt_text(raw) {
+            if wr == "permission_prompt" && previous != "waiting" {
+                tracing::info!(target: "amux::status", session = %v["name"], measured = true,
+                    n_considered = 1, prompt = %q, verdict = "waiting_at_permission_prompt",
+                    "worker stopped at an approval prompt");
+            }
+            v["waiting_prompt"] = json!(q);
+        }
     }
 }
 
@@ -631,7 +591,7 @@ fn pane_cache() -> &'static std::sync::Mutex<(f64, BTreeMap<String, String>)> {
 /// Distinct content-frames within the window required to call it churning.
 /// 1 is a parked pane; 2 can be one legitimate single repaint (a notification
 /// landing, a human's pasted line); 3+ inside a minute is something REDRAWING.
-const CHURN_MIN_DISTINCT: usize = 3;
+pub(super) const CHURN_MIN_DISTINCT: usize = 3;
 
 /// Distinct content-frames required inside a window that STARTS AT A LANE'S OWN
 /// `idle` CLAIM (AMUX-3896). Two, not three, and the difference is the window.
@@ -651,7 +611,7 @@ const CHURN_MIN_DISTINCT: usize = 3;
 /// contradiction window was written for. Raising this to 3 would push the
 /// earliest possible correction to ~4-8s at real sampling rates and miss the
 /// shorter live specimens (4.4s, 8.1s) outright.
-const CHURN_MIN_SINCE_CLAIM: usize = 2;
+pub(super) const CHURN_MIN_SINCE_CLAIM: usize = 2;
 
 /// lane -> recent (ts, content-hash) observations.
 type ChurnMap = BTreeMap<String, Vec<(f64, u64)>>;
@@ -695,7 +655,7 @@ pub(crate) fn note_pane_frame(name: &str, raw: &str, now: f64, window_s: f64) {
 }
 
 /// ≥ CHURN_MIN_DISTINCT distinct content-frames inside the window.
-fn pane_churn_distinct(name: &str, now: f64, window_s: f64) -> usize {
+pub(super) fn pane_churn_distinct(name: &str, now: f64, window_s: f64) -> usize {
     let Ok(g) = churn_store().lock() else {
         return 0;
     };
@@ -1207,9 +1167,35 @@ pub async fn task_links(
         let owner: std::collections::HashMap<i64, String> = st
             .query_map(rusqlite::params![who, ((start - 30.0 * 86400.0) * 1000.0) as i64], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?
             .flatten().collect();
-        Ok(Some((start, serde_json::from_str::<Value>(&d).unwrap_or(json!({})), ended, handoff, owner)))
+        let end = ended.unwrap_or(f64::MAX);
+        // What the task made: the cards and schedules this worker created
+        // while it ran, and its last finished turn, whose reply says what it
+        // answered or reported.
+        let span = ((start - 120.0) as i64, end.min(9e15) as i64);
+        let cards: Vec<Value> = c.prepare(
+            "SELECT id, title, status FROM issues WHERE creator = ?1 AND created >= ?2 AND created < ?3 ORDER BY created LIMIT 50",
+        )
+        .and_then(|mut st| st.query_map(rusqlite::params![who, span.0, span.1], |r| {
+            Ok(json!({"id": r.get::<_, String>(0)?, "title": r.get::<_, String>(1)?, "status": r.get::<_, Option<String>>(2)?}))
+        }).map(|rows| rows.flatten().collect()))
+        .unwrap_or_default();
+        let schedules: Vec<Value> = c.prepare(
+            "SELECT id, title, COALESCE(schedule_expr, ''), COALESCE(kind, ''), enabled FROM schedules \
+             WHERE created_by = ?1 AND created >= ?2 AND created < ?3 AND COALESCE(deleted, 0) = 0 ORDER BY created LIMIT 50",
+        )
+        .and_then(|mut st| st.query_map(rusqlite::params![format!("worker:{who}"), span.0, span.1], |r| {
+            Ok(json!({"id": r.get::<_, String>(0)?, "title": r.get::<_, String>(1)?, "when": r.get::<_, String>(2)?,
+                "kind": r.get::<_, String>(3)?, "enabled": r.get::<_, Option<i64>>(4)?.unwrap_or(0) != 0}))
+        }).map(|rows| rows.flatten().collect()))
+        .unwrap_or_default();
+        let stop: Option<(f64, String)> = c.query_row(
+            "SELECT ts, COALESCE(json_extract(data,'$.session_id'),'') FROM session_events \
+             WHERE session = ?1 AND type = 'session.native_status' AND json_extract(data,'$.event') = 'Stop' \
+             AND ts >= ?2 AND ts < ?3 ORDER BY ts DESC LIMIT 1",
+            rusqlite::params![who, start, end], |r| Ok((r.get(0)?, r.get(1)?))).ok();
+        Ok(Some((start, serde_json::from_str::<Value>(&d).unwrap_or(json!({})), ended, handoff, owner, (cards, schedules, stop))))
     }).await;
-    let (start, data, ended, handoff, owner) = match task {
+    let (start, data, ended, handoff, owner, (cards, schedules, stop)) = match task {
         Ok(Some(t)) => t,
         Ok(None) => return (StatusCode::NOT_FOUND, Json(json!({"error": "no such task", "session": session, "ts": ts, "measured": false, "n_considered": 0}))).into_response(),
         Err(e) => return (StatusCode::SERVICE_UNAVAILABLE, Json(json!({"measured": false, "n_considered": 0, "why_unmeasured": e.to_string()}))).into_response(),
@@ -1257,11 +1243,37 @@ pub async fn task_links(
         }
     };
     requests.sort_by(|a, b| a["at"].as_f64().partial_cmp(&b["at"].as_f64()).unwrap_or(std::cmp::Ordering::Equal));
-    Json(json!({"measured": true, "n_considered": commits_json.len() + requests.len(), "session": session,
+    let reply = task_reply(start, stop).await;
+    let outcome = json!({"reply": reply, "cards": cards, "schedules": schedules,
+        "note": "cards and schedules this worker created while the task ran; reply is the last thing its last finished turn said"});
+    Json(json!({"measured": true, "n_considered": commits_json.len() + requests.len(), "session": session, "outcome": outcome,
         "task": data["to"], "ts": start, "ended": ended, "repo": repo_s,
         "commits": commits_json, "commits_measured": commits_measured, "commits_why_unmeasured": why,
         "commits_note": "origin/main as last fetched, matched by this worker's Amux-Session trailer and committer time",
         "requests": requests, "handoff": handoff.and_then(|h| serde_json::from_str::<Value>(&h).ok())})).into_response()
+}
+
+/// The task's last finished turn's reply, read from its transcript, or why it
+/// could not be: a running task has no finished turn yet, and a worker with no
+/// Claude Code transcript (Codex, a shell) has nothing to read.
+async fn task_reply(start: f64, stop: Option<(f64, String)>) -> Value {
+    let Some((at, sid)) = stop else {
+        return json!({"measured": false, "why_unmeasured": "no turn of this task has finished yet"});
+    };
+    if sid.is_empty() {
+        return json!({"measured": false, "why_unmeasured": "the turn's stop named no transcript"});
+    }
+    let text = tokio::task::spawn_blocking(move || {
+        let path = transcript_for(&sid)?;
+        last_assistant_text_in_file(&path, start - 5.0, at + 5.0)
+    })
+    .await
+    .ok()
+    .flatten();
+    match text {
+        Some(t) => json!({"measured": true, "at": at, "text": t.chars().take(4000).collect::<String>()}),
+        None => json!({"measured": false, "at": at, "why_unmeasured": "the transcript for that turn could not be read"}),
+    }
 }
 
 /// One owner request and where it stands, as `amux requests <worker>` reports it.
@@ -1527,21 +1539,39 @@ pub async fn owner_requests(
     State(state): State<AppState>,
     axum::extract::Query(q): axum::extract::Query<std::collections::HashMap<String, String>>,
 ) -> Response {
-    let Some(session) = q.get("session").filter(|s| !s.is_empty()).cloned() else {
-        return (StatusCode::BAD_REQUEST, Json(json!({"error": "session is required", "measured": false, "n_considered": 0}))).into_response();
-    };
     let days = q.get("days").and_then(|v| v.parse::<f64>().ok()).unwrap_or(7.0).clamp(1.0, 30.0);
+    // `sessions=a,b,c`: every worker card in one request (2026-12-09). The
+    // dashboard asked once per card, 235 at a time, and one Mac app ran ~29
+    // dashboards: ~29k requests an hour for answers this cache already held.
+    if let Some(list) = q.get("sessions").filter(|s| !s.is_empty()) {
+        let names: Vec<&str> = list.split(',').map(str::trim).filter(|n| !n.is_empty()).take(500).collect();
+        let mut by = serde_json::Map::new();
+        for name in &names {
+            by.insert((*name).to_string(), owner_requests_one(&state, name.to_string(), days));
+        }
+        return Json(json!({"measured": true, "n_considered": names.len(), "days": days, "by": by})).into_response();
+    }
+    let Some(session) = q.get("session").filter(|s| !s.is_empty()).cloned() else {
+        return (StatusCode::BAD_REQUEST, Json(json!({"error": "session or sessions is required", "measured": false, "n_considered": 0}))).into_response();
+    };
+    Json(owner_requests_one(&state, session, days)).into_response()
+}
+
+/// One worker's cached answer, refreshing it behind the reply when it is stale
+/// or missing (AF-1081, AF-1083).
+fn owner_requests_one(state: &AppState, session: String, days: f64) -> Value {
     let key = format!("{session}|{days}");
     let cached = OWNER_REQUESTS_CACHE.lock().ok().and_then(|c| c.get(&key).cloned());
     let verdict = cached_answer(cached.as_ref().map(|(at, _)| at.elapsed()));
     if let (CachedAnswer::Fresh, Some((_, v))) = (&verdict, &cached) {
-        return Json(v.clone()).into_response();
+        return v.clone();
     }
     // Stale or missing: one refresh per key, behind the reply.
     let start = OWNER_REQUESTS_REFRESHING.lock().map(|mut r| r.insert(key.clone())).unwrap_or(false);
     if start {
         let k = key.clone();
         let who = session.clone();
+        let state = state.clone();
         tokio::spawn(async move {
             // AT MOST FOUR COMPUTES AT ONCE (AF-1083). After a restart every
             // worker card asks at once with nothing cached; computing them all
@@ -1561,11 +1591,11 @@ pub async fn owner_requests(
         Some((at, mut v)) => {
             v["cached_age_s"] = json!(at.elapsed().as_secs());
             v["refreshing"] = json!(true);
-            Json(v).into_response()
+            v
         }
         // The dashboard ignores measured:false and asks again on its next pass.
-        None => Json(json!({"measured": false, "n_considered": 0, "session": session, "days": days, "computing": true,
-            "why_unmeasured": "not computed since the server started; computing now, ask again in a few seconds"})).into_response(),
+        None => json!({"measured": false, "n_considered": 0, "session": session, "days": days, "computing": true,
+            "why_unmeasured": "not computed since the server started; computing now, ask again in a few seconds"}),
     }
 }
 
@@ -2345,6 +2375,85 @@ pub(crate) struct BackgroundJob {
     pub label: String,
     pub elapsed_s: i64,
     pub waiting: bool,
+    /// A wait loop on a process pattern (`while pgrep -f X`): the pattern and
+    /// how many processes on the machine match it now, any worker's.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub waits_on: Option<WaitsOn>,
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub(crate) struct WaitsOn {
+    pub pattern: String,
+    pub matching_now: usize,
+    /// How many of those matches are other Bash-tool shells whose own text
+    /// names the pattern: wait loops like this one, which pgrep sees too.
+    pub other_loops: usize,
+}
+
+/// The process pattern a wait loop polls: `while pgrep -f "X"` / `until !
+/// pgrep X`. AF-1843, 12-12: amux-app read as "land_gate.py, waiting" for six
+/// hours. The job was `while pgrep -f "land_gate.py"; do sleep 15; done`,
+/// which waits until NO lane on the machine runs a gate, and gates run all
+/// day; the label named the script it waited on as if it were the job.
+fn watch_pgrep_pattern(cmd: &str) -> Option<String> {
+    let c = strip_env_settings(cmd);
+    let mut rest = c[c.find("pgrep ")? + 6..].trim_start();
+    // Skip flags (`-f`, `-x`); the first other word is the pattern.
+    while rest.starts_with('-') {
+        rest = rest.split_once(char::is_whitespace).map_or("", |(_, r)| r).trim_start();
+    }
+    // A quoted pattern may hold spaces: take it to its closing quote.
+    let pat = match rest.chars().next()? {
+        q @ ('"' | '\'') => rest[1..].split(q).next()?,
+        _ => rest.split(|ch: char| ch.is_whitespace() || matches!(ch, ';' | '>' | '&' | '|')).next()?,
+    };
+    (!pat.is_empty()).then(|| pat.to_string())
+}
+
+/// Count, from `ps -axo pid=,args=` over the WHOLE machine, the processes each
+/// pgrep wait loop is waiting out, and say it in the label. A process counts
+/// when its command line holds the pattern and it is neither a pgrep nor a
+/// Bash-tool shell whose own text names the pattern (the loop itself and its
+/// kin). af2ae34c5 counted from the lanes' own shells only and said "0 now"
+/// beside two running gates. A loop past 30 minutes with matches still
+/// running logs wait_loop_on_shared_pattern.
+fn recount_waits(jobs: &mut BTreeMap<String, Vec<BackgroundJob>>, all_args: &str) {
+    let procs: Vec<(&str, &str)> = all_args.lines()
+        .filter_map(|l| l.trim_start().split_once(char::is_whitespace).map(|(pid, a)| (pid, a.trim())))
+        .filter(|(_, a)| !a.is_empty())
+        .collect();
+    for (session, list) in jobs.iter_mut() {
+        for j in list.iter_mut() {
+            let Some(w) = j.waits_on.as_mut() else { continue };
+            // What the loop's own pgrep sees: everything naming the pattern
+            // but pgrep itself and this loop's shell (its ancestor, which BSD
+            // pgrep skips). OTHER wait loops count: on 12-13 five loops of
+            // mxp-solutions-pages, each `while pgrep -f tiles_round.py`, had
+            // waited 7.5-8.3 h with no tiles_round.py running, each kept alive
+            // by the others' shells. decb2790b left those shells out and read
+            // "0 now" beside them.
+            let hits: Vec<&str> = procs.iter()
+                .filter(|(pid, a)| *pid != j.pid && a.contains(w.pattern.as_str()) && !a.starts_with("pgrep") && !a.contains("/pgrep "))
+                .map(|(_, a)| *a)
+                .collect();
+            w.matching_now = hits.len();
+            w.other_loops = hits.iter().filter(|a| a.contains("eval '") && a.contains("pgrep")).count();
+            j.label = if w.other_loops > 0 {
+                format!("waiting until no {} runs ({} now, {} of them wait loops like this one)", w.pattern, w.matching_now, w.other_loops)
+            } else {
+                format!("waiting until no {} runs ({} now)", w.pattern, w.matching_now)
+            };
+            if j.elapsed_s > 300 && w.matching_now > 0 && w.matching_now == w.other_loops {
+                tracing::warn!(session = %session, pid = %j.pid, pattern = %w.pattern, loops = w.other_loops,
+                    waited_s = j.elapsed_s, measured = true, n_considered = procs.len(), verdict = "wait_loops_hold_each_other",
+                    "wait loops on one pattern are keeping each other alive: each pgrep sees the others' shells, and nothing else matches, so none of them will end");
+            } else if j.elapsed_s > 1800 && w.matching_now > 0 {
+                tracing::warn!(session = %session, pid = %j.pid, pattern = %w.pattern, matching_now = w.matching_now,
+                    waited_s = j.elapsed_s, measured = true, n_considered = procs.len(), verdict = "wait_loop_on_shared_pattern",
+                    "a worker's wait loop is waiting for a process pattern to vanish machine-wide, and it is still running; other lanes may keep it alive for good");
+            }
+        }
+    }
 }
 
 /// session -> the pids of the Bash-tool shells directly under its `claude`.
@@ -2401,19 +2510,67 @@ fn shell_command(args: &str) -> String {
 
 /// A watch loop only waits for something else to happen.
 fn is_watch_command(cmd: &str) -> bool {
-    let c = cmd.trim_start();
+    // Settings first (`P=x; L=y; until ...`, mixpeek-docs 12-10) are not the command.
+    let stripped = strip_env_settings(cmd);
+    let c = stripped.trim_start_matches(|ch: char| ch.is_whitespace() || ch == ';' || ch == '&');
     ["until ", "while ", "sleep ", "tail -f", "tail -F"].iter().any(|p| c.starts_with(p))
+}
+
+/// `cmd` with every `NAME=value` / `NAME="..."` / `NAME='...'` setting taken
+/// out, so a word inside a setting's value is never read as the job.
+fn strip_env_settings(cmd: &str) -> String {
+    let b = cmd.as_bytes();
+    let (mut out, mut i) = (String::with_capacity(cmd.len()), 0);
+    while i < b.len() {
+        let start_ok = i == 0 || b[i - 1].is_ascii_whitespace() || matches!(b[i - 1], b'\'' | b'"' | b';' | b'&' | b'(');
+        let mut j = i;
+        while j < b.len() && (b[j].is_ascii_uppercase() || b[j].is_ascii_digit() || b[j] == b'_') {
+            j += 1;
+        }
+        if start_ok && j > i && j < b.len() && b[j] == b'=' {
+            let mut k = j + 1;
+            if k < b.len() && (b[k] == b'"' || b[k] == b'\'') {
+                let q = b[k];
+                k += 1;
+                while k < b.len() && b[k] != q {
+                    k += 1;
+                }
+                k = (k + 1).min(b.len());
+            } else {
+                while k < b.len() && !b[k].is_ascii_whitespace() {
+                    k += 1;
+                }
+            }
+            i = k;
+            continue;
+        }
+        let ch = cmd[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
 }
 
 /// What to call a job: the script it runs, else the start of its command.
 fn job_label(cmd: &str) -> String {
-    for tok in cmd.split(|c: char| c.is_whitespace() || c == ';' || c == '&' || c == '|' || c == '(' || c == ')') {
+    let stripped = strip_env_settings(cmd);
+    let toks: Vec<&str> = stripped
+        .split(|c: char| c.is_whitespace() || c == ';' || c == '&' || c == '|' || c == '(' || c == ')')
+        .filter(|t| !t.is_empty())
+        .collect();
+    for (i, tok) in toks.iter().enumerate() {
         let t = tok.trim_matches(|c| c == '"' || c == '\'');
         if [".sh", ".py", ".mjs", ".js", ".ts", ".rb"].iter().any(|e| t.ends_with(e)) {
-            return Path::new(t).file_name().and_then(|n| n.to_str()).unwrap_or(t).to_string();
+            let name = Path::new(t).file_name().and_then(|n| n.to_str()).unwrap_or(t);
+            // A build wrapper is labelled by what it runs, not by itself.
+            if name == "safe-cargo.sh" {
+                let sub: Vec<&str> = toks[i + 1..].iter().copied().take_while(|w| !w.starts_with('-')).take(1).collect();
+                return format!("cargo {}", sub.first().copied().unwrap_or("")).trim().to_string();
+            }
+            return name.to_string();
         }
     }
-    let one = cmd.split_whitespace().collect::<Vec<_>>().join(" ");
+    let one = stripped.trim_start_matches(|ch: char| ch.is_whitespace() || ch == ';' || ch == '&').split_whitespace().collect::<Vec<_>>().join(" ");
     one.chars().take(60).collect()
 }
 
@@ -2430,7 +2587,16 @@ fn background_jobs_from_ps(shells: &BTreeMap<String, Vec<String>>, ps_args: &str
     for (session, pids) in shells {
         let mut jobs: Vec<BackgroundJob> = pids.iter().filter_map(|p| by_pid.get(p).map(|(secs, args)| {
             let cmd = shell_command(args);
-            BackgroundJob { pid: p.clone(), label: job_label(&cmd), elapsed_s: *secs, waiting: is_watch_command(&cmd) }
+            let waiting = is_watch_command(&cmd);
+            // The count needs every process on the machine, which this `ps`
+            // (only the lanes' own shells) does not have: recount_waits fills it.
+            let waits_on = waiting.then(|| watch_pgrep_pattern(&cmd)).flatten()
+                .map(|pattern| WaitsOn { pattern, matching_now: 0, other_loops: 0 });
+            let label = match &waits_on {
+                Some(w) => format!("waiting until no {} runs", w.pattern),
+                None => job_label(&cmd),
+            };
+            BackgroundJob { pid: p.clone(), label, elapsed_s: *secs, waiting, waits_on }
         })).collect();
         jobs.sort_by_key(|j| std::cmp::Reverse(j.elapsed_s));
         if !jobs.is_empty() { out.insert(session.clone(), jobs); }
@@ -2991,6 +3157,15 @@ impl FleetSignals {
                             .stderr(std::process::Stdio::null());
                         if let Some(args_out) = run_bounded(c, probe_budget(), "ps/jobs") {
                             background_jobs = background_jobs_from_ps(&shells, &args_out);
+                            if background_jobs.values().flatten().any(|j| j.waits_on.is_some()) {
+                                let mut all = std::process::Command::new("ps");
+                                all.args(["-axo", "pid=,args="])
+                                    .stdout(std::process::Stdio::piped())
+                                    .stderr(std::process::Stdio::null());
+                                if let Some(all_args) = run_bounded(all, probe_budget(), "ps/wait-patterns") {
+                                    recount_waits(&mut background_jobs, &all_args);
+                                }
+                            }
                             // A shell running a script is work even while that
                             // script sleeps between writes; only lanes whose
                             // every job is a watch loop stay "only waiting".
@@ -3291,7 +3466,7 @@ impl FleetSignals {
     /// report wins (it is the D1 exit — the harness reporting its own state
     /// beats any scrape of it, and this is where the report/repaint race
     /// lives); outside it, a pane that is demonstrably mid-turn wins.
-    fn contradiction_window(&self) -> f64 {
+    pub(super) fn contradiction_window(&self) -> f64 {
         env_secs("AMUX_IDLE_CONTRADICTION_S", 60.0)
     }
 
@@ -3336,7 +3511,7 @@ impl FleetSignals {
 
     /// A current, applying `idle` report: the main turn ended and nothing newer
     /// has superseded it.
-    fn idle_report_current(&self, name: &str) -> bool {
+    pub(super) fn idle_report_current(&self, name: &str) -> bool {
         self.reports.get(name).is_some_and(|r| {
             r["state"].as_str() == Some("idle")
                 && report_applies(
@@ -3355,7 +3530,7 @@ impl FleetSignals {
     /// lane refuses a history read while it is working, so mid-turn its
     /// capture is empty BY DESIGN — reading that as idle would label a working
     /// lane idle, which is this whole bug in a different costume.
-    fn pane_of(&self, name: &str) -> Option<&str> {
+    pub(super) fn pane_of(&self, name: &str) -> Option<&str> {
         if !self.pane_probe_candidate(name) {
             return None;
         }
@@ -3376,7 +3551,7 @@ impl FleetSignals {
     /// detector would be a second thing to keep in step with Claude Code's UI.
     /// Has a background agent of this lane written within the contradiction
     /// window? Reported `idle` describes the MAIN turn; this describes the lane.
-    fn subagents_working(&self, name: &str) -> bool {
+    pub(super) fn subagents_working(&self, name: &str) -> bool {
         // A SUBAGENT'S CADENCE IS NOT THE MAIN PANE'S. The main pane paints ~6/s,
         // so 60s of silence (contradiction_window) means it went stale. A
         // subagent transcript is touched ONLY when the subagent emits a message
@@ -3457,7 +3632,7 @@ impl FleetSignals {
     }
 
     /// Is the report carrying the live-subagent count young enough to believe?
-    fn subagent_count_current(&self, name: &str) -> bool {
+    pub(super) fn subagent_count_current(&self, name: &str) -> bool {
         // The count's own stamp when the lane sent one, else its report's.
         let ts = self
             .reports
@@ -3473,7 +3648,7 @@ impl FleetSignals {
     /// count — a lost SubagentStop pinning a lane "working" — is diagnosable
     /// rather than hidden. It is also the field the count-AUTHORITATIVE "off"
     /// direction follow-up (AMUX-3047) will read to override a warm mtime.
-    fn reported_subagent_count(&self, name: &str) -> Option<i64> {
+    pub(super) fn reported_subagent_count(&self, name: &str) -> Option<i64> {
         self.reports
             .get(name)
             .and_then(|r| r.get("subagents"))
@@ -3486,7 +3661,7 @@ impl FleetSignals {
     /// has no lifecycle producer; count=0 plus [] means it reported a final
     /// stop. Keeping the ids in status-explain makes duplicate/missing-agent
     /// failures visible without reconstructing hook delivery from text logs.
-    fn reported_subagent_ids(&self, name: &str) -> Option<Vec<String>> {
+    pub(super) fn reported_subagent_ids(&self, name: &str) -> Option<Vec<String>> {
         self.reports
             .get(name)
             .and_then(|r| r.get("subagents"))
@@ -3500,7 +3675,7 @@ impl FleetSignals {
             })
     }
 
-    fn pane_says_working(&self, name: &str) -> bool {
+    pub(super) fn pane_says_working(&self, name: &str) -> bool {
         let Some(raw) = self.pane_of(name) else {
             return false;
         };
@@ -3667,740 +3842,6 @@ impl FleetSignals {
             .map(|n| (n.clone(), self.pane_says_working(n)))
             .collect()
     }
-
-    /// Python's status value for one session (see the derivation note above).
-    pub fn derive_status(&self, name: &str, running: bool) -> String {
-        self.derive_status_explain(name, running).0
-    }
-
-    /// The derivation WITH its why (AMUX-3434). This IS the implementation —
-    /// `derive_status` discards the explanation — so the explain can never
-    /// drift from the verdict it describes (a view must share the predicate of
-    /// the mechanism, ethos rule 1). Built because AMUX-3426 cost a screenshot
-    /// investigation: nothing could answer "which rule decided, over what
-    /// evidence, inside which trust window". Served by
-    /// GET /api/sessions/{name}/status-explain.
-    /// Process, turn and activity as separate facts, plus the authority of the
-    /// status and the health of the channel that produced it (MSG-69352 items
-    /// 1-5). `agent_state` is `status` unless the only evidence is an
-    /// `inferred` guess while telemetry is not healthy: then it is `unknown`,
-    /// and nothing automated acts on it (`turn_boundary_status`).
-    fn status_projection(
-        &self,
-        name: &str,
-        status: &str,
-        decided: &str,
-        ex: &serde_json::Map<String, serde_json::Value>,
-    ) -> serde_json::Value {
-        use serde_json::json;
-        let cfg = crate::api::session_verbs::parse_env(name);
-        let provider = crate::api::session_verbs::provider_of(&cfg);
-        // A SessionEnd cannot have come from the process running now: it is the
-        // previous run's last word (gtm-ticker 2026-09-26 read "healthy, quiet"
-        // on a 28h-old SessionEnd when its start time was unrecorded).
-        let report = ex
-            .get("report")
-            .filter(|r| r.is_object() && r["event"].as_str() != Some("SessionEnd"));
-        let rep_tuple = report.map(|r| {
-            (
-                r["state"].as_str().unwrap_or(""),
-                r["from_this_life"].as_bool().unwrap_or(false),
-                r["applied"].as_bool().unwrap_or(false),
-                r["age_s"].as_f64().unwrap_or(f64::MAX),
-            )
-        });
-        let codex_live = ex.get("codex_rollout").is_some_and(|c| c["applied"] == true);
-        let started = self.started.get(name).copied().unwrap_or(0.0);
-        let started_age = (started > 0.0).then_some(self.now - started);
-        let (health, reason) = telemetry_health(&provider, rep_tuple, codex_live, started_age);
-        // A pane read backed by the provider's own explicit chrome is more
-        // than a guess: a RECOGNISED empty composer for idle, and Claude's
-        // "esc to interrupt" footer (drawn only while a turn is in flight) for
-        // active. Generic spinner shapes and redraws stay inferred.
-        let decided_eff = if decided == "pane"
-            && status == "idle"
-            && self
-                .pane_of(name)
-                .is_some_and(crate::api::session_verbs::pane_is_at_boundary)
-        {
-            "pane_boundary"
-        } else if decided == "pane"
-            && status == "active"
-            && self.pane_of(name).is_some_and(|raw| {
-                let clean = crate::backend::adapter::strip_ansi(raw);
-                let lines: Vec<&str> = clean.lines().filter(|l| !l.trim().is_empty()).collect();
-                lines[lines.len().saturating_sub(3)..]
-                    .iter()
-                    .any(|l| l.to_lowercase().contains("esc to interrupt"))
-            })
-        {
-            "pane_interruptible"
-        } else {
-            decided
-        };
-        let authority = authority_of(decided_eff).unwrap_or("inferred");
-        // TURN: from authoritative or corroborated evidence only.
-        let map_state = |st: &str| match st {
-            "active" => "running",
-            "idle" => "completed",
-            "waiting" | "blocked" => "waiting",
-            "error" => "failed",
-            _ => "unknown",
-        };
-        let rep_applied = rep_tuple.is_some_and(|t| t.2);
-        let turn_state = if decided == "claude_transcript_interrupt" {
-            "interrupted"
-        } else if codex_live {
-            map_state(ex["codex_rollout"]["state"].as_str().unwrap_or(""))
-        } else if rep_applied {
-            map_state(rep_tuple.map(|t| t.0).unwrap_or(""))
-        } else if authority != "inferred" {
-            map_state(status)
-        } else {
-            "unknown"
-        };
-        let background = ex.get("provider_background_working").is_some_and(|v| v == true);
-        let subagents = ex.get("subagents_working").is_some_and(|v| v == true);
-        let event = report.and_then(|r| r["event"].as_str()).unwrap_or("");
-        let activity = match (status, turn_state) {
-            ("rate_limited", _) => "rate_limited",
-            ("api_error", _) => "error",
-            ("blocked", _) => "waiting_for_approval",
-            ("waiting", _) => "waiting_for_input",
-            _ if subagents => "subagents",
-            (_, "completed") if background => "background_shell",
-            (_, "running") if event == "PreToolUse" => "tool",
-            (_, "running") => "working",
-            (_, "completed") | (_, "interrupted") => "none",
-            ("active", "unknown") if background => "background_shell",
-            _ => "unknown",
-        };
-        let agent_state = if authority == "inferred"
-            && health != "healthy"
-            && matches!(status, "active" | "idle")
-        {
-            "unknown"
-        } else {
-            status
-        };
-        // PROGRESS: the newest real event from this run. Pane redraws are not
-        // progress and never count here.
-        let mut progress: Option<f64> = report
-            .filter(|r| r["from_this_life"] == true)
-            .and_then(|r| r["observed_at"].as_f64());
-        if codex_live {
-            let ts = self.now - ex["codex_rollout"]["age_s"].as_f64().unwrap_or(0.0);
-            progress = Some(progress.map_or(ts, |p| p.max(ts)));
-        }
-        // Between turns, say WHY the lane is quiet: its own job is running, it
-        // only has watch loops, or nothing at all (MSG-99658).
-        let jobs = self.background_jobs.get(name).cloned().unwrap_or_default();
-        let idle_reason = (turn_state == "completed").then(|| {
-            if jobs.iter().any(|j| !j.waiting) { "own_job_running" } else if !jobs.is_empty() { "watch_only" } else { "idle" }
-        });
-        json!({
-            "process_state": "running",
-            "turn_state": turn_state,
-            "activity": activity,
-            "background_jobs": jobs,
-            "idle_reason": idle_reason,
-            "authority": authority,
-            "agent_state": agent_state,
-            "telemetry": {
-                "health": health,
-                "reason": reason,
-                "provider": provider,
-                "last_report_age_s": rep_tuple.map(|t| t.3).filter(|a| a.is_finite()),
-            },
-            "last_progress_at": progress,
-        })
-    }
-
-    pub fn derive_status_explain(&self, name: &str, running: bool) -> (String, serde_json::Value) {
-        use serde_json::json;
-        let mut ex = serde_json::Map::new();
-        if !running {
-            ex.insert("decided_by".into(), json!("not_running"));
-            ex.insert("projection".into(), json!({
-                "process_state": "absent", "turn_state": "none", "activity": "none",
-                "authority": "authoritative", "agent_state": "stopped",
-                "telemetry": {"health": "stopped", "reason": "the worker is not running"},
-                "last_progress_at": null,
-            }));
-            return (String::new(), serde_json::Value::Object(ex));
-        }
-        let mut decided = "activity_fallback";
-        let heartbeat = env_secs("AMUX_ACTIVE_HEARTBEAT_S", 120.0);
-        let act = self
-            .activity
-            .get(&format!("amux-{name}"))
-            .copied()
-            .unwrap_or(0) as f64;
-        ex.insert(
-            "activity".into(),
-            json!({"age_s": (self.now - act).max(0.0), "heartbeat_s": heartbeat}),
-        );
-        let mut status: Option<String> = None;
-        if let Some((st, ts)) = self.transitions.get(name) {
-            // A transition from before the session's last (re)start describes
-            // a previous life — Python never emits a transition out of the ""
-            // state, so a restart leaves the old row behind (verified: the
-            // guard flipped 1 live mismatch on 2026-08-09).
-            let from_this_life = self.started.get(name).copied().unwrap_or(0.0) <= *ts;
-            let demoted = st == "active" && self.now - act > heartbeat;
-            ex.insert(
-                "transition".into(),
-                json!({
-                    "state": st,
-                    "age_s": (self.now - ts).max(0.0),
-                    "from_this_life": from_this_life,
-                    "stale_active_demoted_to_idle": from_this_life && demoted,
-                }),
-            );
-            if from_this_life {
-                decided = "transition";
-                if demoted {
-                    // An active session paints its pane continuously; silence
-                    // past the heartbeat means the transition went stale.
-                    status = Some("idle".into());
-                } else {
-                    status = Some(st.clone());
-                }
-            }
-        }
-        // The pane evidence, recorded regardless of which rule ends up
-        // deciding — when the verdict is wrong, this is what the reader needs.
-        ex.insert(
-            "pane".into(),
-            json!({
-                "admissible": self.pane_of(name).is_some(),
-                "detect": self
-                    .pane_of(name)
-                    .map(crate::api::session_verbs::detect_claude_status)
-                    .unwrap_or_default(),
-                "says_working": self.pane_says_working(name),
-                // AMUX-3433: the model-agnostic leg, visible where people
-                // look — distinct content-frames in the window vs the bar.
-                "churn_distinct_frames": pane_churn_distinct(
-                    name,
-                    self.now,
-                    self.contradiction_window()
-                ),
-                "churn_threshold": CHURN_MIN_DISTINCT,
-                "contradiction_window_s": self.contradiction_window(),
-            }),
-        );
-        // THE SUBAGENT COUNT, WHERE THE READERS ALREADY LOOK (AMUX-4024).
-        // `status_history.rs` has recorded `explain.subagents_live` in every row
-        // since it shipped, on the same "carry the EVIDENCE, not only the
-        // verdict" argument as the report and pane blocks beside it — and this
-        // key was never inserted here, so every stored row carried null. The
-        // field is now the deciding evidence for
-        // `contradiction_subagents_reported_live`, and it is the one place a
-        // LEAKED count (a lost SubagentStop pinning a lane WORKING) would be
-        // visible after the fact. `null` is a real answer and a different one
-        // from `0`: it means this lane reports no lifecycle events at all and is
-        // being judged on the mtime window instead.
-        ex.insert(
-            "subagents_live".into(),
-            self.reported_subagent_count(name)
-                .map(|c| json!(c))
-                .unwrap_or(serde_json::Value::Null),
-        );
-        ex.insert(
-            "subagent_live_ids".into(),
-            self.reported_subagent_ids(name)
-                .map(|ids| json!(ids))
-                .unwrap_or(serde_json::Value::Null),
-        );
-        ex.insert(
-            "subagents_working".into(),
-            json!(self.subagents_working(name)),
-        );
-        // No transition: prefer the PANE over the activity timestamp when the
-        // pane is admissible. A timestamp says something painted; the pane
-        // says what. `detect_claude_status` returning "" is the documented
-        // Python residual (an agentless shell) and reads idle here, as it did
-        // before — the fallback below stays for a lane with no readable pane,
-        // which after `capture_panes` means a silent one (idle) or a herdr
-        // lane mid-turn (empty capture, and `act` is fresh, so: active).
-        let mut status = status.unwrap_or_else(|| {
-            match self
-                .pane_of(name)
-                .map(crate::api::session_verbs::detect_claude_status)
-            {
-                Some(v) if v == "active" || v == "waiting" => {
-                    decided = "pane";
-                    v
-                }
-                Some(_) => {
-                    decided = "pane";
-                    "idle".into()
-                }
-                None if self.now - act < 60.0 => "active".into(),
-                None => "idle".into(),
-            }
-        });
-        // self_report override — Python's exact gate (py:20248-20263).
-        let mut idle_report_age: Option<f64> = None;
-        if let Some(rep) = self.reports.get(name) {
-            let st = rep["state"].as_str().unwrap_or("");
-            // ts is time.time() — a FLOAT. as_i64() on it is None, which
-            // silently read every report as epoch-0 (the age_s bug).
-            let ts = rep["ts"].as_f64().unwrap_or(0.0);
-            // A report from BEFORE the session's last (re)start describes a
-            // PREVIOUS LIFE — the same guard the transition block above has
-            // had all along, missing here. Found live 2026-08-11: board-exp-1
-            // switched claude -> codex, its hours-old claude `idle` report
-            // (24h trust window) outranked the codex trust picker the pane
-            // was showing, and a lane blocked on input read idle. A restarted
-            // claude lane loses nothing: its hooks re-report on the first
-            // turn, and until then the pane and activity decide — which is
-            // exactly right for the boot window.
-            let started = self.started.get(name).copied().unwrap_or(0.0);
-            let from_this_life = started <= ts;
-            let age = self.now - ts;
-            let ev = rep["event"].as_str().unwrap_or("");
-            let stale_active = st == "active"
-                && age > if ev == "PreToolUse" { env_secs("AMUX_OPEN_TOOL_S", 1800.0) } else { heartbeat };
-            let trust_window = if st == "idle" {
-                env_secs("AMUX_HOOKS_LIVE_IDLE_S", 86400.0)
-            } else {
-                env_secs("AMUX_HOOKS_LIVE_S", 1800.0)
-            };
-            // THE VERDICT COMES FROM THE SHARED PREDICATE, never from the
-            // locals above — those exist only to publish the evidence. The
-            // steering/pickup gate calls the same function, so the display and
-            // the mechanism cannot drift (AMUX-3756, ethos rule 1).
-            let applied = report_applies_event(st, ev, ts, started, self.now);
-            ex.insert(
-                "report".into(),
-                json!({
-                    "state": st,
-                    "source": rep.get("source").and_then(|v| v.as_str()).unwrap_or(""),
-                    "native": rep["native_status"].as_bool().unwrap_or(false),
-                    "event": rep["event"], "run_id": rep["run_id"],
-                    "sequence": rep["sequence"], "observed_at": ts,
-                    "received_at": rep["received_at"],
-                    "age_s": age.max(0.0),
-                    "trust_window_s": trust_window,
-                    "from_this_life": from_this_life,
-                    "stale_active": stale_active,
-                    "applied": applied,
-                }),
-            );
-            if applied {
-                decided = "report";
-                status = st.to_string();
-                if st == "idle" {
-                    idle_report_age = Some(age);
-                }
-            }
-        }
-        // A PERMISSION PROMPT DRAWN NOW OUTRANKS AN `active` REPORT (gs12-mvs,
-        // 2026-10-07). A subagent's prompt can fire no hook, so the last edge
-        // stays `active` while the lane sits on "Do you want to proceed?" for an
-        // hour. The prompt on screen, with its options and no status bar below,
-        // is current evidence; the report is an older edge. amux never answers
-        // it (D2); it only stops calling the lane busy.
-        // The raw capture, not pane_of: a frozen prompt does not repaint, and the
-        // detector only accepts a prompt drawn at the bottom with no status bar
-        // below it. No capture this pass leaves the record as it was.
-        if let Some(raw) = self.panes.get(name).map(String::as_str).filter(|r| !r.trim().is_empty()) {
-            if let Some((line, since)) = crate::api::prompt_block::observe(name, Some(raw), self.now) {
-                ex.insert("permission_prompt".into(), json!({"line": line, "since": since}));
-                // `idle` too: once the edge ages past the heartbeat it is
-                // demoted to idle, which would invite dispatch into a lane that
-                // cannot take a prompt.
-                if matches!(status.as_str(), "active" | "idle") {
-                    decided = "pane_permission_prompt";
-                    status = "waiting".into();
-                }
-            }
-        }
-        // CONTRADICTION (AMUX-2646). `idle` survives silence, never
-        // contradiction. Fires only when BOTH halves hold: the claim is older
-        // than the window (a fresh report is still the authority — D1), and
-        // the pane both painted inside the window and shows the main turn
-        // generating. It can only ever flip idle -> active, so a missed frame
-        // costs a late correction, never a false "busy".
-        let idle_gate_open = idle_report_age
-            .map(|a| a > self.contradiction_window())
-            .unwrap_or(true);
-        // ...AND A FRESH ONE IS FALSIFIABLE TOO, BY EVIDENCE THE RACE CANNOT
-        // MANUFACTURE (AMUX-3896). The window above is one number doing two
-        // jobs, and its own doc says so: "one number for both halves because it
-        // is one question". They are two questions. How recent must a frame be
-        // to be admissible wants 60s. How long does a lane's own word survive
-        // contrary evidence wants ~1s — the repaint lag after a Stop hook is
-        // the entire race the window was written for.
-        //
-        // Conflating them costs the normal amux flow: a lane ends a turn
-        // (stop-hook -> idle) and immediately starts another (auto-continue,
-        // standing orders, input queued at the boundary), then reads IDLE until
-        // 60s pass or its first tool call fires a tool-hook. Ethan, 22:54
-        // 2026-08-29: "tubescience worker says idle but its not". The specimen
-        // is in that lane's own status-explain history — status=idle,
-        // decided_by=report, report age 8.8s, over pane detect=active with 20
-        // distinct content frames. It sat that way for 49s. Sampling every
-        // running lane found the same shape on 8 of 57, all stop-hook, ages
-        // 0.6s to 34s.
-        //
-        // So: keep the window for weak evidence (a bar phrase, a single
-        // spinner-shaped frame — a stale frame can show either), and add one
-        // narrow gate for evidence a frozen frame cannot produce. The pane must
-        // show a spinner AND have REDRAWN since the claim: `CHURN_MIN_DISTINCT`
-        // distinct content-frames inside a window that starts at the report's
-        // own timestamp. A stale frame is by definition one frame and stops
-        // there; a lane really working repaints ~6x/s. That flips the 8.8s,
-        // 16.3s and 34.0s specimens and leaves the 0.6s and 0.7s ones — which
-        // ARE the repaint race — exactly as they are.
-        //
-        // Measured in the same window as the claim, never a fixed one: at age
-        // 3s only the last 3s of frames may vote, so the evidence can never
-        // include the turn the lane just finished.
-        let churn_since_claim = idle_report_age
-            .map(|a| self.pane_churn_since(name, a))
-            .unwrap_or(0);
-        let fresh_idle_contradicted = !idle_gate_open
-            && churn_since_claim >= CHURN_MIN_SINCE_CLAIM
-            && self
-                .pane_of(name)
-                .map(crate::api::session_verbs::detect_claude_status)
-                .as_deref()
-                == Some("active");
-        ex.insert(
-            "idle_report_age_s".into(),
-            idle_report_age
-                .map(|a| json!(a))
-                .unwrap_or(serde_json::Value::Null),
-        );
-        ex.insert("idle_contradiction_gate_open".into(), json!(idle_gate_open));
-        ex.insert("churn_since_claim".into(), json!(churn_since_claim));
-        ex.insert(
-            "churn_since_claim_threshold".into(),
-            json!(CHURN_MIN_SINCE_CLAIM),
-        );
-        ex.insert(
-            "fresh_idle_contradicted".into(),
-            json!(fresh_idle_contradicted),
-        );
-        // Provider-owned background work is not the repaint-race evidence the
-        // fresh-idle gate protects against. Claude explicitly says it is
-        // waiting for live agents; Codex explicitly says its background
-        // terminal is running. Both describe the lane AFTER the parent prompt
-        // became idle, so a fresh parent report cannot contradict them.
-        // The footer marker is part of the frame just captured, so it is
-        // current by construction: an idle-reported lane is read here even when
-        // it has not repainted, and only for this provider-chrome marker.
-        let provider_background_working = self
-            .pane_of(name)
-            .or_else(|| {
-                self.idle_report_current(name)
-                    .then(|| self.panes.get(name).map(String::as_str))
-                    .flatten()
-                    .filter(|raw| !raw.trim().is_empty())
-            })
-            .is_some_and(crate::api::session_verbs::provider_background_working);
-        // Shells that only wait are not work. Background AGENTS still count:
-        // only the footer's shell count is discounted, and only when the
-        // process tree was measured and every shell process is a waiter.
-        let raw_now = self.pane_of(name).or_else(|| self.panes.get(name).map(String::as_str)).unwrap_or("");
-        let shells_only_waiting = provider_background_working
-            && self.claude_waiting_shells.contains(name)
-            && !crate::backend::adapter::codex_pane_background_working(raw_now)
-            && !crate::backend::adapter::claude_background_wait_verdict(&crate::backend::adapter::strip_ansi(raw_now)).0;
-        if shells_only_waiting {
-            ex.insert("background_shells_waiting".into(), json!(true));
-            if crate::log_dedupe::first_this_bucket(
-                &format!("waiting-shells:{name}"),
-                crate::log_dedupe::hour_bucket(crate::config::now_f64()),
-            ) {
-                tracing::info!(session = %name, measured = true, n_considered = 1,
-                    verdict = "background_shells_only_waiting",
-                    "footer counts background shells but every process in them is waiting; not counted as work");
-            }
-        }
-        let provider_background_working = provider_background_working && !shells_only_waiting;
-        ex.insert(
-            "provider_background_working".into(),
-            json!(provider_background_working),
-        );
-        if status == "idle" && provider_background_working {
-            status = "active".into();
-            decided = "contradiction_provider_background_working";
-        }
-        if status == "idle"
-            && (idle_gate_open || fresh_idle_contradicted)
-            && self.pane_says_working(name)
-        {
-            status = "active".into();
-            // NAMED APART from the aged path, because the two rest on different
-            // evidence and a sweep that cannot tell them apart cannot tell
-            // whether this gate is earning its keep or firing on the race.
-            decided = if idle_gate_open {
-                "contradiction_pane_generating"
-            } else {
-                "contradiction_pane_redrew_since_claim"
-            };
-        }
-        // A PICKER CONTRADICTS IDLE TOO (AMUX-2952's status half). The rule
-        // above only ever flips idle -> active on a GENERATING pane, so a lane
-        // sitting at an input-required selector kept reading `idle` — measured
-        // live on tubescience 2026-08-11: the pane showed AskUserQuestion's
-        // "Ready to submit your answers?" while the header said IDLE, and
-        // Ethan pressed Enter into a lane nothing had flagged as waiting.
-        // `waiting` is the one state whose whole purpose is to summon a human;
-        // mislabelling it idle is strictly worse than mislabelling work,
-        // because nothing and nobody is coming.
-        //
-        // Same shape as the rule above on purpose: one-way (idle -> waiting),
-        // gated on the same report-age window, evidence from the same
-        // admissible pane. A missed frame costs a late correction, never a
-        // false "waiting".
-        if status == "idle" && idle_gate_open {
-            if let Some(raw) = self.pane_of(name) {
-                if crate::api::session_verbs::detect_claude_status(raw) == "waiting" {
-                    status = "waiting".into();
-                    decided = "contradiction_picker_waiting";
-                }
-            }
-        }
-        // SUBAGENTS ARE THE LANE WORKING TOO (AMUX-2904) — but a FRESH idle
-        // self-report outranks the subagent-mtime window, exactly as it does
-        // over a working pane. This is now LITERALLY "the same one-way rule as
-        // the pane contradiction above": same `idle_report_age >
-        // contradiction_window` gate, same admissible evidence, still only ever
-        // idle -> active. The gate was MISSING here while the comment above
-        // claimed sameness (Ethan, 2026-08-13: "says working but it appears
-        // done", over a "✻ Crunched for 1m 7s" idle prompt with a ~30s-old
-        // stop-hook idle report and 2 background agents). A stopped main turn is
-        // a stop-hook idle report, and a stopped main turn means its FOREGROUND
-        // subagents have necessarily finished — so a fresh idle report is the
-        // stronger signal and must win for the window, instead of the 240s
-        // `AMUX_SUBAGENT_WORKING_S` mtime window pinning the header WORKING for
-        // up to four minutes after the turn was done. AMUX-2904 is unchanged: a
-        // main turn ACTIVE with foreground subagents has NOT stopped, so there
-        // is no fresh idle report (`idle_report_age` is None -> `unwrap_or(true)`
-        // -> the flip still fires), and once a real idle report ages past the
-        // window a still-writing subagent flips it active as the bounded late
-        // correction the window was always documented to cost.
-        //
-        // AMUX-4024: A REPORTED LIVE COUNT DOES NOT WAIT FOR THAT GATE. Read the
-        // justification above one more time — "a stopped main turn means its
-        // FOREGROUND subagents have necessarily finished". True, and it is the
-        // whole argument, and BACKGROUND agents are the case it does not cover:
-        // they outlive the main turn by construction (AMUX-2904), so the stop
-        // hook fires, the report is fresh, and the gate holds the correction
-        // shut for a full minute while the lane sits there working.
-        //
-        // Ethan, 2026-08-30, tubescience: header IDLE over a pane reading
-        // "Waiting for 1 background agent to finish". Its status-explain history
-        // flapped idle -> active -> idle on a ~30s cycle, every idle row
-        // `decided_by: report`, because each new report restarted the window.
-        //
-        // The gate exists because an MTIME can be stale — it cannot tell
-        // "finished 30s ago" from "thinking, will write in 90s", so a fresh
-        // self-report is the better evidence and should win. An event-driven
-        // count has no such defect: it moves only when a subagent actually
-        // starts or stops, so a positive count is a statement about NOW, and
-        // there is nothing for the window to protect against. Gate the mtime,
-        // trust the count.
-        //
-        // Deliberately NOT the pane-churn leg, which stays gated: content churn
-        // is also what a human typing at the composer produces
-        // (`churn_without_a_spinner_does_not_falsify_a_fresh_idle_claim`), and
-        // flipping a lane to WORKING because someone is typing into it is the
-        // error the other half of this card is about. A subagent count cannot be
-        // typed.
-        // Believed only while its report is current, the same rule
-        // subagents_working applies: a lost SubagentStop leaves a positive
-        // count in every later report, and the structured-children rule below
-        // read it raw, so mixpeek-general stayed WORKING after the fix to
-        // subagents_working went live (2026-11-08).
-        let subagents_reported_live = self.reported_subagent_count(name).is_some_and(|c| c > 0)
-            && self.subagent_count_current(name);
-        if status == "idle"
-            && (idle_gate_open || subagents_reported_live)
-            && self.subagents_working(name)
-        {
-            status = "active".into();
-            // Named apart from the aged path, same reason the pane rules are:
-            // one rests on a timestamp inside a window, the other on an event.
-            decided = if idle_gate_open {
-                "contradiction_subagents_working"
-            } else {
-                "contradiction_subagents_reported_live"
-            };
-        }
-        // CODEX'S STRUCTURED TURN BOUNDARY IS ITS HOOK (AMUX-4051 E2E).
-        // tmux's activity clock stayed 41 minutes old while a Codex worker's
-        // terminal visibly showed `Working (5m … esc to interrupt)`, so the
-        // pane was rejected before the existing Codex-aware scraper could read
-        // it. The rollout is append-only and emits task_started/task_complete;
-        // honour that direct provider signal after scrape-based contradictions.
-        //
-        // A signal from before the latest worker restart is a previous life and
-        // cannot vote. A visible selector still wins as `waiting`: an open turn
-        // says work is unfinished, not that it is safe to type into the picker.
-        // Native lifecycle edges lead while current and fresh. Physical
-        // contradictions still rescue a missed hook; older rollout boundaries
-        // cannot undo a newer permission, interrupt, or completion hook.
-        let native = self.reports.get(name).filter(|rep| {
-            rep["native_status"].as_bool() == Some(true)
-                && report_applies_event(
-                    rep["state"].as_str().unwrap_or(""),
-                    rep["event"].as_str().unwrap_or(""),
-                    rep["ts"].as_f64().unwrap_or(0.0),
-                    self.started.get(name).copied().unwrap_or(0.0),
-                    self.now,
-                )
-                && self.now - rep["ts"].as_f64().unwrap_or(0.0) <= 120.0
-                && !fresh_idle_contradicted
-        });
-        if let Some(rep) = native {
-            status = rep["state"].as_str().unwrap_or("idle").into();
-            decided = "native_hook";
-        }
-        if let Some(signal) = self.codex_turns.get(name) {
-            let started = self.started.get(name).copied().unwrap_or(0.0);
-            let from_this_life = started > 0.0 && signal.ts >= started;
-            let heartbeat_age = (self.now - signal.heartbeat_ts).max(0.0);
-            let heartbeat_window = env_secs("AMUX_CODEX_TURN_HEARTBEAT_S", 300.0);
-            let heartbeat_fresh = heartbeat_age <= heartbeat_window;
-            let tool_child_running = self.provider_child_activity.contains(name);
-            let active_is_live = signal.state != "active"
-                || heartbeat_fresh
-                || tool_child_running
-                || self.subagents_working(name);
-            let newer_than_hook =
-                native.is_none_or(|rep| signal.ts > rep["ts"].as_f64().unwrap_or(0.0));
-            let applied = from_this_life && active_is_live && newer_than_hook;
-            let pane_waiting = self
-                .pane_of(name)
-                .map(crate::api::session_verbs::detect_claude_status)
-                .as_deref()
-                == Some("waiting");
-            ex.insert(
-                "codex_rollout".into(),
-                json!({
-                    "state": signal.state,
-                    "boundary": signal.boundary,
-                    "rollout_file": signal.rollout_file,
-                    "age_s": (self.now - signal.ts).max(0.0),
-                    "heartbeat_age_s": heartbeat_age,
-                    "heartbeat_window_s": heartbeat_window,
-                    "heartbeat_fresh": heartbeat_fresh,
-                    "tool_child_running": tool_child_running,
-                    "tool_children_measured": self.provider_children_measured,
-                    "from_this_life": from_this_life,
-                    "applied": applied,
-                }),
-            );
-            if applied {
-                if signal.state == "active" && pane_waiting {
-                    status = "waiting".into();
-                    decided = "codex_rollout_with_picker";
-                } else {
-                    status = signal.state.clone();
-                    decided = "codex_rollout";
-                }
-            } else if from_this_life && signal.state == "active" && newer_than_hook {
-                // A `task_started` edge can survive a provider crash or an
-                // interrupted generation indefinitely. Codex also keeps its
-                // Working timer/footer repainting, so pane mtime/churn are not
-                // independent evidence. With neither a bounded structured
-                // heartbeat nor a live tool descendant, force the fossil idle
-                // and name the rejected evidence in status-explain.
-                if self.provider_children_measured {
-                    status = "idle".into();
-                    decided = "codex_stale_active_refused";
-                } else {
-                    status = "active".into();
-                    decided = "codex_child_probe_unmeasured";
-                }
-            }
-        }
-        if let Some(ts) = self
-            .reports
-            .get(name)
-            .and_then(|r| r["transcript_interrupt_ts"].as_f64())
-        {
-            if ts >= self.started.get(name).copied().unwrap_or(0.0) {
-                status = "idle".into();
-                decided = "claude_transcript_interrupt";
-                ex.insert("transcript_interrupt_ts".into(), json!(ts));
-            }
-        }
-        // Main-turn completion does not complete its live tool/subagents.
-        if status == "idle"
-            && (self.provider_child_activity.contains(name)
-                || subagents_reported_live
-                || provider_background_working)
-        {
-            status = "active".into();
-            decided = "structured_live_children";
-        }
-        // CLI-owned menus (/hooks, /model, approval) can open without a model
-        // turn and therefore without UserPromptSubmit. A current structural
-        // picker is newer evidence than an earlier idle/active hook.
-        if status != "blocked"
-            && self.pane_of(name).is_some_and(|pane| {
-                crate::backend::adapter::provider_picker_reason(
-                    &crate::backend::adapter::strip_ansi(pane),
-                    "codex",
-                )
-                .is_some()
-            })
-        {
-            status = "waiting".into();
-            decided = "provider_picker";
-        }
-        // API-ERROR (5xx / Overloaded) is its own status (Ethan 2026-08-18).
-        // Claude Code ENDS the turn on a 529 and returns to the prompt, so its
-        // Stop hook reports `idle` and the scrape reads `idle` too — which is
-        // exactly what @backend showed while its pane sat on
-        // "API Error: 529 Overloaded". A stuck-on-error lane is not idle in the
-        // sense a human cares about: it wants a retry/continue, so a sweep has
-        // to be able to FIND it — surfacing it as `idle` hides it in the same
-        // bucket as every parked lane. Overrides idle/waiting but never
-        // `active`: an actively-retrying lane (spinner) is genuinely working,
-        // and `has_current_api_error` only honours the banner when it sits in
-        // the TAIL, so a lane that recovered and produced newer output does not
-        // read as errored (the bounded false-positive here costs a glance, not
-        // a wrong action — unlike ghost-rescue, nothing force-acts on this).
-        if (status == "idle" || status == "waiting")
-            && self
-                .pane_of(name)
-                .map(crate::api::session_verbs::has_current_api_error)
-                .unwrap_or(false)
-        {
-            status = "api_error".into();
-            decided = "api_error_banner";
-        }
-        if self
-            .panes
-            .get(name)
-            .and_then(|raw| crate::backend::adapter::claude_auto_resume_banner(raw))
-            .is_some()
-        {
-            status = "rate_limited".into();
-            decided = "provider_auto_resume_quota";
-        }
-        let mut projection = self.status_projection(name, &status, decided, &ex);
-        // WHY, IN THE PROVIDER'S OWN WORDS (Ethan 2026-09-27: "this should be
-        // something I can actually use to figure out why is it working, idle,
-        // rate limited"). Claude's footer says when a request failed and it is
-        // waiting to retry; that worker read "working" while it was stuck.
-        let retry_in = self.pane_of(name).and_then(api_retry_in);
-        if retry_in.is_some() && status == "active" {
-            projection["activity"] = serde_json::json!("api_retry");
-        }
-        ex.insert("pane_cues".into(), serde_json::json!({ "api_retry_in": retry_in }));
-        ex.insert("projection".into(), projection);
-        ex.insert("decided_by".into(), json!(decided));
-        (status, serde_json::Value::Object(ex))
-    }
 }
 
 /// lane -> newest subagent-transcript mtime, in ONE pass over
@@ -4503,9 +3944,28 @@ pub(crate) fn subagent_cache_step(now: f64, cached_at: f64, scanning: bool) -> S
 /// Conversations known to have a `subagents/` dir, from the last full walk.
 struct SubagentDirs {
     walked_at: f64,
-    /// (conversation transcript, its subagents dir)
-    dirs: Vec<(std::path::PathBuf, std::path::PathBuf)>,
+    dirs: Vec<SubagentDir>,
 }
+/// One conversation's subagents dir and what the last read of it saw.
+struct SubagentDir {
+    /// The conversation transcript.
+    conv: std::path::PathBuf,
+    /// Its `subagents/` dir.
+    subs: std::path::PathBuf,
+    /// The dir's own mtime at the last read: it moves when a subagent file is
+    /// added, so a new subagent in a cold conversation is still read at once.
+    dir_mtime: f64,
+    /// Newest subagent transcript mtime at the last read (0 when none).
+    newest: f64,
+}
+/// Between full walks a known dir is re-read only when its newest transcript
+/// is this recent or the dir itself changed. Profile 2026-12-07 (desktop):
+/// re-reading all 570 dirs and stat-ing 7,299 transcripts every 30 s was the
+/// server's top active CPU frame (`subagent_mtimes`, 13% of active samples)
+/// while 4 of those dirs had changed in 24 h. The cost: a subagent transcript
+/// idle for over an hour that is APPENDED to again (not a new file) shows on
+/// the next full walk, at most SUBAGENT_FULL_WALK_S later.
+pub(crate) const SUBAGENT_HOT_S: f64 = 3600.0;
 static SUBAGENT_DIRS: std::sync::Mutex<Option<SubagentDirs>> = std::sync::Mutex::new(None);
 /// A full walk of ~/.claude/projects runs at most this often; between, only the
 /// subagent dirs it found are read. Hog RCA 20261030-044026: the walk covered
@@ -4522,7 +3982,7 @@ fn scan_subagent_activity_walk(now: f64) -> (BTreeMap<String, f64>, usize) {
         .join(".claude/projects");
     let claims = crate::api::session_verbs::conversation_claims();
     let mut known = SUBAGENT_DIRS.lock().unwrap_or_else(|p| p.into_inner());
-    let (newest, n_conv, full) = subagent_newest(&projects, now, &mut known, SUBAGENT_FULL_WALK_S);
+    let (newest, n_conv, full, _read) = subagent_newest(&projects, now, &mut known, SUBAGENT_FULL_WALK_S);
     if full {
         tracing::debug!(conversations = n_conv, subagent_dirs = newest.len(), verdict = "subagent_full_walk", "subagent scan walked every conversation");
     }
@@ -4542,14 +4002,16 @@ fn scan_subagent_activity_walk(now: f64) -> (BTreeMap<String, f64>, usize) {
 
 /// Conversation -> newest subagent transcript mtime, for conversations whose
 /// subagents wrote in the last hour. A full walk when `known` is missing or
-/// older than `full_every`, otherwise only the dirs it recorded. Returns the
-/// conversations looked at and whether this was a full walk.
+/// older than `full_every`, otherwise only the recorded dirs that are hot or
+/// changed (SUBAGENT_HOT_S). Returns the conversations (full walk) or known
+/// dirs (between walks) it considered, whether this was a full walk, and how
+/// many subagents dirs it actually read.
 fn subagent_newest(
     projects: &std::path::Path,
     now: f64,
     known: &mut Option<SubagentDirs>,
     full_every: f64,
-) -> (Vec<(std::path::PathBuf, f64)>, usize, bool) {
+) -> (Vec<(std::path::PathBuf, f64)>, usize, bool, usize) {
     let full = known.as_ref().is_none_or(|k| now - k.walked_at >= full_every);
     if full {
         let mut dirs = Vec::new();
@@ -4567,49 +4029,117 @@ fn subagent_newest(
                     n_conv += 1;
                     let subs = conv.with_extension("").join("subagents");
                     if subs.is_dir() {
-                        dirs.push((conv, subs));
+                        dirs.push(SubagentDir { conv, subs, dir_mtime: 0.0, newest: 0.0 });
                     }
                 }
             }
         }
+        for d in dirs.iter_mut() {
+            d.dir_mtime = mtime_secs(&d.subs);
+            d.newest = subagent_dir_newest(&d.subs);
+        }
+        let out = recent_subagents(&dirs, now);
+        let read = dirs.len();
         *known = Some(SubagentDirs { walked_at: now, dirs });
-        let out = subagent_mtimes(known.as_ref().map(|k| &k.dirs[..]).unwrap_or(&[]), now);
-        return (out, n_conv, true);
+        return (out, n_conv, true, read);
     }
-    let k = known.as_ref().expect("checked above");
-    (subagent_mtimes(&k.dirs, now), k.dirs.len(), false)
+    let k = known.as_mut().expect("checked above");
+    let (mut read, mut skipped) = (0usize, 0usize);
+    for d in k.dirs.iter_mut() {
+        let dm = mtime_secs(&d.subs);
+        if now - d.newest <= SUBAGENT_HOT_S || dm != d.dir_mtime {
+            d.dir_mtime = dm;
+            d.newest = subagent_dir_newest(&d.subs);
+            read += 1;
+        } else {
+            skipped += 1;
+        }
+    }
+    tracing::trace!(read, skipped, verdict = "subagent_scan_cold_skipped", measured = true, n_considered = read + skipped,
+        "subagent scan re-read only the hot or changed dirs");
+    (recent_subagents(&k.dirs, now), read + skipped, false, read)
 }
 
-fn subagent_mtimes(dirs: &[(std::path::PathBuf, std::path::PathBuf)], now: f64) -> Vec<(std::path::PathBuf, f64)> {
-    let mut out = Vec::new();
-    for (conv, subs) in dirs {
-        let Ok(files) = std::fs::read_dir(subs) else {
+fn mtime_secs(p: &std::path::Path) -> f64 {
+    std::fs::metadata(p)
+        .ok()
+        .and_then(|md| md.modified().ok())
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0.0, |d| d.as_secs_f64())
+}
+
+/// Newest `*.jsonl` mtime in one subagents dir (0 when none can be read).
+fn subagent_dir_newest(subs: &std::path::Path) -> f64 {
+    let Ok(files) = std::fs::read_dir(subs) else {
+        return 0.0;
+    };
+    let mut newest = 0.0f64;
+    for f in files.flatten() {
+        if !f.file_name().to_string_lossy().ends_with(".jsonl") {
             continue;
-        };
-        let mut newest = 0.0f64;
-        for f in files.flatten() {
-            if !f.file_name().to_string_lossy().ends_with(".jsonl") {
-                continue;
-            }
-            if let Some(m) = f
-                .metadata()
-                .ok()
-                .and_then(|md| md.modified().ok())
-                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            {
-                newest = newest.max(m.as_secs_f64());
-            }
         }
-        if newest > 0.0 && now - newest <= 3600.0 {
-            out.push((conv.clone(), newest));
+        if let Some(m) = f
+            .metadata()
+            .ok()
+            .and_then(|md| md.modified().ok())
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        {
+            newest = newest.max(m.as_secs_f64());
         }
     }
-    out
+    newest
+}
+
+/// Conversations whose newest subagent transcript is under an hour old.
+fn recent_subagents(dirs: &[SubagentDir], now: f64) -> Vec<(std::path::PathBuf, f64)> {
+    dirs.iter()
+        .filter(|d| d.newest > 0.0 && now - d.newest <= 3600.0)
+        .map(|d| (d.conv.clone(), d.newest))
+        .collect()
 }
 
 #[cfg(test)]
 mod subagent_walk_tests {
     use super::*;
+
+    /// Owner, 2026-12-10: a task says what it created. The cards and
+    /// schedules the worker made while the task ran are in `outcome`, and a
+    /// peer's, or one made before the task, are not; a task with no finished
+    /// turn says why it has no reply rather than reading as an empty one.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_task_names_the_cards_and_schedules_it_created() {
+        use axum::extract::{Query, State};
+        let dir = tempfile::tempdir().unwrap();
+        let state = AppState {
+            store: std::sync::Arc::new(crate::db::Store::open(&dir.path().join("t.db")).unwrap()),
+            started: std::time::Instant::now(),
+            build_hash: "test".into(),
+            auth_token: None,
+            reconciled: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        };
+        let t0 = 1_800_000_000.0_f64;
+        state.store.write_async(move |c| {
+            c.execute("INSERT INTO session_events (ts, session, type, data) VALUES (?1, 'w1', 'task.renamed', '{\"to\":\"ship it\"}')", [t0])?;
+            c.execute("INSERT INTO session_events (ts, session, type, data) VALUES (?1, 'w1', 'task.renamed', '{\"to\":\"next\"}')", [t0 + 1000.0])?;
+            for (id, who, at) in [("W-1", "w1", t0 + 10.0), ("W-2", "peer", t0 + 10.0), ("W-3", "w1", t0 - 5000.0), ("W-4", "w1", t0 + 2000.0)] {
+                c.execute("INSERT INTO issues (id, title, status, session, creator, created, updated) VALUES (?1, ?1, 'todo', ?2, ?2, ?3, ?3)",
+                    rusqlite::params![id, who, at as i64])?;
+            }
+            c.execute("INSERT INTO schedules (id, title, session, command, created, updated, created_by, schedule_expr, kind, enabled) \
+                VALUES ('SCHED-9', 'nightly', 'w1', 'x', ?1, ?1, 'worker:w1', 'daily at 3am', 'shell', 1)", [(t0 + 20.0) as i64])?;
+            Ok(crate::db::WriteOutcome { applied: true, events: vec![] })
+        }).await.unwrap();
+        let q: std::collections::HashMap<String, String> = [("session".to_string(), "w1".to_string()), ("ts".to_string(), t0.to_string())].into();
+        let resp = task_links(State(state), Query(q)).await;
+        let body = axum::body::to_bytes(resp.into_body(), 1 << 20).await.unwrap();
+        let v: Value = serde_json::from_slice(&body).unwrap();
+        let ids: Vec<&str> = v["outcome"]["cards"].as_array().unwrap().iter().filter_map(|c| c["id"].as_str()).collect();
+        assert_eq!(ids, vec!["W-1"], "only this worker's cards made during the task: {v}");
+        assert_eq!(v["outcome"]["schedules"][0]["id"], "SCHED-9");
+        assert_eq!(v["outcome"]["schedules"][0]["when"], "daily at 3am");
+        assert_eq!(v["outcome"]["reply"]["measured"], false);
+        assert!(v["outcome"]["reply"]["why_unmeasured"].as_str().unwrap().contains("no turn"), "{v}");
+    }
 
     /// AF-1060: the worker card's request line uses the same states as
     /// `amux requests`, including a repo the server never deploys.
@@ -4809,22 +4339,56 @@ mod subagent_walk_tests {
         touch(&projects.join("p1/c1/subagents/a.jsonl"));
         touch(&projects.join("p1/c2.jsonl")); // no subagents
         let mut known = None;
-        let (found, n, full) = subagent_newest(&projects, now, &mut known, 600.0);
+        let (found, n, full, _) = subagent_newest(&projects, now, &mut known, 600.0);
         assert!(full);
         assert_eq!(n, 2, "a full walk looks at every conversation");
         assert_eq!(found.len(), 1);
         // A conversation that starts its first subagent between full walks...
         touch(&projects.join("p2/c3.jsonl"));
         touch(&projects.join("p2/c3/subagents/b.jsonl"));
-        let (found, n, full) = subagent_newest(&projects, now + 30.0, &mut known, 600.0);
+        let (found, n, full, read) = subagent_newest(&projects, now + 30.0, &mut known, 600.0);
         assert!(!full, "a pass inside the window walked everything again");
-        assert_eq!(n, 1, "only the known subagent dir is read");
+        assert_eq!(n, 1, "only the known subagent dir is considered");
+        assert_eq!(read, 1, "the known hot dir is read");
         assert_eq!(found.len(), 1);
         // ...shows on the next full walk.
-        let (found, n, full) = subagent_newest(&projects, now + 601.0, &mut known, 600.0);
+        let (found, n, full, _) = subagent_newest(&projects, now + 601.0, &mut known, 600.0);
         assert!(full);
         assert_eq!(n, 3);
         assert_eq!(found.len(), 2);
+    }
+
+    fn set_mtime(p: &std::path::Path, secs: f64) {
+        let t = std::time::UNIX_EPOCH + std::time::Duration::from_secs_f64(secs);
+        std::fs::File::options().write(true).open(p).unwrap().set_modified(t).unwrap();
+    }
+
+    #[test]
+    fn between_full_walks_a_cold_dir_is_skipped_until_it_gains_a_file() {
+        let t = tempfile::tempdir().unwrap();
+        let projects = t.path().join("projects");
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs_f64();
+        let cold = projects.join("p1/c1/subagents/old.jsonl");
+        touch(&projects.join("p1/c1.jsonl"));
+        touch(&cold);
+        set_mtime(&cold, now - 2.0 * SUBAGENT_HOT_S);
+        touch(&projects.join("p1/c2.jsonl"));
+        touch(&projects.join("p1/c2/subagents/hot.jsonl"));
+        let mut known = None;
+        let (found, _, full, _) = subagent_newest(&projects, now, &mut known, 600.0);
+        assert!(full);
+        assert_eq!(found.len(), 1, "only the hot conversation is recent: {found:?}");
+        let (found, n, full, read) = subagent_newest(&projects, now + 30.0, &mut known, 600.0);
+        assert!(!full);
+        assert_eq!(n, 2, "every known dir is considered, so n_considered stays the population");
+        assert_eq!(read, 1, "the cold dir was re-read between full walks");
+        assert_eq!(found.len(), 1);
+        // A new subagent in the cold conversation moves the dir's mtime, so it is read at once.
+        std::thread::sleep(std::time::Duration::from_millis(1100));
+        touch(&projects.join("p1/c1/subagents/new.jsonl"));
+        let (found, _, _, read) = subagent_newest(&projects, now + 60.0, &mut known, 600.0);
+        assert_eq!(read, 2, "a cold dir that gained a file was not re-read");
+        assert_eq!(found.len(), 2, "the new subagent did not show: {found:?}");
     }
 }
 
@@ -4955,12 +4519,9 @@ fn chars_truncate(s: &str, n: usize) -> String {
 /// rather than real content: a status-bar hint ("bypass permissions",
 /// "plan mode"), a box-drawing/separator row, or too little alphanumeric
 /// content to be a genuine line of text. Extracted from `preview_of`'s
-/// "intelligible" pass (2026-08-30) so `telegram_relay`'s reply-extraction
-/// can share the SAME answer to "is this real content or terminal
-/// furniture" instead of drifting its own copy — both read the identical
-/// raw pane capture (`tmux capture-pane -e`) and hit the identical noise:
-/// the bottom status bar, box-drawing dividers, and the like are exactly
-/// what leaked into a Telegram relay before this existed (found live,
+/// "intelligible" pass (2026-08-30), when a Telegram screen relay (since
+/// deleted) shared it: the bottom status bar and box-drawing dividers are
+/// what leaked into that relay before this existed (found live,
 /// `@frontstage status` producing "[38;5;231m...bypass permissions on..."
 /// and walls of "─" instead of the model's actual reply).
 pub(crate) fn is_chrome_line(cl: &str) -> bool {
@@ -5010,7 +4571,7 @@ pub(crate) fn is_chrome_line(cl: &str) -> bool {
 /// the SPA calls `.map()` on it (app.js:2602), so the previous line COUNT
 /// failed its `&& s.preview_lines.length` check and previews silently never
 /// rendered on the Rust side (AMUX-2588).
-fn preview_of(raw: &str) -> (String, Vec<String>) {
+fn preview_of(raw: &str) -> (String, Vec<String>, usize) {
     let lines: Vec<&str> = raw.lines().filter(|l| !l.trim().is_empty()).collect();
     let preview = lines
         .iter()
@@ -5044,6 +4605,7 @@ fn preview_of(raw: &str) -> (String, Vec<String>) {
         }
         intelligible.push(strip_elapsed_suffix(&chars_truncate(&cl, 200)));
     }
+    let total = intelligible.len();
     let preview_lines: Vec<String> = if intelligible.is_empty() {
         // Fallback: last few non-empty stripped lines (spinner/tool output).
         let start = lines.len().saturating_sub(8);
@@ -5058,7 +4620,7 @@ fn preview_of(raw: &str) -> (String, Vec<String>) {
         let s = intelligible.len().saturating_sub(5);
         intelligible[s..].to_vec()
     };
-    (preview, preview_lines)
+    (preview, preview_lines, total)
 }
 
 /// Drop a trailing elapsed-time counter — `3m 17s`, `47s`, `1h 2m 3s` —
@@ -5127,16 +4689,20 @@ use crate::config::amux_home;
 /// python_fleet_sessions, once in board linkage) — 226 filesystem reads
 /// per request collapsed to ~113.
 fn load_meta(name: &str) -> serde_json::Value {
-    fn meta_cache() -> &'static std::sync::Mutex<(f64, BTreeMap<String, serde_json::Value>)> {
-        static CACHE: std::sync::OnceLock<
-            std::sync::Mutex<(f64, BTreeMap<String, serde_json::Value>)>,
-        > = std::sync::OnceLock::new();
-        CACHE.get_or_init(|| std::sync::Mutex::new((0.0, BTreeMap::new())))
+    // Also keyed on the meta write generation: a list built right after a
+    // write (a model change recorded, then the dashboard refetching within
+    // 2 s) read the pre-write meta from this cache, so the card showed no
+    // pending change (land gate, model-change.spec.ts).
+    type MetaCache = (f64, u64, BTreeMap<String, serde_json::Value>);
+    fn meta_cache() -> &'static std::sync::Mutex<MetaCache> {
+        static CACHE: std::sync::OnceLock<std::sync::Mutex<MetaCache>> = std::sync::OnceLock::new();
+        CACHE.get_or_init(|| std::sync::Mutex::new((0.0, 0, BTreeMap::new())))
     }
     let now = chrono::Utc::now().timestamp() as f64;
+    let generation = crate::api::session_verbs::meta_generation();
     if let Ok(c) = meta_cache().lock() {
-        if now - c.0 < 2.0 {
-            if let Some(v) = c.1.get(name) {
+        if now - c.0 < 2.0 && c.1 == generation {
+            if let Some(v) = c.2.get(name) {
                 return v.clone();
             }
         }
@@ -5149,13 +4715,45 @@ fn load_meta(name: &str) -> serde_json::Value {
         .and_then(|s| serde_json::from_str(&s).ok())
         .unwrap_or(serde_json::Value::Null);
     if let Ok(mut c) = meta_cache().lock() {
-        if now - c.0 >= 2.0 {
-            c.1.clear();
+        if now - c.0 >= 2.0 || c.1 != generation {
+            c.2.clear();
             c.0 = now;
+            c.1 = generation;
         }
-        c.1.insert(name.to_string(), val.clone());
+        c.2.insert(name.to_string(), val.clone());
     }
     val
+}
+
+/// Whether a running model is the one asked for. The picker sends aliases
+/// (`opus`, `sonnet`) while workers report full ids (`claude-opus-5-5`): a
+/// bare alias matches a full id that has it as one dash-separated part. A full
+/// id matches only itself, or itself plus a date suffix (`-20251001`) or a
+/// context tag (`[1m]`): `gpt-4o` is not `gpt-4o-mini` (land review F1).
+pub(crate) fn model_matches(active: &str, want: &str) -> bool {
+    let norm = |s: &str| s.trim().to_ascii_lowercase().split('[').next().unwrap_or("").to_string();
+    let (a, w) = (norm(active), norm(want));
+    if a.is_empty() || w.is_empty() {
+        return false;
+    }
+    if a == w {
+        return true;
+    }
+    let dated = |long: &str, short: &str| {
+        long.strip_prefix(short).and_then(|rest| rest.strip_prefix('-'))
+            .is_some_and(|d| d.len() >= 6 && d.chars().all(|c| c.is_ascii_digit()))
+    };
+    if dated(&a, &w) || dated(&w, &a) {
+        return true;
+    }
+    let alias = |x: &str| !x.contains('-') && !x.contains('/');
+    (alias(&w) && a.split('-').any(|p| p == w)) || (alias(&a) && w.split('-').any(|p| p == a))
+}
+
+/// True once per (worker, request): a sweep runs every poll, the log line once.
+fn model_change_first_sight(name: &str, at: i64) -> bool {
+    static SEEN: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<(String, i64)>>> = std::sync::OnceLock::new();
+    SEEN.get_or_init(Default::default).lock().map(|mut s| s.insert((name.to_string(), at))).unwrap_or(false)
 }
 
 fn confirmed_active_model(meta: &serde_json::Value, provider: &str) -> String {
@@ -5239,7 +4837,14 @@ pub(crate) fn ai_title_from_file(path: &std::path::Path) -> Option<String> {
 
 /// Claude Code's own title for `name`'s current conversation, if it has one.
 fn claude_ai_title(name: &str, report: Option<&Value>) -> Option<String> {
-    let sid = report?.get("session_id")?.as_str().filter(|s| !s.is_empty())?;
+    let report = report?;
+    // A Codex lane's session id names a Codex thread, which has no Claude
+    // transcript; looking for one walked every Claude project directory
+    // (34 of 49 missing transcripts on 2026-12-08).
+    if report.get("provider").and_then(Value::as_str).is_some_and(|p| p != "claude") {
+        return None;
+    }
+    let sid = report.get("session_id")?.as_str().filter(|s| !s.is_empty())?;
     let path = super::session_verbs::lifecycle_transcript_path(name, sid)?;
     ai_title_from_file(&path)
 }
@@ -5668,6 +5273,7 @@ fn lay_status_report(row: &mut Value, state: &str, ts: f64) -> bool {
     row["status_authority"] = json!("authoritative");
     if let Some(o) = row.as_object_mut() {
         o.remove("waiting_reason");
+        o.remove("waiting_prompt");
     }
     true
 }
@@ -6229,6 +5835,38 @@ pub(crate) async fn legacy_sessions_values(
     Ok(serde_json::from_str(&json)?)
 }
 
+/// The projection rows THIS caller may see: the same build `/api/sessions`
+/// serves (single flight, race retry), through the same isolation and
+/// local-member filters. `/api/workers` reads the fleet through this so a peer
+/// cannot find an isolated worker on one route that the other hides.
+pub(crate) async fn caller_sessions_values(
+    store: crate::db::SharedStore,
+    headers: &axum::http::HeaderMap,
+) -> anyhow::Result<Vec<serde_json::Value>> {
+    let json = legacy_sessions_array_for_dashboard(store).await?;
+    let body = filter_isolated_for_peer(&json, headers);
+    let body = filter_for_local_member(&body, headers);
+    Ok(serde_json::from_str(&body)?)
+}
+
+/// Drop the cached fleet snapshot when its build began at or before `ts`
+/// (epoch seconds), so the next read rebuilds. Returns whether it did.
+///
+/// Typed workers are written by paths that do not invalidate the list (the
+/// typed lifecycle verbs, the orchestrator's event processor), so a snapshot
+/// can predate a typed row it carries. `/api/workers` asks with the newest
+/// typed `updated_at` it read, which keeps its record no older than the row.
+pub(crate) fn invalidate_if_built_before(ts: f64) -> bool {
+    let stale = build_array_cache()
+        .lock()
+        .map(|c| !c.json.is_empty() && c.stamp <= ts)
+        .unwrap_or(false);
+    if stale {
+        invalidate_sessions_cache();
+    }
+    stale
+}
+
 /// `GET /api/sessions?view=picker`: the few fields a worker PICKER needs
 /// (the iOS share sheet), from the cheap sources only (AMUX-5386).
 ///
@@ -6241,7 +5879,7 @@ pub(crate) async fn legacy_sessions_values(
 /// same isolation and local-member filters apply as on the full list.
 /// True for a Chat tab's companion session, which the share picker hides.
 fn is_chat_companion_row(name: &str, companion_of: Option<&str>) -> bool {
-    name.ends_with("@chat") || companion_of.is_some_and(|c| !c.trim().is_empty())
+    super::chat_worker::companion_parent(name).is_some() || companion_of.is_some_and(|c| !c.trim().is_empty())
 }
 
 async fn picker_sessions() -> String {
@@ -6339,7 +5977,7 @@ pub async fn list_sessions_legacy(
         Ok(json) => {
             let body = filter_isolated_for_peer(&json, &headers);
             let body = filter_for_local_member(&body, &headers);
-            let body = if dashboard_view { dashboard_slim(&body) } else { body };
+            let (body, etag) = sessions_body_etag(body, dashboard_view);
             // CONTENT-hash ETag (AMUX-3504), not a store-rev one: this payload
             // is part store, part scrape (pane previews, token counts), so a
             // rev ETag would serve stale 304s when scrape state moved. The
@@ -6350,12 +5988,6 @@ pub async fn list_sessions_legacy(
             // real changes (age_s/task_board_age churn fixed above); hashed
             // over the FILTERED body, since peers and the owner see different
             // fleets and must never share a validator.
-            let etag = {
-                use sha2::Digest;
-                let mut h = sha2::Sha256::new();
-                h.update(body.as_bytes());
-                format!("\"sess-{}\"", &hex::encode(h.finalize())[..16])
-            };
             if let Some(inm) = headers.get("if-none-match").and_then(|v| v.to_str().ok()) {
                 if inm == etag || inm == format!("W/{etag}") {
                     let mut h = axum::http::HeaderMap::new();
@@ -6373,10 +6005,45 @@ pub async fn list_sessions_legacy(
             if let Ok(v) = etag.parse() {
                 h.insert("etag", v);
             }
-            (StatusCode::OK, h, body).into_response()
+            (StatusCode::OK, h, String::clone(&body)).into_response()
         }
         Err(e) => discovery_failure(&e, e.to_string()),
     }
+}
+
+/// The body to send and its ETag, reused while the list is unchanged
+/// (2026-12-09). Every request, a 304 included, re-parsed and re-serialized the
+/// 1.17 MB list in `dashboard_slim` and SHA-256'd it: 676 ms on average for
+/// the Mac app, which asks on every worker change. A fast hash of the filtered
+/// list now finds the last answer for the same view; only a changed list pays
+/// for the slim and the content hash. Keyed per view, so owner, peer and
+/// member bodies never share an entry's validator unless their bytes match.
+fn sessions_body_etag(body: String, dashboard_view: bool) -> (std::sync::Arc<String>, String) {
+    type Memo = std::collections::HashMap<bool, (u64, usize, std::sync::Arc<String>, String)>;
+    static MEMO: std::sync::LazyLock<std::sync::Mutex<Memo>> = std::sync::LazyLock::new(Default::default);
+    let key = {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        body.hash(&mut h);
+        h.finish()
+    };
+    if let Some((k, len, out, etag)) = MEMO.lock().ok().and_then(|m| m.get(&dashboard_view).cloned()) {
+        if k == key && len == body.len() {
+            return (out, etag);
+        }
+    }
+    let len = body.len();
+    let out = std::sync::Arc::new(if dashboard_view { dashboard_slim(&body) } else { body });
+    let etag = {
+        use sha2::Digest;
+        let mut h = sha2::Sha256::new();
+        h.update(out.as_bytes());
+        format!("\"sess-{}\"", &hex::encode(h.finalize())[..16])
+    };
+    if let Ok(mut m) = MEMO.lock() {
+        m.insert(dashboard_view, (key, len, out.clone(), etag.clone()));
+    }
+    (out, etag)
 }
 
 /// Fields the dashboard never reads, dropped from `?view=dashboard`.
@@ -6634,6 +6301,99 @@ mod chat_default_tests {
     }
 }
 
+/// The groups a create request names, or `None` when it names none. Accepts
+/// the array the dashboard and API send and the comma string older clients
+/// send (AMUX-3114). `Some([])` is an explicit "no groups".
+fn requested_tags(body: &serde_json::Value) -> Option<Vec<String>> {
+    let clean = |s: &str| s.trim().trim_matches('"').trim().to_string();
+    match body.get("tags")? {
+        serde_json::Value::Array(items) => Some(
+            items.iter().filter_map(|x| x.as_str()).map(clean).filter(|s| !s.is_empty()).collect(),
+        ),
+        serde_json::Value::String(s) => Some(s.split(',').map(clean).filter(|s| !s.is_empty()).collect()),
+        serde_json::Value::Null => None,
+        _ => Some(Vec::new()),
+    }
+}
+
+/// The worker behind a create request, or `None` for a person (the owner's
+/// dashboard, a signed-in local member). Same owner-vs-worker split as
+/// `membership_patch_refusal`.
+fn spawning_worker(headers: &HeaderMap) -> Option<String> {
+    if crate::api::org::local_member_actor(headers).is_some() {
+        return None;
+    }
+    Some(crate::api::groups::hdr_worker(headers)).filter(|w| !w.is_empty())
+}
+
+/// Whether `creator`'s new workers inherit its groups:
+/// `AMUX_SPAWN_INHERIT_GROUPS` over its worker > group > global scope. On
+/// unless set to an off value.
+fn spawn_inherit_on(creator: &str) -> bool {
+    crate::environment::resolve(crate::environment::Scope::Lane(creator), "AMUX_SPAWN_INHERIT_GROUPS")
+        .is_none_or(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no" | "off"))
+}
+
+/// What a worker-created worker's groups become.
+#[derive(Debug, PartialEq, Eq)]
+enum SpawnGroups {
+    /// Use the groups the request named (or none).
+    Requested,
+    /// The request named none: start in the creator's groups.
+    Inherited(Vec<String>),
+    /// The request named none and the creator's `AMUX_SPAWN_INHERIT_GROUPS`
+    /// is off: start in no group.
+    InheritOff,
+    /// The request named groups the creator is not in.
+    Refused(Vec<String>),
+}
+
+/// WHY A NEW WORKER JOINS ITS CREATOR'S GROUPS (owner, 2026-12-04: "Without it
+/// it doesn't allow for the workers that are spawned off to communicate back
+/// to the worker who created the task"). Messaging reach is shared groups, and
+/// a worker may not edit membership (`membership_patch_refusal`), so a worker
+/// that created a helper had no sanctioned way to put it where it could
+/// report back: the child landed in no group and every send between the two
+/// was refused. Inheriting the creator's own groups grants nothing the creator
+/// does not already hold.
+///
+/// The same reasoning bounds an explicit request. Groups decide reach and
+/// scope layers, so a worker naming a group it is not in would widen
+/// authority through create, which the PATCH path already refuses. An
+/// owner-equivalent creator (a chat, an admin-group worker) may name any.
+///
+/// `admin` is never inherited: owner reach is the owner's to hand out, so an
+/// admin creator that wants an admin child names it explicitly.
+///
+/// The owner turns inheritance off with `AMUX_SPAWN_INHERIT_GROUPS=0` at
+/// worker, group or global scope (the creator's scope).
+fn spawn_groups(
+    creator_groups: &std::collections::BTreeSet<String>,
+    requested: Option<&[String]>,
+    owner_equivalent: bool,
+    inherit: bool,
+) -> SpawnGroups {
+    match requested {
+        None if !inherit => SpawnGroups::InheritOff,
+        None => SpawnGroups::Inherited(
+            creator_groups
+                .iter()
+                .filter(|g| g.as_str() != crate::api::session_verbs::ADMIN_GROUP)
+                .cloned()
+                .collect(),
+        ),
+        Some(_) if owner_equivalent => SpawnGroups::Requested,
+        Some(req) => {
+            let outside: Vec<String> = req
+                .iter()
+                .filter(|g| !creator_groups.contains(&g.to_lowercase()))
+                .cloned()
+                .collect();
+            if outside.is_empty() { SpawnGroups::Requested } else { SpawnGroups::Refused(outside) }
+        }
+    }
+}
+
 pub async fn create_session_legacy(
     State(_state): State<AppState>,
     headers: HeaderMap,
@@ -6704,6 +6464,35 @@ pub async fn create_session_legacy(
         return (
             StatusCode::CONFLICT,
             Json(json!({"error": format!("session '{name}' already exists")})),
+        )
+            .into_response();
+    }
+    // A WORKER'S NEW WORKER STARTS IN ITS GROUPS (amux-spawn-group, 2026-12-04).
+    // Decided before anything is written; see `spawn_groups`.
+    let requested_tags = requested_tags(&body);
+    let spawner = spawning_worker(&headers);
+    let spawn = match spawner.as_deref() {
+        None => SpawnGroups::Requested,
+        Some(c) => spawn_groups(
+            &crate::api::session_verbs::lane_groups(c),
+            requested_tags.as_deref(),
+            crate::api::session_verbs::speaks_for_owner(c),
+            spawn_inherit_on(c),
+        ),
+    };
+    if let SpawnGroups::Refused(outside) = &spawn {
+        let creator = spawner.as_deref().unwrap_or("");
+        tracing::warn!(creator, worker = %name, groups = %outside.join(","), measured = true, n_considered = 1,
+            verdict = "spawn_groups_refused",
+            "a worker asked to create a worker in groups it is not in");
+        return (
+            StatusCode::FORBIDDEN,
+            Json(json!({"ok": false, "code": "worker_group_membership_refused",
+                "groups": outside,
+                "error": format!(
+                    "a worker can create a worker only in its own groups; {creator} is not in {}. \
+                     Omit tags to inherit {creator}'s groups, or ask the owner to add the groups.",
+                    outside.join(", "))})),
         )
             .into_response();
     }
@@ -6862,17 +6651,29 @@ pub async fn create_session_legacy(
     // (AMUX-3114). `s("tags")` only matched a STRING, so `{"tags":["gtm"]}` read
     // "" and the worker was created with NO groups, the same silent drop the
     // PATCH handler was already fixed for.
-    let tags = match body.get("tags") {
-        Some(serde_json::Value::Array(items)) => items
-            .iter()
-            .filter_map(|x| x.as_str().map(str::trim))
-            .filter(|s| !s.is_empty())
-            .collect::<Vec<_>>()
-            .join(","),
-        _ => s("tags"),
+    let tags = match &spawn {
+        SpawnGroups::Inherited(groups) => {
+            tracing::info!(creator = spawner.as_deref().unwrap_or(""), worker = %name,
+                groups = %groups.join(","), n_considered = groups.len(), measured = true,
+                verdict = "spawn_groups_inherited", "a worker's new worker joined its groups");
+            groups.join(",")
+        }
+        SpawnGroups::InheritOff => {
+            tracing::info!(creator = spawner.as_deref().unwrap_or(""), worker = %name, measured = true,
+                n_considered = 1, verdict = "spawn_groups_inherit_off",
+                "AMUX_SPAWN_INHERIT_GROUPS=0 for the creator: its new worker starts in no group");
+            String::new()
+        }
+        _ => requested_tags.clone().unwrap_or_default().join(","),
     };
     if !tags.is_empty() {
         pairs.push(("CC_TAGS", tags.clone()));
+    }
+    // Who created it, so the lineage is readable in its env file.
+    // Not CC_PARENT: that key means a fan-out child to the orchestration,
+    // retirement and board-drive code.
+    if let Some(c) = spawner.as_deref() {
+        pairs.push(("CC_SPAWNED_BY", c.to_string()));
     }
     let desc = s("desc");
     if !desc.is_empty() {
@@ -6918,18 +6719,22 @@ pub async fn create_session_legacy(
             }
         });
     let prompt = s("prompt");
+    // The prompt is the owner's message, so it is RECORDED as well as queued
+    // (queue_owner_start_prompt). Queued alone, it left no Messages row and
+    // `last_human_ts` 0, so "Last message from me" sank the worker just started.
+    let author = crate::api::session_verbs::owner_message_author(&headers);
     if autostart {
         let st = _state.clone();
         let n = name.clone();
         let p = prompt.clone();
+        let a = author.clone();
         tokio::spawn(async move {
             if !p.is_empty() {
                 // The owner's first instruction. Queued durably before the
                 // start, so a failed start keeps it; a failed QUEUE was
                 // discarded silently until AMUX-5371 and now says so.
-                let (queued, why) = crate::api::session_verbs::queue_boot_prompt_pub(
-                    &st, &n, &p,
-                    crate::api::session_verbs::SendOrigin::Owner,
+                let (queued, why) = crate::api::session_verbs::queue_owner_start_prompt(
+                    &st, &n, &p, &a, "create",
                 ).await;
                 if !queued {
                     tracing::warn!(session = %n, error = %why, measured = true, n_considered = 1,
@@ -6956,8 +6761,8 @@ pub async fn create_session_legacy(
         let n = name.clone();
         let p = prompt.clone();
         tokio::spawn(async move {
-            let (queued, why) = crate::api::session_verbs::queue_boot_prompt_pub(
-                &st, &n, &p, crate::api::session_verbs::SendOrigin::Owner,
+            let (queued, why) = crate::api::session_verbs::queue_owner_start_prompt(
+                &st, &n, &p, &author, "create-held",
             ).await;
             if queued {
                 tracing::info!(session = %n, measured = true, n_considered = 1,
@@ -7065,12 +6870,18 @@ pub(crate) fn fleet_suppressed() -> bool {
     SUPPRESS_FLEET_DEPTH.load(std::sync::atomic::Ordering::SeqCst) > 0
 }
 
+/// The owner's messages, oldest first: the source of `last_human_ts` (and of
+/// `task_markers`). A const so a test runs the same predicate the list does.
+pub(crate) const USER_MESSAGES_SQL: &str = "SELECT session, text, card_id, ts FROM cmd_history \
+     WHERE type='user' AND COALESCE(submit_verdict,'') <> 'stuck' \
+     ORDER BY ts ASC, id ASC";
+
 /// AMUX-2820 / last_human_ts. The rows are already ordered `ts ASC` by the
 /// caller's own query (they double as the source for `task_markers`), so an
 /// unconditional overwrite per session is the max: the LAST row seen for a
 /// session is its most recent human message. Pure and DB-free specifically so
 /// this property is unit-testable without standing up a connection.
-fn last_human_ts_from_user_messages(
+pub(crate) fn last_human_ts_from_user_messages(
     rows: &[(String, String, Option<String>, i64)],
 ) -> BTreeMap<String, i64> {
     let mut out = BTreeMap::new();
@@ -7113,7 +6924,7 @@ fn last_board_change_from_rows(rows: &[(String, f64)]) -> BTreeMap<String, f64> 
     out
 }
 
-fn python_fleet_sessions(signals: &FleetSignals) -> Vec<serde_json::Value> {
+pub(super) fn python_fleet_sessions(signals: &FleetSignals) -> Vec<serde_json::Value> {
     #[cfg(test)]
     if fleet_suppressed() {
         return vec![];
@@ -7255,8 +7066,11 @@ fn python_fleet_sessions(signals: &FleetSignals) -> Vec<serde_json::Value> {
             // Why a `waiting` lane is waiting, and proof a lane is genuinely
             // busy: the dashboard renders both — a status with no visible
             // reason is a status nobody can act on (ethos rule 4).
-            "composer_stuck_since": meta["composer_stuck_since"].as_i64().unwrap_or(0),
-            "composer_preview": meta["composer_preview"].as_str().unwrap_or(""),
+            // Only while the lane runs: a stopped lane has no composer, and its
+            // last stamp read as stuck text for 43 and 89 days (mxp-gs12
+            // "/exit", lifecycle-haiku-r3-0915 a shell job line; 12-13).
+            "composer_stuck_since": if is_running { meta["composer_stuck_since"].as_i64().unwrap_or(0) } else { 0 },
+            "composer_preview": if is_running { meta["composer_preview"].as_str().unwrap_or("") } else { "" },
             "agents_working": signals.subagents_working(&name),
             // Published so the toggle can render its CURRENT state instead of
             // guessing, and so a value supplied by a group or global layer shows
@@ -7462,6 +7276,11 @@ fn python_fleet_sessions(signals: &FleetSignals) -> Vec<serde_json::Value> {
                 env.get("CC_BACKEND").map(String::as_str),
             ),
         }));
+        // Set apart from the literal above: that macro is at its recursion limit.
+        if let Some(row) = out.last_mut() {
+            row["model_confirmed_at"] = if confirmed_model.is_empty() { serde_json::Value::Null } else { meta["active_model_confirmed_at"].clone() };
+            row["model_change"] = meta[crate::api::session_verbs::MODEL_CHANGE_KEY].clone();
+        }
         // The worker's Claude Code /goal, measured or why not (the same
         // goal_status record the goal keeper reads). Set after the literal:
         // the json! above is at the macro recursion limit.
@@ -7485,6 +7304,8 @@ fn python_fleet_sessions(signals: &FleetSignals) -> Vec<serde_json::Value> {
             last["turn_state"] = projection["turn_state"].clone();
             last["activity"] = projection["activity"].clone();
             last["background_jobs"] = projection["background_jobs"].clone();
+            last["background_jobs_total"] = projection["background_jobs_total"].clone();
+            last["background_jobs_running"] = projection["background_jobs_running"].clone();
             last["idle_reason"] = projection["idle_reason"].clone();
             last["status_authority"] = projection["authority"].clone();
             last["telemetry"] = projection["telemetry"].clone();
@@ -7750,11 +7571,7 @@ fn build_array(conn: &rusqlite::Connection) -> rusqlite::Result<Vec<serde_json::
         // hour ago from one you have never messaged; a hardcoded 0 made every
         // session read as the latter.
         let user_msgs: Vec<(String, String, Option<String>, i64)> = if let Ok(mut messages) = conn
-            .prepare(
-                "SELECT session, text, card_id, ts FROM cmd_history \
-                 WHERE type='user' AND COALESCE(submit_verdict,'') <> 'stuck' \
-                 ORDER BY ts ASC, id ASC",
-            ) {
+            .prepare(USER_MESSAGES_SQL) {
             let rows = messages.query_map([], |r| {
                 Ok((
                     r.get::<_, String>(0)?,
@@ -8227,7 +8044,11 @@ fn build_array(conn: &rusqlite::Connection) -> rusqlite::Result<Vec<serde_json::
                     // stays empty unless the harness itself said otherwise,
                     // which is the whole point of preferring the report
                     // endpoint over a scraper.
-                    if report_current {
+                    // A switch confirmed AFTER this report is newer than it:
+                    // the report still names the model the worker was on.
+                    let older_than_switch = v["model_source"] == "confirmed-switch"
+                        && (ts as i64) < v["model_confirmed_at"].as_i64().unwrap_or(0);
+                    if report_current && !older_than_switch {
                         if let Some(m) = rep["model"].as_str().filter(|m| !m.is_empty()) {
                             v["active_model"] = json!(m);
                             v["model_source"] = json!("self-report");
@@ -8291,6 +8112,47 @@ fn build_array(conn: &rusqlite::Connection) -> rusqlite::Result<Vec<serde_json::
                 v["tokens"] = json!({"input": t, "output": 0, "total": t});
                 v["tokens_source"] = json!("transcript");
             }
+        }
+    }
+
+    // WHERE A REQUESTED MODEL/PROVIDER CHANGE STANDS (owner, 12-11). The
+    // PATCH recorded `model_change`; here it meets what the worker is seen
+    // running. Seen on it: applied. Still waiting past the turn-end hold, or
+    // started since without it: failed, logged once as
+    // verdict=model_change_not_applied so a sweep catches it.
+    for v in out.iter_mut() {
+        let Some(name) = v["name"].as_str().map(str::to_string) else { continue };
+        let Some(ch) = v["model_change"].as_object().cloned() else { continue };
+        let st = ch.get("state").and_then(|x| x.as_str()).unwrap_or("").to_string();
+        let want = ch.get("model").and_then(|x| x.as_str()).unwrap_or("").to_string();
+        let at = ch.get("at").and_then(|x| x.as_i64()).unwrap_or(0);
+        let age = signals.now as i64 - at;
+        if st == "applied" || st == "refused" || st == "failed" {
+            // Settled. Kept on the row for a while so the UI can confirm it.
+            if age > 600 && st == "applied" {
+                v["model_change"] = serde_json::Value::Null;
+            }
+            continue;
+        }
+        let active = v["active_model"].as_str().unwrap_or("").to_string();
+        let started = signals.started.get(&name).copied().unwrap_or(0.0) as i64;
+        let (new_state, why) = if !active.is_empty() && model_matches(&active, &want) {
+            ("applied", format!("seen running {active}"))
+        } else if st == "turn_end" && age > 35 * 60 {
+            ("failed", format!("still not on {want} {} minutes after the request", age / 60))
+        } else if st == "next_start" && started > at && !active.is_empty() && age > 120 {
+            ("failed", format!("started since the request but runs {active}, not {want}"))
+        } else {
+            continue;
+        };
+        if let Some(o) = v["model_change"].as_object_mut() {
+            o.insert("state".into(), json!(new_state));
+            o.insert("why".into(), json!(why));
+        }
+        if new_state == "failed" && model_change_first_sight(&name, at) {
+            tracing::warn!(session = %name, model = %want, why = %why, measured = true, n_considered = 1,
+                verdict = "model_change_not_applied",
+                "a requested model/provider change did not take effect");
         }
     }
 
@@ -8485,13 +8347,23 @@ fn build_array(conn: &rusqlite::Connection) -> rusqlite::Result<Vec<serde_json::
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         for v in out.iter_mut() {
-            if let Some(name) = v["name"].as_str() {
+            if let Some(owned) = v["name"].as_str().map(str::to_string) {
+                let name = owned.as_str();
                 if let Some(raw) = raws.get(name) {
-                    let (preview, lines) = preview_of(raw);
+                    let (preview, lines, total) = preview_of(raw);
+                    // A tail must say it is one: a reader of the last five
+                    // lines took a four-option menu for a two-option one
+                    // (owner via Muse, 2026-12-09). The whole menu is in
+                    // `pending_question`.
+                    if let Some(q) = super::pending_question::pending_question(name, &strip_ansi(raw), signals.now) {
+                        v["pending_question"] = q;
+                    }
                     if !lines.is_empty() {
                         sticky.insert(name.to_string(), (preview.clone(), lines.clone()));
                         v["preview"] = json!(preview);
                         v["preview_lines"] = json!(lines);
+                        v["preview_lines_total"] = json!(total.max(lines.len()));
+                        v["preview_truncated"] = json!(total > lines.len());
                     } else if let Some((sp, sl)) = sticky.get(name) {
                         v["preview"] = json!(sp);
                         v["preview_lines"] = json!(sl);
@@ -8695,13 +8567,29 @@ pub(crate) fn api_retry_in(raw: &str) -> Option<String> {
 
 #[cfg(test)]
 mod status_authority_tests {
+    /// The picker's alias and the worker's reported id are the same model
+    /// (owner, 12-11: a change shows only once it took effect).
+    #[test]
+    fn a_requested_alias_matches_the_full_id_the_worker_reports() {
+        assert!(super::model_matches("claude-opus-5-5", "opus"));
+        assert!(super::model_matches("claude-opus-5-5", "claude-opus-5-5[1m]"));
+        assert!(super::model_matches("gpt-6-luna", "gpt-6-luna"));
+        assert!(!super::model_matches("claude-sonnet-5-5", "opus"));
+        assert!(!super::model_matches("", "opus"), "an unknown running model is not a match");
+        assert!(!super::model_matches("gpt-4o-mini", "gpt-4o"), "a longer id is another model (land review F1)");
+        assert!(super::model_matches("claude-haiku-4-5-20251001", "claude-haiku-4-5"), "a date suffix is the same model");
+        assert!(!super::model_matches("claude-opus-4-8", "claude-opus-5-5"));
+        assert!(super::model_change_first_sight("w-mc", 1) && !super::model_change_first_sight("w-mc", 1), "logged once per request");
+    }
+
     use super::*;
 
     /// Every rule `derive_status_explain` can stamp must have an authority
     /// class, read from the source so a new rule cannot be added unclassed.
     #[test]
     fn every_status_rule_has_an_authority() {
-        let src = include_str!("sessions_legacy.rs");
+        // The derivation moved to worker_projection.rs (audit P2 step 9).
+        let src = include_str!("worker_projection.rs");
         // Every string literal inside a `decided = ...;` statement, so rules
         // assigned through `if .. { "a" } else { "b" }` are caught too.
         let stmt = regex::Regex::new(r#"(?s)\bdecided = ([^;]*);"#).unwrap();
@@ -10184,7 +10072,7 @@ pub(crate) mod tests {
                    ok\n\
                    Implemented the fix in board.rs\n\
                    x\n";
-        let (preview, lines) = preview_of(raw);
+        let (preview, lines, _) = preview_of(raw);
         // Scalar preview: last intelligible line (skips ⏵⏵, short, low-alnum).
         assert_eq!(preview, "Implemented the fix in board.rs");
         // Array: bars (low alnum ratio), the ⏵⏵ line, and <=2-char lines
@@ -10201,7 +10089,7 @@ pub(crate) mod tests {
                    \u{276f}\u{a0}\n\
                    ──────\n\
                    \u{23f5}\u{23f5} bypass permissions on (shift+tab to cycle)\n";
-        let (preview, _) = preview_of(raw);
+        let (preview, _, _) = preview_of(raw);
         assert_eq!(preview, "Some output text");
     }
 
@@ -10209,7 +10097,7 @@ pub(crate) mod tests {
     fn preview_lines_falls_back_to_raw_tail_when_nothing_intelligible() {
         // Every line >3 chars with alnum ratio < 0.3 -> nothing intelligible.
         let raw = "════\n────\n╭──╮\n";
-        let (_, lines) = preview_of(raw);
+        let (_, lines, _) = preview_of(raw);
         // Fallback keeps the stripped non-empty tail lines (py:20314-20316).
         assert_eq!(lines, vec!["════", "────", "╭──╮"]);
     }
@@ -10217,7 +10105,7 @@ pub(crate) mod tests {
     #[test]
     fn preview_truncates_at_python_lengths() {
         let long = "a".repeat(300);
-        let (preview, lines) = preview_of(&long);
+        let (preview, lines, _) = preview_of(&long);
         assert_eq!(preview.chars().count(), 120);
         assert_eq!(lines[0].chars().count(), 200);
     }
@@ -12107,8 +11995,12 @@ Checked, nothing of mine was at risk, no action needed from you.
         assert_eq!(super::shell_command(&wrap("cd /w && bash etl_rest2.sh --views")), "cd /w && bash etl_rest2.sh --views");
         assert_eq!(super::job_label("cd /w && bash scripts/etl_rest2.sh --views"), "etl_rest2.sh");
         assert_eq!(super::job_label("make build -j 4"), "make build -j 4");
+        assert_eq!(super::job_label("AMUX_RESOURCES_ACK=\"run test.sh later\" bash -c 'cd /w && scripts/safe-cargo.sh test -j 2 -p amux-server'"), "cargo test",
+            "a wrapper is labelled by what it runs, and a NAME=value reason is not the job");
         assert!(super::is_watch_command("until grep -q done log; do sleep 15; done"));
         assert!(!super::is_watch_command("cd /w && bash etl_rest2.sh"));
+        assert!(super::is_watch_command("P='done|fail'; L=/tmp/x.log; until grep -qE \"$P\" $L; do sleep 60; done"), "settings before a watch loop");
+        assert!(super::job_label("P=x; L=y; until grep -q a b; do sleep 1; done").starts_with("until"), "no leading separator");
 
         let roots = vec![("tsp".to_string(), "100".to_string()), ("lfv".to_string(), "200".to_string())];
         let ps = "100 1 S /bin/sh\n101 100 S+ claude\n102 101 Ss /bin/bash\n103 102 S sleep\n\
@@ -12118,8 +12010,41 @@ Checked, nothing of mine was at risk, no action needed from you.
         let args = format!("102 1:02:05 {}\n202 3:00 {}\n",
             wrap("cd /w && bash etl_rest2.sh"), wrap("until grep -q done log; do sleep 15; done"));
         let jobs = super::background_jobs_from_ps(&shells, &args);
-        assert_eq!(jobs["tsp"], vec![super::BackgroundJob { pid: "102".into(), label: "etl_rest2.sh".into(), elapsed_s: 3725, waiting: false }]);
+        assert_eq!(jobs["tsp"], vec![super::BackgroundJob { pid: "102".into(), label: "etl_rest2.sh".into(), elapsed_s: 3725, waiting: false, waits_on: None }]);
         assert!(jobs["lfv"][0].waiting, "an until/sleep loop only waits");
+
+        // AF-1843: a loop waiting for a pattern to vanish machine-wide says
+        // so, with how many processes match now (two other lanes' gates here),
+        // instead of wearing the name of the script it waits on.
+        // The jobs `ps` holds ONLY the lanes' own shells, as in production;
+        // af2ae34c5's fixture put the gates in that same text and passed while
+        // the live count read 0 beside two running gates.
+        let loop_cmd = wrap("while pgrep -f \"land_gate.py\" >/dev/null; do sleep 15; done");
+        let args = format!("102 6:11:39 {loop_cmd}\n");
+        let only_tsp: std::collections::BTreeMap<String, Vec<String>> = [("tsp".to_string(), vec!["102".to_string()])].into();
+        let mut waits = super::background_jobs_from_ps(&only_tsp, &args);
+        assert_eq!(waits["tsp"][0].label, "waiting until no land_gate.py runs", "no count before the machine-wide read");
+        let machine = format!("102 {loop_cmd}\n301 python3 scripts/land_gate.py\n302 /usr/bin/Python scripts/land_gate.py\n303 pgrep -f land_gate.py\n304 /bin/zsh\n");
+        super::recount_waits(&mut waits, &machine);
+        let j = &waits["tsp"][0];
+        assert!(j.waiting);
+        assert_eq!(j.waits_on, Some(super::WaitsOn { pattern: "land_gate.py".into(), matching_now: 2, other_loops: 0 }),
+            "the two gates; not the loop's own shell, not pgrep");
+
+        // Loops that hold each other (12-13, mxp-solutions-pages): with no
+        // tiles_round.py running, each loop still sees the other's shell.
+        let a = wrap("while pgrep -f tiles_round.py >/dev/null; do sleep 30; done");
+        let two: std::collections::BTreeMap<String, Vec<String>> = [("msp".to_string(), vec!["501".to_string(), "502".to_string()])].into();
+        let mut held = super::background_jobs_from_ps(&two, &format!("501 8:00:00 {a}\n502 7:30:00 {a}\n"));
+        super::recount_waits(&mut held, &format!("501 {a}\n502 {a}\n503 pgrep -f tiles_round.py\n"));
+        for j in &held["msp"] {
+            assert_eq!(j.waits_on.as_ref().map(|w| (w.matching_now, w.other_loops)), Some((1, 1)), "{}", j.pid);
+            assert_eq!(j.label, "waiting until no tiles_round.py runs (1 now, 1 of them wait loops like this one)");
+        }
+        assert_eq!(j.label, "waiting until no land_gate.py runs (2 now)");
+        assert_eq!(super::watch_pgrep_pattern("until ! pgrep -f 'cargo test'; do sleep 5; done").as_deref(), Some("cargo test"));
+        assert_eq!(super::watch_pgrep_pattern("while pgrep -x node>/dev/null; do sleep 5; done").as_deref(), Some("node"));
+        assert_eq!(super::watch_pgrep_pattern("until grep -q done log; do sleep 15; done"), None);
 
         // On the row: the jobs, with their age.
         let mut s = signals();
@@ -12127,6 +12052,21 @@ Checked, nothing of mine was at risk, no action needed from you.
         let p = s.status_projection("tsp", "idle", "report", &serde_json::Map::new());
         assert_eq!(p["background_jobs"][0]["label"], "etl_rest2.sh", "{p}");
         assert_eq!(p["background_jobs"][0]["elapsed_s"], 3725);
+        assert_eq!((p["background_jobs_total"].as_u64(), p["background_jobs_running"].as_u64()), (Some(1), Some(1)), "{p}");
+
+        // AF-1730: 89 jobs became a 44-65 KB session read. Running ones first, then the oldest, five at most.
+        let mut many = Vec::new();
+        for i in 0..40 {
+            many.push(super::BackgroundJob { pid: format!("{}", 1000 + i), label: format!("w{i}"), elapsed_s: i, waiting: true, waits_on: None });
+        }
+        many.push(super::BackgroundJob { pid: "9".into(), label: "build".into(), elapsed_s: 1, waiting: false, waits_on: None });
+        let mut s = signals();
+        s.background_jobs.insert("tsp".into(), many);
+        let p = s.status_projection("tsp", "idle", "report", &serde_json::Map::new());
+        let shown = p["background_jobs"].as_array().unwrap();
+        assert_eq!(shown.len(), 5, "{p}");
+        assert_eq!((shown[0]["label"].as_str(), shown[1]["label"].as_str()), (Some("build"), Some("w39")), "the running job, then the oldest");
+        assert_eq!((p["background_jobs_total"].as_u64(), p["background_jobs_running"].as_u64()), (Some(41), Some(1)));
     }
 
     #[test]
@@ -12907,5 +12847,132 @@ mod subagent_scan_cache_tests {
         assert_eq!(subagent_cache_step(t, 0.0, false), SubagentCacheStep::Scan, "an empty cache scans");
         // The walk takes seconds under load; a 10s TTL kept it running.
         const { assert!(SUBAGENT_SCAN_TTL_S >= 30.0) };
+    }
+}
+
+#[cfg(test)]
+mod spawn_group_tests {
+    use super::*;
+
+    fn set(gs: &[&str]) -> std::collections::BTreeSet<String> {
+        gs.iter().map(|g| g.to_string()).collect()
+    }
+
+    /// The rule alone: inherit when none named (never `admin`), allow a
+    /// subset, refuse a group the creator is not in unless it speaks for the owner.
+    #[test]
+    fn spawn_groups_inherits_allows_a_subset_and_refuses_a_wider_set() {
+        let boss = set(&["admin", "amux", "ops"]);
+        assert_eq!(spawn_groups(&boss, None, false, true), SpawnGroups::Inherited(vec!["amux".into(), "ops".into()]));
+        assert_eq!(spawn_groups(&boss, Some(&["Ops".into()]), false, true), SpawnGroups::Requested);
+        assert_eq!(spawn_groups(&boss, Some(&[]), false, true), SpawnGroups::Requested, "explicit none is an opt-out");
+        assert_eq!(spawn_groups(&boss, Some(&["ops".into(), "gtm".into()]), false, true),
+            SpawnGroups::Refused(vec!["gtm".into()]));
+        assert_eq!(spawn_groups(&boss, Some(&["gtm".into()]), true, true), SpawnGroups::Requested);
+        assert_eq!(spawn_groups(&set(&[]), None, false, true), SpawnGroups::Inherited(vec![]));
+        // The owner's off switch: nothing inherited, an explicit subset still allowed.
+        assert_eq!(spawn_groups(&boss, None, false, false), SpawnGroups::InheritOff);
+        assert_eq!(spawn_groups(&boss, Some(&["ops".into()]), false, false), SpawnGroups::Requested);
+    }
+
+    #[test]
+    fn requested_tags_reads_arrays_strings_and_absence() {
+        assert_eq!(requested_tags(&json!({})), None);
+        assert_eq!(requested_tags(&json!({"tags": null})), None);
+        assert_eq!(requested_tags(&json!({"tags": ["a", " b ", ""]})), Some(vec!["a".into(), "b".into()]));
+        assert_eq!(requested_tags(&json!({"tags": "a, b"})), Some(vec!["a".into(), "b".into()]));
+        assert_eq!(requested_tags(&json!({"tags": []})), Some(vec![]));
+    }
+
+    async fn create(headers: &[(&str, &str)], body: serde_json::Value) -> (StatusCode, serde_json::Value) {
+        let mut h = HeaderMap::new();
+        for (k, v) in headers {
+            h.insert(axum::http::HeaderName::from_bytes(k.as_bytes()).unwrap(), v.parse().unwrap());
+        }
+        let st = crate::api::standing_approvals::tests::test_state();
+        let resp = create_session_legacy(State(st), h, Some(Json(body))).await;
+        let status = resp.status();
+        let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20).await.unwrap();
+        (status, serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null))
+    }
+
+    /// The shipped handler: a worker's new worker lands in its groups and can
+    /// be told apart from the owner's; a wider request is refused before any
+    /// file is written.
+    #[tokio::test]
+    async fn a_worker_created_worker_joins_its_creators_groups() {
+        let dir = tempfile::tempdir().unwrap();
+        let _g = crate::api::settings::test_env::set_home(dir.path());
+        let sessions = dir.path().join("sessions");
+        std::fs::create_dir_all(&sessions).unwrap();
+        std::fs::write(sessions.join("boss.env"), "CC_TAGS=amux,admin,ops\n").unwrap();
+        std::fs::write(sessions.join("lead.env"), "CC_TAGS=amux,ops\n").unwrap();
+        let wd = dir.path().join("work");
+        let wd = wd.to_string_lossy();
+        let groups_of = |n: &str| crate::api::session_verbs::lane_groups(n);
+        let env_of = |n: &str| std::fs::read_to_string(sessions.join(format!("{n}.env"))).unwrap_or_default();
+
+        let (s, b) = create(&[("x-amux-session", "boss")], json!({"name": "kid", "dir": wd, "start": false})).await;
+        assert!(s.is_success(), "{s} {b}");
+        assert_eq!(groups_of("kid"), set(&["amux", "ops"]), "inherits, never admin");
+        assert!(env_of("kid").contains("CC_SPAWNED_BY=\"boss\"") || env_of("kid").contains("CC_SPAWNED_BY=boss"),
+            "{}", env_of("kid"));
+
+        let (s, _) = create(&[("x-amux-session", "boss")], json!({"name": "solo", "dir": wd, "start": false, "tags": []})).await;
+        assert!(s.is_success());
+        assert!(groups_of("solo").is_empty(), "explicit [] opts out");
+
+        let (s, b) = create(&[("x-amux-session", "lead")],
+            json!({"name": "wide", "dir": wd, "start": false, "tags": ["ops", "gtm"]})).await;
+        assert_eq!(s, StatusCode::FORBIDDEN, "{b}");
+        assert_eq!(b["code"], "worker_group_membership_refused");
+        assert_eq!(b["groups"], json!(["gtm"]));
+        assert!(!sessions.join("wide.env").exists(), "refused before anything is written");
+        let (s, _) = create(&[("x-amux-session", "lead")],
+            json!({"name": "narrow", "dir": wd, "start": false, "tags": ["OPS"]})).await;
+        assert!(s.is_success(), "a subset of the creator's groups is allowed");
+        // An admin-group worker speaks for the owner and may name any group.
+        let (s, _) = create(&[("x-amux-session", "boss")],
+            json!({"name": "adminkid", "dir": wd, "start": false, "tags": ["gtm"]})).await;
+        assert!(s.is_success());
+        assert_eq!(groups_of("adminkid"), set(&["gtm"]));
+
+        // The owner's switch, set at GROUP scope (~/.amux/env/<group>.env), is
+        // read for the creator through the real resolver.
+        std::fs::create_dir_all(dir.path().join("env")).unwrap();
+        std::fs::write(dir.path().join("env/ops.env"), "AMUX_SPAWN_INHERIT_GROUPS=0\n").unwrap();
+        let (s, _) = create(&[("x-amux-session", "lead")], json!({"name": "offkid", "dir": wd, "start": false})).await;
+        assert!(s.is_success());
+        assert!(groups_of("offkid").is_empty(), "group-scope off switch: {}", env_of("offkid"));
+        assert!(env_of("offkid").contains("CC_SPAWNED_BY"), "lineage is still recorded");
+        // A worker-scope 1 beats the group's 0.
+        std::fs::write(sessions.join("lead.env"), "CC_TAGS=amux,ops\nAMUX_SPAWN_INHERIT_GROUPS=1\n").unwrap();
+        let (s, _) = create(&[("x-amux-session", "lead")], json!({"name": "onkid", "dir": wd, "start": false})).await;
+        assert!(s.is_success());
+        assert_eq!(groups_of("onkid"), set(&["amux", "ops"]));
+
+        // The owner (no worker header) names any group and is not a creator.
+        let (s, _) = create(&[], json!({"name": "mine", "dir": wd, "start": false, "tags": ["gtm"]})).await;
+        assert!(s.is_success());
+        assert_eq!(groups_of("mine"), set(&["gtm"]));
+        assert!(!env_of("mine").contains("CC_SPAWNED_BY"));
+    }
+}
+
+#[cfg(test)]
+mod sessions_body_memo_tests {
+    use super::*;
+
+    #[test]
+    fn an_unchanged_list_reuses_its_body_and_a_changed_one_does_not() {
+        let a = r#"[{"name":"w","status":"idle","status_evidence":{"x":1}}]"#.to_string();
+        let (b1, e1) = sessions_body_etag(a.clone(), true);
+        assert!(!b1.contains("status_evidence"), "the dashboard view is slimmed");
+        let (b2, e2) = sessions_body_etag(a, true);
+        assert!(std::sync::Arc::ptr_eq(&b1, &b2), "an unchanged list is not slimmed again");
+        assert_eq!(e1, e2);
+        let (b3, e3) = sessions_body_etag(r#"[{"name":"w","status":"active"}]"#.to_string(), true);
+        assert_ne!(e1, e3, "a changed list gets a new validator");
+        assert!(b3.contains("active"));
     }
 }

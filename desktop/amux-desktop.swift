@@ -113,6 +113,10 @@ struct Config: Codable {
     // Added 2026-10-19; optional so older desktop-config.json files still decode.
     var windows: [SavedWindow]?
     var menuBar: Bool?
+    // Computer use on this Mac (amux-computer.swift), off until the owner turns it on.
+    var computerUse: Bool?
+    // ⌥Space opens Quick Ask (amux-agentview.swift); on unless turned off.
+    var quickAsk: Bool?
     var notifications: Bool?
     var dockBadge: Bool?
     var layouts: [Layout]?
@@ -135,6 +139,8 @@ struct Config: Codable {
     var cleanExit: Bool?
     // View > Zoom All Windows (2026-10-28). Unset means on.
     var zoomAllWindows: Bool?
+    /// Settings > This Mac > Memory and storage, by AMUX_DESKTOP_* name (appLimit).
+    var limits: [String: Double]?
     // Workspaces > Freeze Workspace (2026-11-03): the workspaces whose tabs,
     // names and workers are locked, by name; "" is the unsaved one open when no
     // workspace is (amux-workspace.swift).
@@ -143,6 +149,45 @@ struct Config: Codable {
 
 /// One line in the app's log: NSLog, which reaches the file below too.
 func dlog(_ s: String) { NSLog("amux-desktop: %@", s) }
+
+/// The last name each page had, by the link its tab reopens (owner,
+/// 2026-11-28: a tab behind others read "amux" until it was opened). A tab
+/// waiting to load, or unloaded to free memory, has no page to name it, and
+/// one saved while still unnamed came back unnamed on every launch. Kept
+/// beside the config, so a test copy has its own.
+enum TabNames {
+    static let file = configURL.deletingLastPathComponent()
+        .appendingPathComponent(configURL.deletingPathExtension().lastPathComponent + "-tab-names.json")
+    private struct Entry: Codable { var name: String; var at: Double }
+    private static var entries: [String: Entry] =
+        (try? JSONDecoder().decode([String: Entry].self, from: Data(contentsOf: file))) ?? [:]
+    private static var saveQueued = false
+
+    static func name(for link: String?) -> String? {
+        guard let k = link, !k.isEmpty else { return nil }
+        return entries[k]?.name
+    }
+
+    static func remember(_ name: String, for link: String?) {
+        let n = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let k = link, !k.isEmpty, !n.isEmpty, n != "amux", entries[k]?.name != n else { return }
+        entries[k] = Entry(name: n, at: Date().timeIntervalSince1970)
+        // The newest 500 pages; a tab not seen since then names itself when it loads.
+        if entries.count > 500 {
+            for (key, _) in entries.sorted(by: { $0.value.at < $1.value.at }).prefix(entries.count - 500) { entries[key] = nil }
+        }
+        guard !saveQueued else { return }
+        saveQueued = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2) {
+            saveQueued = false
+            do {
+                try JSONEncoder().encode(entries).write(to: file, options: .atomic)
+            } catch {
+                dlog("verdict=tab_names_save_failed error=\(error.localizedDescription)")
+            }
+        }
+    }
+}
 
 /// Launched from Finder the app's stderr is /dev/null, and its NSLog lines did
 /// not reach the unified log either: a whole session (2026-10-22) left no
@@ -208,39 +253,39 @@ func connectPageHTML(_ config: Config) -> String {
       * { box-sizing: border-box; margin: 0; padding: 0; }
       body {
         font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif;
-        background: #0d1117; color: #e6edf3;
+        background: #212121; color: #eeeeee;
         display: flex; align-items: center; justify-content: center;
         min-height: 100vh;
       }
       .container { width: 380px; }
       h1 { font-size: 1.6rem; font-weight: 700; margin-bottom: 6px; letter-spacing: -0.02em; }
-      .subtitle { color: #8b949e; font-size: 0.85rem; margin-bottom: 28px; }
+      .subtitle { color: #b0b0b0; font-size: 0.85rem; margin-bottom: 28px; }
       .input-row { display: flex; gap: 8px; margin-bottom: 20px; }
       input[type="text"] {
         flex: 1; padding: 10px 14px; border-radius: 8px;
-        border: 1px solid #30363d; background: #161b22; color: #e6edf3;
+        border: 1px solid #3f3f3f; background: #2a2a2a; color: #eeeeee;
         font-size: 0.9rem; outline: none;
       }
-      input[type="text"]:focus { border-color: #58a6ff; }
+      input[type="text"]:focus { border-color: #14ffec; }
       .btn {
         padding: 10px 20px; border-radius: 8px; border: none;
-        background: #238636; color: #fff; font-size: 0.9rem; font-weight: 600; cursor: pointer;
+        background: #14ffec; color: #212121; font-size: 0.9rem; font-weight: 600; cursor: pointer;
       }
-      .btn:hover { background: #2ea043; }
-      .divider { height: 1px; background: #21262d; margin: 4px 0 16px; }
-      .label { font-size: 0.75rem; color: #8b949e; text-transform: uppercase; letter-spacing: 0.04em; margin-bottom: 10px; }
+      .btn:hover { background: #5cfff2; }
+      .divider { height: 1px; background: #3f3f3f; margin: 4px 0 16px; }
+      .label { font-size: 0.75rem; color: #b0b0b0; text-transform: uppercase; letter-spacing: 0.04em; margin-bottom: 10px; }
       .conn-item {
         display: flex; align-items: center; gap: 10px; padding: 10px 12px;
         border-radius: 8px; cursor: pointer; border: 1px solid transparent;
       }
-      .conn-item:hover { background: #161b22; border-color: #30363d; }
+      .conn-item:hover { background: #2a2a2a; border-color: #3f3f3f; }
       .conn-info { flex: 1; min-width: 0; }
       .conn-name { font-size: 0.9rem; font-weight: 600; }
-      .conn-url { font-size: 0.78rem; color: #8b949e; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-      .conn-last { font-size: 0.7rem; color: #3fb950; }
-      .conn-remove { background: none; border: none; color: #8b949e; cursor: pointer; font-size: 0.85rem; padding: 4px; }
-      .conn-remove:hover { color: #f85149; }
-      .empty { color: #8b949e; font-size: 0.85rem; }
+      .conn-url { font-size: 0.78rem; color: #b0b0b0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+      .conn-last { font-size: 0.7rem; color: #4ade80; }
+      .conn-remove { background: none; border: none; color: #b0b0b0; cursor: pointer; font-size: 0.85rem; padding: 4px; }
+      .conn-remove:hover { color: #ff8a8a; }
+      .empty { color: #b0b0b0; font-size: 0.85rem; }
     </style>
     </head>
     <body>
@@ -423,11 +468,21 @@ class DashboardWindowController: NSWindowController, NSWindowDelegate, WKNavigat
     /// A restored tab that is not showing waits to load (launch speed, 2026-10-25):
     /// the shown tabs load first, then these one at a time, or at once when picked.
     var deferredURL: URL?
+    /// The page was unloaded to free memory after a long time out of sight
+    /// (AppDelegate.discardHiddenTabs); it comes back when it is shown, never
+    /// from the background queue.
+    var discarded = false
+    var discardedAt = Date.distantPast
 
     func loadDeferred(_ why: String) {
         guard let u = deferredURL else { return }
         deferredURL = nil
-        dlog("verdict=deferred_tab_loaded why=\(why) url=\(u.fragment ?? "")")
+        if discarded {
+            discarded = false
+            dlog("verdict=discarded_tab_restored why=\(why) away_s=\(Int(-discardedAt.timeIntervalSinceNow)) url=\(u.fragment ?? "")")
+        } else {
+            dlog("verdict=deferred_tab_loaded why=\(why) url=\(u.fragment ?? "")")
+        }
         load(u)
     }
 
@@ -486,7 +541,7 @@ class DashboardWindowController: NSWindowController, NSWindowDelegate, WKNavigat
         // title bar's height (32 pt) on every launch.
         if let frame = frame { window.setFrame(frame, display: false) }
         window.title = "amux"
-        window.backgroundColor = NSColor(red: 13/255, green: 17/255, blue: 23/255, alpha: 1)
+        window.backgroundColor = NSColor(red: 33/255, green: 33/255, blue: 33/255, alpha: 1)   // amux graphite #212121
         window.minSize = NSSize(width: 480, height: 400)
         window.tabbingIdentifier = "amux"
         // The title bar takes the dashboard's own colour: the page sets
@@ -520,8 +575,11 @@ class DashboardWindowController: NSWindowController, NSWindowDelegate, WKNavigat
         cfg.userContentController.removeScriptMessageHandler(forName: "amuxNotifyPrefs")
         cfg.userContentController.add(WeakScriptHandler(self), name: "amuxNotifyPrefs")
         // A zoom from the page (app.js _zoomShare): every other page follows it.
+        // amuxZoomAll is a reset, which reaches every page even with Zoom All Windows off.
         cfg.userContentController.removeScriptMessageHandler(forName: "amuxZoom")
         cfg.userContentController.add(WeakScriptHandler(self), name: "amuxZoom")
+        cfg.userContentController.removeScriptMessageHandler(forName: "amuxZoomAll")
+        cfg.userContentController.add(WeakScriptHandler(self), name: "amuxZoomAll")
         // Print from the file viewer (app.js _filePrint): WebKit here ignores
         // window.print(), so the page sends the file's bytes or its HTML.
         cfg.userContentController.removeScriptMessageHandler(forName: "amuxPrint")
@@ -529,6 +587,9 @@ class DashboardWindowController: NSWindowController, NSWindowDelegate, WKNavigat
         // Dictation on device (amux-dictation.swift, app.js _dictNativeStart).
         cfg.userContentController.removeScriptMessageHandler(forName: "amuxDictation")
         cfg.userContentController.add(WeakScriptHandler(self), name: "amuxDictation")
+        // Settings > This Mac (app.js _macSettings*, amux-settings.swift settingsAction).
+        cfg.userContentController.removeScriptMessageHandler(forName: "amuxSettings")
+        cfg.userContentController.add(WeakScriptHandler(self), name: "amuxSettings")
         webView.navigationDelegate = self
         webView.uiDelegate = self
         themeObservation = webView.observe(\.themeColor, options: [.initial, .new]) { [weak self] wv, _ in
@@ -542,6 +603,20 @@ class DashboardWindowController: NSWindowController, NSWindowDelegate, WKNavigat
     required init?(coder: NSCoder) { fatalError("not used") }
 
     func userContentController(_ c: WKUserContentController, didReceive message: WKScriptMessage) {
+        // A window opened by window.open is handed its opener's configuration,
+        // so both share ONE content controller, and each init re-points its
+        // handlers at the newest window. A message from the older page then
+        // arrived here as `self`, and its answers (dictation's started, levels,
+        // done) went to the wrong page while its pill recorded forever (AF-1783).
+        // Answer as the page that actually sent it.
+        if let wv = message.webView, wv !== webView {
+            if let owner = app?.controllers.first(where: { $0.webView === wv }) {
+                dlog("verdict=script_message_rerouted name=\(message.name) to=\(owner.viewHash) via=\(viewHash)")
+                owner.userContentController(c, didReceive: message)
+                return
+            }
+            dlog("verdict=script_message_sender_unknown name=\(message.name) via=\(viewHash)")
+        }
         if message.name == "amuxPrint" {
             if webView.url.map({ app?.isServerURL($0) ?? false }) ?? false, let d = message.body as? [String: Any], let w = window {
                 FilePrint.run(d, in: w)
@@ -554,8 +629,15 @@ class DashboardWindowController: NSWindowController, NSWindowDelegate, WKNavigat
             }
             return
         }
-        if message.name == "amuxZoom" {
-            if let n = message.body as? NSNumber { app?.zoomOthers(from: self, level: n.intValue) }
+        if message.name == "amuxSettings" {
+            // Only a page on this tab's own server reads or changes this Mac's settings.
+            guard webView.url.map({ app?.isServerURL($0) ?? false }) ?? false, let app = app,
+                  let d = message.body as? [String: Any] else { return }
+            if (d["action"] as? String) == "state" { app.tellMacSettings(webView) } else { app.settingsAction(d) }
+            return
+        }
+        if message.name == "amuxZoom" || message.name == "amuxZoomAll" {
+            if let n = message.body as? NSNumber { app?.zoomOthers(from: self, level: n.intValue, all: message.name == "amuxZoomAll") }
             return
         }
         // ⌃F outside a text box (app.js _hkFindKey): this page's find bar.
@@ -569,7 +651,7 @@ class DashboardWindowController: NSWindowController, NSWindowDelegate, WKNavigat
             if (d["op"] as? String) == "set", let on = d["on"] as? Bool {
                 app.setNotifications(on, source: "page")
             } else {
-                app.tellNotifications(self)
+                app.tellNotifications(webView)
             }
             return
         }
@@ -638,8 +720,25 @@ class DashboardWindowController: NSWindowController, NSWindowDelegate, WKNavigat
 
     var pageTitle: String {
         if let n = customName, !n.isEmpty { return n }
+        if !pageLabel.isEmpty { return pageLabel }
         let page = (webView.title ?? "").trimmingCharacters(in: .whitespaces)
-        return !pageLabel.isEmpty ? pageLabel : (page.isEmpty ? "amux" : page)
+        if !page.isEmpty, page != "amux" { return page }
+        // Not loaded yet, or not named yet: the name this page had last.
+        if let n = TabNames.name(for: savedURL()) {
+            if !cachedNameLogged {
+                cachedNameLogged = true
+                dlog("verdict=tab_name_from_cache waiting=\(deferredURL != nil ? 1 : 0) discarded=\(discarded ? 1 : 0)")
+            }
+            return n
+        }
+        return page.isEmpty ? "amux" : page
+    }
+    private var cachedNameLogged = false
+
+    /// The name the page gave itself, kept for when it is not loaded.
+    func rememberName() {
+        let page = (webView.title ?? "").trimmingCharacters(in: .whitespaces)
+        TabNames.remember(pageLabel.isEmpty ? page : pageLabel, for: savedURL())
     }
 
     func rename(_ name: String?) {
@@ -682,6 +781,7 @@ class DashboardWindowController: NSWindowController, NSWindowDelegate, WKNavigat
     }
 
     func updateTitle() {
+        rememberName()
         window?.title = pageTitle
         // A frozen workspace says so under every window's title (amux-workspace.swift).
         if paneHost == nil { window?.subtitle = (app?.isFrozen ?? false) ? "Frozen" : "" }
@@ -806,6 +906,8 @@ class DashboardWindowController: NSWindowController, NSWindowDelegate, WKNavigat
     // its saved view, and report it.
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
         if memoryKillPending { memoryKillPending = false; return }
+        // A discarded page's blank stand-in: it loads again when shown.
+        if discarded { return }
         dlog("verdict=webcontent_terminated view=\(viewHash) url=\(webView.url?.absoluteString ?? "-")")
         app?.beaconFrom(self, ["kind": "desktop-web-process-ended", "verdict": "webcontent_terminated", "measured": true,
                                "n_considered": 1, "view": viewHash])
@@ -1044,12 +1146,16 @@ func registerHotKey() {
     var recRef: EventHotKeyRef?
     RegisterEventHotKey(UInt32(kVK_ANSI_R), UInt32(controlKey | optionKey), EventHotKeyID(signature: OSType(0x616D7578), id: 2),
                         GetApplicationEventTarget(), 0, &recRef)
+    // Command-Shift-Escape stops computer use from any app (amux-computer.swift).
+    var stopRef: EventHotKeyRef?
+    RegisterEventHotKey(UInt32(kVK_Escape), UInt32(cmdKey | shiftKey), EventHotKeyID(signature: OSType(0x616D7578), id: 3),
+                        GetApplicationEventTarget(), 0, &stopRef)
     var spec = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
     InstallEventHandler(GetApplicationEventTarget(), { _, event, _ in
         var hk = EventHotKeyID()
         GetEventParameter(event, EventParamName(kEventParamDirectObject), EventParamType(typeEventHotKeyID), nil,
                           MemoryLayout<EventHotKeyID>.size, nil, &hk)
-        DispatchQueue.main.async { if hk.id == 2 { recordHotKeyHandler?() } else { hotKeyHandler?() } }
+        DispatchQueue.main.async { if hk.id == 2 { recordHotKeyHandler?() } else if hk.id == 3 { stopComputerUseHotKey() } else if hk.id == 4 { QuickAsk.shared.toggle() } else { hotKeyHandler?() } }
         return noErr
     }, 1, &spec, nil, nil)
 }
@@ -1059,7 +1165,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNotifi
     var config = loadConfig()
     var controllers: [DashboardWindowController] = []
     var overlays: [OverlayController] = []
-    var menuBar: MenuBarController?
+    var menuBar: AppStatusMenu?
     var pins: [[String: Any]] = []
     var pinsMenu = NSMenu(title: "Pins")
     var needsKeys: Set<String>? = nil
@@ -1067,6 +1173,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNotifi
     var pinsTimer: Timer?
     var terminating = false
     var lastNeedsCount = 0
+    var lastNeedsItems: [[String: Any]] = []
     var settings: SettingsWindowController?
     let layoutsMenu = NSMenu(title: "Workspaces")
     // amux-workspace.swift
@@ -1098,12 +1205,6 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNotifi
         NSApp.dockTile.badgeLabel = show && lastNeedsCount > 0 ? String(lastNeedsCount) : nil
     }
 
-    @objc func toggleDockBadge(_ sender: Any?) {
-        config = loadConfig()
-        config.dockBadge = !(config.dockBadge ?? true)
-        saveConfig(config)
-        applyBadge()
-    }
 
     var serverURL: URL? {
         config.connections.isEmpty ? nil : URL(string: normalized(config.lastUrl))
@@ -1131,6 +1232,8 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNotifi
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        // An update check (from either Settings surface, or on its own) redraws both.
+        Updater.shared.changed = { [weak self] in self?.settingsChanged() }
         routeStderrToLogFile()
         QuietTestCopy.start()
         registerTextCheckingDefaults()
@@ -1151,11 +1254,18 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNotifi
         startWorkspaceTracking()
         startTabDragTracking()
         startGlobeKey()
+        GlobalDictation.shared.start()
         applyOpenAtLogin()
         hotKeyHandler = { [weak self] in self?.toggleVisible() }
         registerHotKey()
         setUpRecorder()
+        MicWatch.shared.start()
         startMenuBarItem()
+        startComputerUse()
+        AgentWatch.shared.start(self)
+        // A quiet test copy must not take ⌥Space from the owner's apps.
+        if !desktopTestQuiet { setQuickAskHotKey(config.quickAsk ?? true) }
+        MacPermissions.refreshNotifications()
         setUpNotifications()
         refreshPins()
         pinsTimer = Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { [weak self] _ in self?.refreshPins() }
@@ -1163,7 +1273,22 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNotifi
         needsTimer = Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { [weak self] _ in self?.pollNeedsInput() }
         DispatchQueue.main.asyncAfter(deadline: .now() + 90) { [weak self] in self?.reportResources() }
         resourcesTimer = Timer.scheduledTimer(withTimeInterval: 600, repeats: true) { [weak self] _ in self?.reportResources() }
-        memoryGuardTimer = Timer.scheduledTimer(withTimeInterval: envSeconds("AMUX_DESKTOP_MEM_TICK_S", 60), repeats: true) { [weak self] _ in self?.guardTabMemory() }
+        memoryGuardTimer = Timer.scheduledTimer(withTimeInterval: envSeconds("AMUX_DESKTOP_MEM_TICK_S", 60), repeats: true) { [weak self] _ in
+            self?.guardTabMemory()
+            self?.discardHiddenTabs()
+        }
+        startWebStorageWatch()
+        // A discarded page loads again the moment it is on screen: a tab picked
+        // in the tab bar, a window brought forward, a pane's tab selected.
+        for n in [NSWindow.didBecomeKeyNotification, NSWindow.didBecomeMainNotification, NSWindow.didChangeOcclusionStateNotification] {
+            NotificationCenter.default.addObserver(forName: n, object: nil, queue: .main) { [weak self] _ in self?.wakeShownDiscarded() }
+        }
+        // A tab chosen with no window becoming key (AppKit posts nothing for
+        // that) is caught within a second; only while a page is discarded.
+        Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
+            guard let self = self, self.controllers.contains(where: { $0.discarded }) else { return }
+            self.wakeShownDiscarded()
+        }
         activateApp()
         // `amux amux://worker/x` on the command line, once the pins are known.
         let links = CommandLine.arguments.dropFirst().compactMap { URL(string: $0) }.filter { $0.scheme == "amux" }
@@ -1278,6 +1403,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNotifi
             self.config = c
             saveConfig(c)
             NSLog("amux-desktop: verdict=windows_saved_on_quit n=%d", windows.count)
+            MacComputer.shared.stop(reason: "quit")
             NSApp.reply(toApplicationShouldTerminate: true)
         }
         return .terminateLater
@@ -1405,6 +1531,10 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNotifi
     // verdict of memory_pressure says the tabs are pushing this Mac into swap.
     var resourcesTimer: Timer?
     var memoryGuardTimer: Timer?
+    // Saved page data (amux-storage.swift).
+    var storageTimer: Timer?
+    var storageCompacting = false
+    var storageLastResult = ""
     var tabMenuMonitor: Any?
     var lastDuplicateWarned = Set<String>()
     weak var tabMenuTarget: DashboardWindowController?
@@ -1412,6 +1542,13 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNotifi
 
     func envSeconds(_ key: String, _ fallback: Double) -> Double {
         ProcessInfo.processInfo.environment[key].flatMap(Double.init) ?? fallback
+    }
+
+    /// A limit the person can set in Settings > This Mac: the environment
+    /// (tests, a one-off) wins, then the saved setting, then the default.
+    func appLimit(_ key: String, _ fallback: Double) -> Double {
+        if let v = ProcessInfo.processInfo.environment[key].flatMap(Double.init) { return v }
+        return config.limits?[key] ?? fallback
     }
 
     /// On screen: the selected tab of a visible window, or a pane of one.
@@ -1431,15 +1568,15 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNotifi
     // and so is the footprint a minute later (verdict=tab_reload_freed, or
     // tab_reload_did_not_free when the page is still over the limit).
     func guardTabMemory() {
-        let limit = Int(envSeconds("AMUX_DESKTOP_TAB_MB_LIMIT", 1536))
+        let limit = Int(appLimit("AMUX_DESKTOP_TAB_MB_LIMIT", 1536))
         // A page on screen had no bound at all: the memory RCA of 2026-11-15
         // found two worker terminals shown side by side in a pane grid at 13.4
         // and 6.9 GB (one growing 0.9 GB in 10 minutes), never touched because
         // only hidden pages were reloaded. Over this much a shown page gets the
         // same fresh process, unless the person is typing in it. 0 turns it off.
-        let shownLimit = Int(envSeconds("AMUX_DESKTOP_SHOWN_TAB_MB_LIMIT", 6144))
+        let shownLimit = Int(appLimit("AMUX_DESKTOP_SHOWN_TAB_MB_LIMIT", 6144))
         let cooldown = envSeconds("AMUX_DESKTOP_TAB_RELOAD_COOLDOWN_S", 600)
-        let grace = envSeconds("AMUX_DESKTOP_TAB_HIDDEN_S", 120)
+        let grace = appLimit("AMUX_DESKTOP_TAB_HIDDEN_S", 120)
         let now = Date()
         for c in controllers {
             // Until 2026-11-12 every reload here was a jump within the open page
@@ -1500,6 +1637,71 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNotifi
             }
             c.webView.load(URLRequest(url: target))
         }
+    }
+
+    // ── Discard (owner, 2026-11-25: "make it faster to open, load, refresh") ──
+    // Every tab, and every tab inside a pane, is a whole dashboard in its own
+    // web process: 57 of them held 27 GB with 13 GB of swap in use, and the
+    // swapping slowed every window, the shown ones too. A page nobody has
+    // looked at for half an hour is unloaded while the tabs together are over
+    // a budget, oldest first. Its tab, title and place stay; it loads again,
+    // on the view it had, the moment it is shown (as a browser discards tabs).
+    // AMUX_DESKTOP_DISCARD_HIDDEN_S=0 turns it off.
+    func discardHiddenTabs() {
+        let minHidden = appLimit("AMUX_DESKTOP_DISCARD_HIDDEN_S", 1800)
+        guard minHidden > 0 else { return }
+        let ramMB = Int(ProcessInfo.processInfo.physicalMemory / 1_048_576)
+        let budget = Int(appLimit("AMUX_DESKTOP_WEB_BUDGET_MB", Double(max(4096, ramMB / 8))))
+        let pidKey = NSSelectorFromString("_webProcessIdentifier")
+        var pidOf: [ObjectIdentifier: pid_t] = [:], users: [pid_t: Int] = [:], mbOf: [pid_t: Int] = [:]
+        for c in controllers where c.webView.responds(to: pidKey) {
+            guard let pid = (c.webView.value(forKey: "_webProcessIdentifier") as? NSNumber)?.int32Value, pid > 0 else { continue }
+            pidOf[ObjectIdentifier(c)] = pid
+            users[pid, default: 0] += 1
+            if mbOf[pid] == nil { mbOf[pid] = footprintMB(pid) ?? 0 }
+        }
+        var total = mbOf.values.reduce(0, +)
+        guard total > budget else { return }
+        let now = Date()
+        let live = { (c: DashboardWindowController) -> Bool in
+            !c.discarded && c.deferredURL == nil && (c.webView.url?.scheme == "https" || c.webView.url?.scheme == "http")
+        }
+        let candidates = controllers.filter { c in
+            live(c) && !isShown(c) && now.timeIntervalSince(c.lastShown) >= minHidden && !c.memoryKillPending
+        }.sorted { $0.lastShown < $1.lastShown }
+        let maxPerTick = Int(envSeconds("AMUX_DESKTOP_DISCARD_PER_TICK", 6))
+        var n = 0
+        for c in candidates where total > budget && n < maxPerTick {
+            guard let pid = pidOf[ObjectIdentifier(c)], users[pid] == 1, let url = c.webView.url else { continue }
+            // Keep one live page per server: beacons, the Dock count and the
+            // workspaces sync go through a page.
+            let origin = c.serverOrigin
+            guard controllers.contains(where: { $0 !== c && live($0) && $0.serverOrigin == origin }) else { continue }
+            let mb = mbOf[pid] ?? 0
+            let target = c.savedURL().flatMap { URL(string: $0) } ?? url
+            if c.pageLabel.isEmpty { c.pageLabel = c.pageTitle }
+            c.lastServerURL = target
+            c.deferredURL = target
+            c.discarded = true
+            c.discardedAt = now
+            let kill = NSSelectorFromString("_killWebContentProcessAndResetState")
+            if c.webView.responds(to: kill) { c.memoryKillPending = true; c.webView.perform(kill) }
+            c.webView.load(URLRequest(url: URL(string: "about:blank")!))
+            total -= mb
+            n += 1
+            dlog("verdict=tab_discarded mb=\(mb) hidden_s=\(Int(now.timeIntervalSince(c.lastShown))) web_mb_total=\(total + mb) budget_mb=\(budget) view=\(c.viewHash)")
+        }
+        if n > 0 {
+            dlog("verdict=tabs_discarded n=\(n) candidates=\(candidates.count) web_mb_after=\(total) budget_mb=\(budget)")
+            beaconFrom(controllers.first { live($0) } ?? controllers[0],
+                       ["kind": "desktop-tabs-discarded", "verdict": "tabs_discarded", "measured": true, "n_considered": candidates.count,
+                        "discarded": n, "web_mb_after": total, "budget_mb": budget])
+        }
+    }
+
+    /// Load every discarded page that is on screen now.
+    func wakeShownDiscarded() {
+        for c in controllers where c.discarded && isShown(c) { c.loadDeferred("shown") }
     }
 
     /// Whether the person is working in this page now: its window is the key
@@ -1756,37 +1958,43 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNotifi
         openWindow(url: url(withHash: "#view=files"), frame: nil)
     }
 
-    // ── Menu bar readout (scripts/amux-menubar.swift) ──
+    // ── The amux icon in the menu bar (amux-statusmenu.swift) ──
+    /// Shown with or without a server: with none, it offers Connect to Server.
     func startMenuBarItem() {
         menuBar?.stop()
         menuBar = nil
-        guard config.menuBar ?? true, let s = serverURL else { return }
-        // The standalone readout (make menubar) already owns a status item.
-        if standaloneMenuBarRunning() { return }
-        menuBar = MenuBarController(apiBase: normalized(s.absoluteString))
-        menuBar?.authToken = { [weak self] go in
-            guard let self = self else { go(nil); return }
-            DispatchQueue.main.async { self.withAPIToken(go) }
+        guard config.menuBar ?? true else { dlog("verdict=status_menu_off"); return }
+        menuBar = AppStatusMenu(app: self)
+        menuBar?.setNeeds(count: lastNeedsCount, items: lastNeedsItems)
+        pollComputers()
+    }
+
+    /// The next calendar events for the menu bar (amux-statusmenu.swift).
+    /// Every 5 minutes: the server reads Google live for each account. The
+    /// label beside the icon is recomputed on every needs poll in between.
+    var lastCalendarPoll = Date.distantPast
+    /// amux://test/status-menu set fake needs or events: the polls leave the
+    /// menu alone until then.
+    var testMenuPinnedUntil = Date.distantPast
+    var testMenuPinned: Bool { Date() < testMenuPinnedUntil }
+    func pollCalendar(force: Bool = false) {
+        guard let mb = menuBar else { return }
+        mb.applyTitle()
+        guard !testMenuPinned else { return }
+        guard force || Date().timeIntervalSince(lastCalendarPoll) >= 300 else { return }
+        lastCalendarPoll = Date()
+        api("/api/cal-events/upcoming?hours=36&limit=12") { [weak self] obj in
+            let d = obj as? [String: Any]
+            self?.menuBar?.setCalendar(d)
+            dlog("verdict=status_menu_calendar_polled events=\(((d?["events"] as? [Any]) ?? []).count) ok=\(d == nil ? 0 : 1)")
         }
     }
 
-    func standaloneMenuBarRunning() -> Bool {
-        let p = Process()
-        p.executableURL = URL(fileURLWithPath: "/usr/bin/pgrep")
-        p.arguments = ["-x", "amux-menubar"]
-        p.standardOutput = FileHandle.nullDevice
-        p.standardError = FileHandle.nullDevice
-        do { try p.run() } catch { return false }
-        p.waitUntilExit()
-        return p.terminationStatus == 0
+    func pollComputers() {
+        guard menuBar != nil else { return }
+        api("/api/computer/status") { [weak self] obj in self?.menuBar?.setComputers(obj as? [String: Any]) }
     }
 
-    @objc func toggleMenuBarItem(_ sender: NSMenuItem) {
-        config = loadConfig()
-        config.menuBar = !(config.menuBar ?? true)
-        saveConfig(config)
-        startMenuBarItem()
-    }
 
     // ── Needs you: Dock badge and notifications ──
     /// Notifications need a real .app bundle: UNUserNotificationCenter throws
@@ -1809,13 +2017,21 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNotifi
     func pollNeedsInput() {
         api("/api/needs-input") { [weak self] obj in
             guard let self = self else { return }
+            self.pollComputers()
+            self.pollCalendar()
             guard let d = obj as? [String: Any] else {
                 NSApp.dockTile.badgeLabel = nil
+                // Forget them too: a menu bar item made later must not show workers from before the outage.
+                self.lastNeedsCount = 0
+                self.lastNeedsItems = []
+                self.menuBar?.setNeeds(count: 0, items: [])
                 return
             }
             self.lastNeedsCount = (d["count"] as? Int) ?? 0
             self.applyBadge()
             let items = (d["items"] as? [[String: Any]]) ?? []
+            self.lastNeedsItems = items
+            if !self.testMenuPinned { self.menuBar?.setNeeds(count: self.lastNeedsCount, items: items) }
             let keys = Set(items.compactMap { $0["key"] as? String })
             // The first poll only learns what is already waiting.
             if let before = self.needsKeys, self.config.notifications ?? true {
@@ -1920,13 +2136,22 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNotifi
         let f = fragment.hasPrefix("#") ? String(fragment.dropFirst()) : fragment
         return String(f.split(separator: "&").first ?? "")
     }
+    /// The place a tab shows, by address: its page, or the page it will load
+    /// when shown. A tab unloaded to free memory (discardHiddenTabs) or
+    /// restored and not yet loaded sits on about:blank with its page in
+    /// deferredURL; reading only webView.url left it out, so ⌘K opened a
+    /// second copy of a worker whose tab was open (owner, 2026-12-08 18:13:
+    /// mixpeek-legal's tab, unloaded 35528s, read as palette_focus_none).
+    static func placeOf(_ c: DashboardWindowController) -> String {
+        placeKey((c.deferredURL ?? c.webView.url)?.fragment ?? "")
+    }
     /// The places ("peek=<worker>", "view=<tab>") every tab and pane other
     /// than `asker` shows, once each.
     func openPlaces(except asker: DashboardWindowController) -> [String] {
         var seen = Set<String>()
         return controllers.compactMap { c -> String? in
             guard c !== asker else { return nil }
-            let k = AppDelegate.placeKey(c.webView.url?.fragment ?? "")
+            let k = AppDelegate.placeOf(c)
             guard k.hasPrefix("peek=") || k.hasPrefix("view="), seen.insert(k).inserted else { return nil }
             return k
         }
@@ -1937,7 +2162,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNotifi
     func focusOpenPage(hash: String, asker: DashboardWindowController) -> Bool {
         let want = AppDelegate.placeKey(hash)
         guard want.hasPrefix("peek=") || want.hasPrefix("view=") else { return false }
-        guard let c = controllers.first(where: { $0 !== asker && AppDelegate.placeKey($0.webView.url?.fragment ?? "") == want }) else {
+        guard let c = controllers.first(where: { $0 !== asker && AppDelegate.placeOf($0) == want }) else {
             dlog("verdict=palette_focus_none place=\(want)")
             return false
         }
@@ -1951,7 +2176,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNotifi
             w.tabGroup?.selectedWindow = w
             w.makeKeyAndOrderFront(nil)
         }
-        dlog("verdict=palette_focus_existing place=\(want) pane=\(c.paneHost != nil ? 1 : 0)")
+        dlog("verdict=palette_focus_existing place=\(want) pane=\(c.paneHost != nil ? 1 : 0) unloaded=\(c.deferredURL != nil ? 1 : 0)")
         return true
     }
 
@@ -1988,9 +2213,6 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNotifi
         }
     }
 
-    @objc func toggleNotifications(_ sender: NSMenuItem) {
-        setNotifications(!(loadConfig().notifications ?? true), source: "menu")
-    }
 
     /// The one switch for this Mac's notifications (needs-you and Messages).
     /// The menu, the app's Settings and any dashboard page set it; every page
@@ -2000,12 +2222,13 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNotifi
         config.notifications = on
         saveConfig(config)
         dlog("verdict=notifications_set on=\(on ? 1 : 0) source=\(source) pages=\(controllers.count)")
-        for c in controllers { tellNotifications(c) }
+        for c in controllers { tellNotifications(c.webView) }
+        if let w = settings?.webView { tellNotifications(w) }
     }
 
-    func tellNotifications(_ c: DashboardWindowController) {
+    func tellNotifications(_ w: WKWebView) {
         let on = (config.notifications ?? true) ? "true" : "false"
-        c.webView.evaluateJavaScript("typeof _notifDesktopState === 'function' && _notifDesktopState(\(on))", completionHandler: nil)
+        w.evaluateJavaScript("typeof _notifDesktopState === 'function' && _notifDesktopState(\(on))", completionHandler: nil)
     }
 
     // ── Menu actions ──
@@ -2064,13 +2287,19 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNotifi
     // With View > Zoom All Windows on, every other window, tab and pane takes
     // the new level too (Ethan, 2026-10-28). The page's own zoom controls
     // report theirs through amuxZoom (app.js _zoomShare).
+    //
+    // Actual Size resets every window and tab whatever that switch says; with it
+    // off, Zoom In and Zoom Out change only the tab you are in (Ethan, 2026-11-28:
+    // "zoom -> reset should do so for all windows/tabs. But I can optionally zoom
+    // in/out a particular tab/window").
     func zoom(_ fn: String, fallback: @escaping (WKWebView) -> Void) {
         guard let page = keyPage else { return }
         let wv = page.webView
+        let all = fn == "resetZoom"
         wv.evaluateJavaScript("typeof \(fn) === 'function' ? (\(fn)(), _zoomLevel) : 'none'") { [weak self] r, _ in
-            if let n = r as? NSNumber { self?.zoomOthers(from: page, level: n.intValue); return }
+            if let n = r as? NSNumber { self?.zoomOthers(from: page, level: n.intValue, all: all); return }
             fallback(wv)
-            self?.zoomOthers(from: page, level: Int((wv.pageZoom * 100).rounded()))
+            self?.zoomOthers(from: page, level: Int((wv.pageZoom * 100).rounded()), all: all)
         }
     }
 
@@ -2109,34 +2338,99 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNotifi
     }
 
     /// Puts every page but `src` at `level` percent: the dashboard's own zoom
-    /// where the page has it, pageZoom elsewhere (the connect page).
-    func zoomOthers(from src: DashboardWindowController, level: Int) {
-        guard zoomAllWindows else { return }
+    /// where the page has it, pageZoom elsewhere (the connect page). `all` (a reset)
+    /// reaches them with Zoom All Windows off too.
+    func zoomOthers(from src: DashboardWindowController, level: Int, all: Bool = false) {
+        guard zoomAllWindows || all else { return }
         let lv = min(300, max(25, level))
         let others = allPages.filter { $0 !== src }
-        var dashboard = 0, fallback = 0, pending = others.count
-        func done() {
-            pending -= 1
-            if pending == 0 { dlog("verdict=zoom_all level=\(lv) pages=\(others.count) dashboard=\(dashboard) page_zoom=\(fallback)") }
+        if others.isEmpty { dlog("verdict=zoom_all level=\(lv) pages=0 reset=\(all ? 1 : 0)"); return }
+        setZoom(others, level: lv) { dashboard, fallback, waiting in
+            dlog("verdict=zoom_all level=\(lv) pages=\(others.count) dashboard=\(dashboard) page_zoom=\(fallback) waiting=\(waiting) reset=\(all ? 1 : 0)")
         }
-        if others.isEmpty { dlog("verdict=zoom_all level=\(lv) pages=0"); return }
-        for p in others {
+    }
+
+    /// Puts each of `pages` at `lv` percent and reports how many took the
+    /// dashboard's zoom, how many pageZoom, and how many have no page yet. A
+    /// tab still waiting to load (or unloaded to free memory) is left alone: its
+    /// page reads the level from the shared web storage when it loads, and a
+    /// pageZoom set on its blank stand-in would zoom the dashboard twice.
+    func setZoom(_ pages: [DashboardWindowController], level lv: Int, done: @escaping (Int, Int, Int) -> Void) {
+        var dashboard = 0, fallback = 0, waiting = 0, pending = pages.count
+        func one() { pending -= 1; if pending == 0 { done(dashboard, fallback, waiting) } }
+        if pages.isEmpty { done(0, 0, 0); return }
+        for p in pages {
+            if p.deferredURL != nil || p.discarded { waiting += 1; one(); continue }
             p.webView.evaluateJavaScript("typeof _applyZoom === 'function' ? (_zoomLevel = \(lv), _applyZoom(), 'dashboard') : 'none'") { r, _ in
                 if (r as? String) == "dashboard" { dashboard += 1 } else { p.webView.pageZoom = CGFloat(lv) / 100; fallback += 1 }
-                done()
+                one()
             }
         }
     }
+
+    /// Every page in `w`'s window: each of its tabs and the panes inside them.
+    func windowPages(of w: NSWindow) -> [DashboardWindowController] {
+        var seen = Set<ObjectIdentifier>()
+        var out: [DashboardWindowController] = []
+        for tw in w.tabbedWindows ?? [w] {
+            for c in controllers where c.window === tw {
+                for p in pages(under: c) where seen.insert(ObjectIdentifier(p)).inserted { out.append(p) }
+            }
+        }
+        return out
+    }
+
+    /// A zoom from the Settings window (its + and −, or Reset; app.js _zoomShare).
+    /// Settings belongs to the amux window you were in, the one Arrange acts on:
+    /// every tab and pane of that window takes the level whatever View > Zoom All
+    /// Windows says (Ethan, 2026-12-09: "when I change zoom/reset it should change
+    /// it for all tabs for that window"). Other windows follow as a zoom from a
+    /// tab does: Reset always, + and − with Zoom All Windows on.
+    func zoomFromSettings(level: Int, reset: Bool) {
+        let lv = min(300, max(25, level))
+        guard let w = arrangeTarget else {
+            dlog("verdict=settings_zoom_window level=\(lv) reset=\(reset ? 1 : 0) measured=0 n_considered=0 why_unmeasured=no_amux_window")
+            return
+        }
+        let mine = windowPages(of: w)
+        let tabs = (w.tabbedWindows ?? [w]).count
+        let wide = zoomAllWindows || reset
+        setZoom(mine, level: lv) { dashboard, fallback, waiting in
+            dlog("verdict=settings_zoom_window level=\(lv) reset=\(reset ? 1 : 0) measured=1 n_considered=\(mine.count) tabs=\(tabs) reached=\(dashboard + fallback) dashboard=\(dashboard) page_zoom=\(fallback) waiting=\(waiting) other_windows=\(wide ? 1 : 0)")
+        }
+        guard wide else { return }
+        let ids = Set(mine.map { ObjectIdentifier($0) })
+        let others = allPages.filter { !ids.contains(ObjectIdentifier($0)) }
+        setZoom(others, level: lv) { dashboard, fallback, waiting in
+            dlog("verdict=zoom_all level=\(lv) pages=\(others.count) dashboard=\(dashboard) page_zoom=\(fallback) waiting=\(waiting) reset=\(reset ? 1 : 0) source=settings")
+        }
+    }
+
+    /// The level of the tab shown in the window Settings belongs to, so the
+    /// Settings window's + and − start from what that window shows.
+    func settingsZoomSync(_ settingsPage: WKWebView) {
+        guard let w = arrangeTarget, let c = controllers.first(where: { $0.window === w }) else {
+            dlog("verdict=settings_zoom_synced measured=0 why_unmeasured=no_amux_window")
+            return
+        }
+        c.webView.evaluateJavaScript("typeof _zoomLevel === 'number' ? _zoomLevel : 0") { r, _ in
+            let n = (r as? NSNumber)?.intValue ?? 0
+            guard n > 0 else { dlog("verdict=settings_zoom_synced measured=0 why_unmeasured=window_page_has_no_zoom"); return }
+            settingsPage.evaluateJavaScript("typeof _applyZoom !== 'function' ? -1 : _zoomLevel === \(n) ? 0 : (_zoomLevel = \(n), _applyZoom(), 1)") { r, _ in
+                // -1 or nothing: the page is still loading; didFinish syncs it again.
+                let ch = (r as? NSNumber)?.intValue ?? -1
+                if ch < 0 { dlog("verdict=settings_zoom_synced measured=0 why_unmeasured=settings_page_not_ready level=\(n)"); return }
+                dlog("verdict=settings_zoom_synced measured=1 level=\(n) changed=\(ch) view=\(c.viewHash)")
+            }
+        }
+    }
+
     @objc func zoomIn(_ sender: Any?) { zoom("zoomIn") { $0.pageZoom = min(3, $0.pageZoom + 0.1) } }
     @objc func zoomOut(_ sender: Any?) { zoom("zoomOut") { $0.pageZoom = max(0.5, $0.pageZoom - 0.1) } }
     @objc func zoomReset(_ sender: Any?) { zoom("resetZoom") { $0.pageZoom = 1 } }
 
     func validateMenuItem(_ item: NSMenuItem) -> Bool {
-        if item.action == #selector(toggleMenuBarItem(_:)) { item.state = (config.menuBar ?? true) ? .on : .off }
-        if item.action == #selector(toggleNotifications(_:)) { item.state = (config.notifications ?? true) ? .on : .off }
-        if item.action == #selector(toggleDockBadge(_:)) { item.state = (config.dockBadge ?? true) ? .on : .off }
         if item.action == #selector(toggleSnap(_:)) { item.state = snapEnabled ? .on : .off }
-        if item.action == #selector(toggleZoomAllWindows(_:)) { item.state = zoomAllWindows ? .on : .off }
         // Window > Panes acts on a window split into panes; elsewhere its keys
         // (⌘1-9 among them) go on to the page.
         let paneActions: [Selector] = [#selector(paneCloseTab(_:)), #selector(paneZoom(_:)), #selector(paneNextTab(_:)),
@@ -2155,10 +2449,6 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNotifi
         let m = NSMenu()
         m.addItem(withTitle: "New Window", action: #selector(newWindow(_:)), keyEquivalent: "").target = self
         m.addItem(withTitle: "New Tab", action: #selector(newTabAction(_:)), keyEquivalent: "").target = self
-        let badge = NSMenuItem(title: "Show Count on Dock Icon", action: #selector(toggleDockBadge(_:)), keyEquivalent: "")
-        badge.target = self
-        badge.state = (config.dockBadge ?? true) ? .on : .off
-        m.addItem(badge)
         let p = NSMenuItem(title: "Pins", action: nil, keyEquivalent: "")
         let copy = NSMenu(title: "Pins")
         for it in pinsMenu.items { copy.addItem(it.copy() as! NSMenuItem) }
@@ -2222,11 +2512,9 @@ func buildMenuBar(_ d: AppDelegate) {
     add(appMenu, "About amux", #selector(NSApplication.orderFrontStandardAboutPanel(_:)), "")
     appMenu.addItem(.separator())
     add(appMenu, "Check for Updates…", #selector(AppDelegate.checkForUpdates(_:)), "", target: d)
+    // Every setting is in Settings (its This Mac tab for this app's own), so
+    // the menus carry no second copy of a switch (owner, 2026-11-25).
     add(appMenu, "Settings…", #selector(AppDelegate.showSettings(_:)), ",", target: d)
-    appMenu.addItem(.separator())
-    add(appMenu, "Show in Menu Bar", #selector(AppDelegate.toggleMenuBarItem(_:)), "", target: d)
-    add(appMenu, "Notify When amux Needs You", #selector(AppDelegate.toggleNotifications(_:)), "", target: d)
-    add(appMenu, "Show Count on Dock Icon", #selector(AppDelegate.toggleDockBadge(_:)), "", target: d)
     appMenu.addItem(.separator())
     add(appMenu, "Hide amux", #selector(NSApplication.hide(_:)), "h")
     add(appMenu, "Hide Others", #selector(NSApplication.hideOtherApplications(_:)), "h", [.command, .option])
@@ -2291,7 +2579,6 @@ func buildMenuBar(_ d: AppDelegate) {
     add(view, "Zoom In", #selector(AppDelegate.zoomIn(_:)), "+", target: d)
     add(view, "Zoom Out", #selector(AppDelegate.zoomOut(_:)), "-", target: d)
     add(view, "Actual Size", #selector(AppDelegate.zoomReset(_:)), "0", target: d)
-    add(view, "Zoom All Windows", #selector(AppDelegate.toggleZoomAllWindows(_:)), "", target: d)
     view.addItem(.separator())
     add(view, "Show Tab Bar", #selector(NSWindow.toggleTabBar(_:)), "t", [.command, .shift])
     add(view, "Show All Tabs", #selector(NSWindow.toggleTabOverview(_:)), "\\", [.command, .shift])

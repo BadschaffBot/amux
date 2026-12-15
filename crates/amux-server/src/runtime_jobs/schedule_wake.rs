@@ -31,9 +31,14 @@
 //!
 //! A tmux schedule may carry `when_check`, a shell command run before each
 //! SCHEDULED fire (Claude Code's "wake me when X finishes"). Exit 0 delivers
-//! the prompt. Anything else, or no exit within [`WHEN_TIMEOUT_S`], skips the
-//! fire: the run row reads `skipped` with a [`WHEN_PREFIX`] note, the failure
-//! router treats it as neutral, and the fire gives its `max_runs` count back.
+//! the prompt. Exit 1 is "not yet": the fire is skipped, the run row reads
+//! `skipped` with a [`WHEN_PREFIX`] note, and the fire gives its `max_runs`
+//! count back. Any other exit, no exit within [`WHEN_TIMEOUT_S`], or a check
+//! that could not run is a BROKEN check ([`WHEN_BROKEN_PREFIX`]): the fire is
+//! skipped the same way, and the failure router counts it, so after
+//! `schedule_failure::WHEN_BROKEN_AFTER` in a row the owner hears about it
+//! like any failing schedule (p90's SCHED-2794 sat blind 18.5 hours on a check
+//! that crashed every run and read as "not yet").
 //! With `when_once` (the default) the schedule disables itself after the
 //! first fire whose check passed and that delivered or queued. A manual Run
 //! now does not run the check: the human asked, as with the goal gate.
@@ -47,6 +52,10 @@ use super::scheduler::DurableSchedule;
 pub const GATE_PREFIX: &str = "goal wake gate:";
 /// The refusal prefix of a fire skipped because its wake condition failed.
 pub const WHEN_PREFIX: &str = "wake condition:";
+/// The refusal prefix of a fire skipped because its check broke: an exit
+/// other than 0 or 1, a timeout, or no exit at all. It starts with
+/// [`WHEN_PREFIX`], so the fire is skipped like any other.
+pub const WHEN_BROKEN_PREFIX: &str = "wake condition: the check broke:";
 /// Seconds a wake condition may run before the fire is skipped.
 pub const WHEN_TIMEOUT_S: u64 = 60;
 
@@ -61,26 +70,60 @@ pub fn when_check_of(sched: &DurableSchedule) -> Option<String> {
 }
 
 /// Run the wake condition as the schedule's owner (AMUX_SESSION and a worker
-/// run token, the shell-run environment). `Ok(())` = deliver; `Err(reason)`
-/// carries [`WHEN_PREFIX`] and how the check ended.
-pub async fn when_gate(sched: &DurableSchedule, check: &str) -> Result<(), String> {
+/// run token, the shell-run environment). `Ok(output)` = deliver, with the
+/// check's output tail; `Err(reason)` carries [`WHEN_PREFIX`] and how the
+/// check ended.
+pub async fn when_gate(sched: &DurableSchedule, check: &str) -> Result<String, String> {
     let owner = sched.str_field("session").trim().to_string();
     let r = super::schedule_check::run_bounded(check, &owner, WHEN_TIMEOUT_S, true).await;
     if r.exit_code == Some(0) && !r.timed_out {
         tracing::info!(target: "amux::schedule_wake", schedule = %sched.id(), session = %owner,
             verdict = "schedule_when_met", exit_code = 0, measured = true, n_considered = 1,
             "wake condition passed; delivering the scheduled prompt");
-        return Ok(());
+        return Ok(r.tail);
     }
     let reason = when_reason(check, r.exit_code, r.timed_out, &r.tail);
-    tracing::info!(target: "amux::schedule_wake", schedule = %sched.id(), session = %owner,
-        verdict = "schedule_when_skipped", exit_code = ?r.exit_code, timed_out = r.timed_out,
-        measured = true, n_considered = 1, "{reason}");
+    if check_broke(r.exit_code, r.timed_out) {
+        tracing::warn!(target: "amux::schedule_wake", schedule = %sched.id(), session = %owner,
+            verdict = "schedule_when_check_broken", exit_code = ?r.exit_code, timed_out = r.timed_out,
+            measured = true, n_considered = 1, "{reason}");
+    } else {
+        tracing::info!(target: "amux::schedule_wake", schedule = %sched.id(), session = %owner,
+            verdict = "schedule_when_skipped", exit_code = ?r.exit_code, timed_out = r.timed_out,
+            measured = true, n_considered = 1, "{reason}");
+    }
     Err(reason)
+}
+
+/// Did the check fail to answer? Exit 0 is "go" and exit 1 "not yet";
+/// anything else is the check itself going wrong.
+pub fn check_broke(exit_code: Option<i32>, timed_out: bool) -> bool {
+    timed_out || !matches!(exit_code, Some(0 | 1))
+}
+
+/// The key a fire carries the passing check's output under, on its own copy
+/// of the schedule row (never stored).
+pub const WHEN_OUTPUT_KEY: &str = "_when_output";
+
+/// The prompt as delivered: the brief, then what the wake condition printed,
+/// redacted, so the woken worker reads why it was woken without running the
+/// check again (p90 saved the output by hand in a when.sh wrapper).
+pub fn with_when_output(text: &str, sched: &DurableSchedule) -> String {
+    let out = sched.str_field(WHEN_OUTPUT_KEY).trim();
+    if out.is_empty() {
+        return text.to_string();
+    }
+    let (clean, masked) = crate::api::session_verbs::redact_secrets_counted(out);
+    if masked > 0 {
+        tracing::info!(target: "amux::schedule_wake", schedule = %sched.id(), masked, measured = true, n_considered = 1,
+            verdict = "schedule_when_output_redacted", "secrets in the wake condition's output were masked before delivery");
+    }
+    format!("{text}\n\n[wake condition output]\n{clean}")
 }
 
 /// The skip reason, pure.
 pub fn when_reason(check: &str, exit_code: Option<i32>, timed_out: bool, tail: &str) -> String {
+    let prefix = if check_broke(exit_code, timed_out) { WHEN_BROKEN_PREFIX } else { WHEN_PREFIX };
     let how = match (timed_out, exit_code) {
         (true, _) => format!("timed out after {WHEN_TIMEOUT_S}s"),
         (false, Some(c)) => format!("exited {c}"),
@@ -89,14 +132,18 @@ pub fn when_reason(check: &str, exit_code: Option<i32>, timed_out: bool, tail: &
     let short: String = check.chars().take(120).collect();
     let last = tail.lines().rev().find(|l| !l.trim().is_empty()).map(|l| l.chars().take(160).collect::<String>());
     match last {
-        Some(l) => format!("{WHEN_PREFIX} `{short}` {how} ({l}); fire skipped"),
-        None => format!("{WHEN_PREFIX} `{short}` {how}; fire skipped"),
+        Some(l) => format!("{prefix} `{short}` {how} ({l}); fire skipped"),
+        None => format!("{prefix} `{short}` {how}; fire skipped"),
     }
 }
 
 /// Does this schedule exist to keep a worker going on its `/goal`?
 pub fn is_goal_continuation(title: &str, command: &str) -> bool {
-    let t = format!("{title}\n{command}").to_ascii_lowercase();
+    // The title and the brief's opening only (2026-12-02: SCHED-2533, a one-off
+    // build brief ABOUT a /goal loop, said "/goal" and "continues" deep in its
+    // text and was refused as a goal wake, so the build it asked for never ran).
+    let opening: String = command.chars().take(200).collect();
+    let t = format!("{title}\n{opening}").to_ascii_lowercase();
     t.contains("/goal") && ["keep going", "keep working", "continue", "keep pushing"].iter().any(|w| t.contains(w))
 }
 
@@ -137,7 +184,11 @@ pub fn gate_reason(
 
 /// Live gate for one fire. `None` = deliver.
 pub async fn goal_gate(state: &crate::api::AppState, sched: &DurableSchedule, source: &str) -> Option<String> {
-    if source.starts_with("manual:") || !is_goal_continuation(sched.str_field("title"), sched.str_field("command")) {
+    // A one-off fire is a task, never "keep going": continuations recur.
+    if source.starts_with("manual:")
+        || sched.str_field("sched_type") == "once"
+        || !is_goal_continuation(sched.str_field("title"), sched.str_field("command"))
+    {
         return None;
     }
     let name = sched.str_field("session").to_string();
@@ -265,6 +316,23 @@ pub fn briefs_dir() -> PathBuf {
 mod tests {
     use super::*;
 
+    /// p90, 2026-11-25: the woken worker had to rerun the check (or a when.sh
+    /// wrapper saved it) to learn why it was woken. The output rides after the
+    /// brief, with secrets masked; a check that printed nothing adds nothing.
+    #[test]
+    fn a_passing_checks_output_follows_the_prompt_redacted() {
+        let mut m = serde_json::Map::new();
+        m.insert("id".into(), serde_json::Value::from("SCHED-9"));
+        let mut s = DurableSchedule::from_map(m);
+        assert_eq!(with_when_output("look", &s), "look");
+        // Assembled at run time so the fixture is not a key-shaped literal.
+        let fake = format!("{}-{}-{}", "sk", "ant", "api03-abcdefghijklmnopqrstuvwxyz0123456789");
+        s.set(WHEN_OUTPUT_KEY, serde_json::Value::from(format!("pod p-1 OOMKilled\nANTHROPIC_API_KEY={fake}")));
+        let t = with_when_output("look", &s);
+        assert!(t.starts_with("look\n\n[wake condition output]\npod p-1 OOMKilled"), "{t}");
+        assert!(!t.contains("abcdefghijklmnopqrstuvwxyz0123456789"), "{t}");
+    }
+
     #[test]
     fn the_sched_656_shape_is_a_goal_continuation_and_a_sweep_is_not() {
         assert!(is_goal_continuation(
@@ -273,6 +341,9 @@ mod tests {
         ));
         assert!(!is_goal_continuation("GS-12 BOTTLENECK SWEEP", "find the slowest row and fix it"));
         assert!(!is_goal_continuation("daily digest", "summarise /goal progress for Ethan"));
+        // SCHED-2533's shape: a build brief about a /goal loop, "continues" far in.
+        let brief = format!("For mixpeek-meta-worker (12-02 ask): Claude Code's own evaluator looped mongo-migrate. {} The /goal keeper sent only 4 continues.", "x ".repeat(120));
+        assert!(!is_goal_continuation("goal loop backoff", &brief), "words deep in a brief do not make a goal wake");
     }
 
     #[test]

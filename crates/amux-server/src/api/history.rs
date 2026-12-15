@@ -344,11 +344,40 @@ async fn message_reply(
     axum::extract::Path(id): axum::extract::Path<String>,
 ) -> Response {
     const DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
-    let raw = id.trim().trim_start_matches("MSG-").trim_start_matches("msg-").trim();
+    // A steer answers with its queue id (`steer-<ulid>`), and a caller holding
+    // only that asked here and got a 400 (Muse, 2026-12-09, AF-1719). The
+    // queue id names the Messages row it was linked to (cmd_history.queue_id),
+    // so resolve it; until a row carries it, say so rather than refuse.
+    let trimmed = id.trim();
+    let resolved: Option<String> = if trimmed.starts_with("steer-") {
+        let (store, qid) = (state.store.clone(), trimmed.to_string());
+        let row = crate::db::interactions::spawn_blocking(move || -> anyhow::Result<Option<(i64, String)>> {
+            use rusqlite::OptionalExtension;
+            let conn = store.read()?;
+            Ok(conn
+                .query_row("SELECT id, session FROM cmd_history WHERE queue_id=?1 ORDER BY id LIMIT 1", [&qid], |r| Ok((r.get(0)?, r.get(1)?)))
+                .optional()?)
+        })
+        .await;
+        match row {
+            Ok(Ok(Some((rid, _)))) => Some(rid.to_string()),
+            Ok(Ok(None)) => {
+                tracing::info!(queue_id = %trimmed, measured = false, n_considered = 0, verdict = "message_reply_steer_unrecorded",
+                    "message reply: a steer id with no linked Messages row");
+                return Json(json!({ "id": trimmed, "found": false, "pending": true, "measured": false, "n_considered": 0,
+                    "why_unmeasured": format!("no Messages row carries queue id {trimmed} yet; a steer is recorded when it is accepted, so this id was refused, cleared, or predates that") })).into_response();
+            }
+            Ok(Err(e)) => return err(StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": e.to_string() })),
+            Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, json!({ "error": e.to_string() })),
+        }
+    } else {
+        None
+    };
+    let raw = resolved.as_deref().unwrap_or(trimmed).trim_start_matches("MSG-").trim_start_matches("msg-").trim();
     let Ok(nid) = raw.parse::<i64>() else {
         return err(
             StatusCode::BAD_REQUEST,
-            json!({ "error": format!("'{id}' is not a message id — expected MSG-<number> or a number") }),
+            json!({ "error": format!("'{id}' is not a message id — expected MSG-<number>, a number, or a steer-<id>") }),
         );
     };
     let store = state.store.clone();
@@ -411,9 +440,10 @@ async fn message_reply(
 ///
 /// Ethan 2026-08-13: "msg api isn't obvious to workers" — a worker told to look
 /// at MSG-28003 had NO endpoint to fetch it. The `MSG-<n>` id it sees is a
-/// `cmd_history` ROW id with a display prefix, but `/api/messages/{id}` is a
-/// DIFFERENT table (`_amux_messages`, ULID ids), so the obvious guess 404s. This
-/// is the lookup that matches what the id actually is.
+/// `cmd_history` ROW id with a display prefix, and this is the lookup that
+/// matches what the id actually is. (`/api/messages/{id}` read a different
+/// table with ULID ids; both were removed by the primitive integrity audit,
+/// 2026-11-26.)
 async fn get_history_item(
     State(state): State<AppState>,
     axum::extract::Path(id): axum::extract::Path<String>,
@@ -605,8 +635,9 @@ fn ev(id: &str, mutation: MutationKind) -> PendingEvent {
 
 // ---- kind derivation (_MSG_KINDS / _msg_kind / _msg_is_queued) -------------
 
-const MSG_KINDS: [&str; 7] = [
+const MSG_KINDS: [&str; 8] = [
     "human",
+    "mcp",
     "chat",
     "session",
     "schedule",
@@ -689,6 +720,10 @@ pub(crate) fn msg_kind(mtype: &str) -> &'static str {
         // until 2026-10-14 (Ethan: "make sure chat messages are captured and
         // searchable in messages and they're classified as chat").
         "chat" => "chat",
+        // An MCP client (Muse, ChatGPT, an IDE) driving amux with the owner's
+        // credential (mcp_lineage.rs). Its own kind, never `human`: the owner
+        // did not type it (Ethan, 2026-12-09).
+        "mcp" => "mcp",
         // Machine-authored. `pickup` is board-drive's auto-pickup prompt.
         _ if AMUX_TYPES.contains(&t.as_str()) => "amux",
         _ if UNSTAMPED_TYPES.contains(&t.as_str()) => "unstamped",
@@ -726,6 +761,8 @@ pub(crate) fn sender_sql() -> String {
              WHEN COALESCE(type,'') IN ({amux}) THEN 'harness' \
              ELSE 'unknown' END \
            WHEN origin LIKE 'member:%' THEN substr(origin, 8) \
+           WHEN COALESCE(type,'')='mcp' AND origin LIKE 'mcp:%' THEN substr(origin, 5) || ' via MCP' \
+           WHEN COALESCE(type,'')='mcp' AND origin LIKE 'converse:%' THEN 'owner via Converse (' || substr(origin, 10) || ')' \
            WHEN COALESCE(type,'')='chat' AND origin='chat-companion' THEN 'owner' \
            WHEN COALESCE(type,'')='schedule' AND origin LIKE '[SCHED-%]%' AND instr(origin, ']')>2 \
              THEN substr(origin, 2, instr(origin, ']')-2) \
@@ -789,7 +826,7 @@ fn kind_predicate(raw: Option<&str>, params: &mut Vec<rusqlite::types::Value>) -
                     .iter()
                     .chain(AMUX_TYPES.iter())
                     .chain(UNSTAMPED_TYPES.iter())
-                    .chain(["session", "schedule", "chat"].iter())
+                    .chain(["session", "schedule", "chat", "mcp"].iter())
                     .copied()
                     .collect();
                 ors.push(format!("NOT {}", inlist(&known, params)));
@@ -1587,6 +1624,8 @@ async fn append_history(State(state): State<AppState>, Json(body): Json<Value>) 
         .chars()
         .take(80)
         .collect();
+    // Pushed by an MCP client through this server's hop: its row, not the owner's.
+    let (htype, origin) = super::mcp_lineage::history_stamp(&htype, origin);
     let (text, hits) = redact_secrets(&text);
     if hits > 0 {
         tracing::info!(
@@ -2995,6 +3034,62 @@ mod tests {
             total_for(app.clone(), "/api/history?sessions=1").await,
             None
         );
+    }
+
+    /// MCP lineage (Ethan, 2026-12-09: "make sure these services have lineage
+    /// so that they appear correctly in messages ... rather than assuming
+    /// they're all human"). A row the MCP server's hop pushed, and a send its
+    /// call delivered, are the client's own kind with its name; a plain request
+    /// that forges the via header is still the owner's. The hop headers come
+    /// from `hop_headers`, the function discover.rs's loopback call uses, so
+    /// dropping the via there turns the first assertion back to `human`.
+    #[tokio::test]
+    async fn an_mcp_clients_message_is_its_own_kind_and_a_forged_via_is_not() {
+        use crate::api::mcp_lineage;
+        let (router, state, _dir) = app_with_state();
+        let app = router.layer(axum::middleware::from_fn(mcp_lineage::layer));
+        let sid = mcp_lineage::register(&json!({"clientInfo": {"name": "lineage-test", "version": "1"}}), &axum::http::HeaderMap::new());
+        let mut caller = axum::http::HeaderMap::new();
+        caller.insert(mcp_lineage::SESSION_HEADER, sid.parse().unwrap());
+        let push = |hdrs: Vec<(String, String)>, text: &'static str| {
+            let app = app.clone();
+            async move {
+                let mut b = Request::builder().method("POST").uri("/api/history").header("content-type", "application/json");
+                for (k, v) in hdrs {
+                    b = b.header(k, v);
+                }
+                let res = app.oneshot(b.body(Body::from(json!({"text": text, "session": "w"}).to_string())).unwrap()).await.unwrap();
+                assert_eq!(res.status(), StatusCode::OK);
+            }
+        };
+        push(mcp_lineage::hop_headers(&caller), "through the mcp hop").await;
+        push(vec![(mcp_lineage::VIA_HEADER.into(), "mcp:Muse".into())], "forged via").await;
+        push(vec![], "plain owner").await;
+        // The send recorder itself, run as the hop's request runs it.
+        let row = mcp_lineage::scoped("lineage-test".into(), crate::api::session_verbs::cmd_hist_record_with_id(
+            &state, "w", "sent by the client", "user", "", true, crate::api::session_verbs::DeliveryMeta::direct(),
+        )).await;
+        assert!(row > 0);
+
+        let (_, rows) = send(&app, "GET", "/api/history?session=w", None).await;
+        let by = |t: &str| rows.as_array().unwrap().iter().find(|r| r["text"] == json!(t)).cloned().unwrap_or(Value::Null);
+        for t in ["through the mcp hop", "sent by the client"] {
+            let r = by(t);
+            assert_eq!((r["kind"].as_str(), r["origin"].as_str()), (Some("mcp"), Some("mcp:lineage-test")), "{t}: {r}");
+            assert_eq!(r["sender"], json!("lineage-test via MCP"), "{t}: {r}");
+            assert_eq!(r["author_name"], json!("lineage-test via MCP"), "{t}: {r}");
+        }
+        for t in ["forged via", "plain owner"] {
+            assert_eq!(by(t)["kind"], json!("human"), "{t}: a forged via is the owner's, as before");
+        }
+        let (_, counts) = send(&app, "GET", "/api/history?counts=1&session=w", None).await;
+        assert_eq!((counts["human"].as_i64(), counts["mcp"].as_i64(), counts["all"].as_i64()), (Some(2), Some(2), Some(4)), "{counts}");
+        let (_, only) = send(&app, "GET", "/api/history?kind=mcp&session=w", None).await;
+        assert_eq!(only.as_array().unwrap().len(), 2, "{only}");
+        let (_, humans) = send(&app, "GET", "/api/history?kind=human&session=w", None).await;
+        assert_eq!(humans.as_array().unwrap().len(), 2, "{humans}");
+        let (_, unknown) = send(&app, "GET", "/api/history?kind=unknown&session=w", None).await;
+        assert_eq!(unknown.as_array().unwrap().len(), 0, "mcp is a known kind: {unknown}");
     }
 
     #[tokio::test]

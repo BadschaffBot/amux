@@ -8845,6 +8845,84 @@ async fn review_and_done_are_refused_with_every_unmet_check_listed_together() {
     assert_eq!(v["status"], json!("review"), "{v}");
 }
 
+// ---- AF-1686 (GitHub #510): archived children release their epic ----------
+
+/// An epic whose remaining children were archived as obsolete closes on `done`
+/// without a hand edit of its dependencies. The children are linked both ways
+/// the planner links them (`epic` and the root's `depends_on`). A claim on a
+/// card whose input was archived still waits, and its refusal names the write
+/// that drops the dependency.
+#[tokio::test]
+async fn an_epic_whose_open_children_are_archived_closes_on_done() {
+    let (app, _dir) = app();
+    let epic = create(
+        &app,
+        json!({ "title": "weekly brief", "session": "lane-510", "type": "epic",
+        "desc": "artifact: crates/amux-server/src/api/board.rs" }),
+    )
+    .await;
+    let epic_id = epic["id"].as_str().unwrap().to_string();
+    let mut kids = Vec::new();
+    for title in ["invented undo fix", "invented history fix"] {
+        let v = create(
+            &app,
+            json!({ "title": title, "session": "lane-510", "type": "code", "status": "backlog" }),
+        )
+        .await;
+        let id = v["id"].as_str().unwrap().to_string();
+        let (st, _, v) = send_with(&app, "PATCH", &format!("/api/board/{id}"),
+            Some(json!({ "epic": epic_id })), &[("X-Amux-Session", "lane-510")]).await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+        kids.push(id);
+    }
+    // The planner's root is claimed before its required outcomes exist.
+    move_as(&app, &epic_id, "doing", "lane-510").await;
+    let (st, _, v) = send_with(&app, "PATCH", &format!("/api/board/{epic_id}"),
+        Some(json!({ "depends_on": kids })), &[("X-Amux-Session", "lane-510")]).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+
+    // Control: while the children are live, done is refused on them.
+    let done = json!({ "status": "done", "evidence": EV,
+        "gate_checked": ["Outcome recorded in the item (what happened, and why it is closed)"] });
+    let (st, _, v) = send_with(&app, "PATCH", &format!("/api/board/{epic_id}"),
+        Some(done.clone()), &[("X-Amux-Session", "lane-510")]).await;
+    assert_eq!(st, StatusCode::CONFLICT, "live children must hold the epic: {v}");
+
+    for id in &kids {
+        let (st, _, v) = send_with(&app, "PATCH", &format!("/api/board/{id}"),
+            Some(json!({ "archived": 1, "archive_outcome": "obsolete: not named by the brief" })),
+            &[("X-Amux-Session", "lane-510")]).await;
+        assert_eq!(st, StatusCode::OK, "{v}");
+    }
+
+    // A dependent claim still waits on an archived input, and says how to drop it.
+    let waiting = create(
+        &app,
+        json!({ "title": "needs the undo fix", "session": "lane-510", "type": "chore",
+        "status": "backlog", "next_action": "Do the scoped work" }),
+    )
+    .await;
+    let waiting_id = waiting["id"].as_str().unwrap().to_string();
+    let (st, _, _) = send_with(&app, "PATCH", &format!("/api/board/{waiting_id}"),
+        Some(json!({ "depends_on": [kids[0].clone()] })), &[("X-Amux-Session", "lane-510")]).await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _, v) = send_with(&app, "PATCH", &format!("/api/board/{waiting_id}"),
+        Some(json!({ "status": "doing", "next_action": "Do the scoped work now" })),
+        &[("X-Amux-Session", "lane-510")]).await;
+    assert_eq!(st, StatusCode::CONFLICT, "{v}");
+    let m = v["missing"].as_array().unwrap().iter()
+        .find(|m| m["check"] == "dependency_archived")
+        .unwrap_or_else(|| panic!("the claim refusal names the archived input: {v}"));
+    assert!(m["fix"].as_str().unwrap().contains("\"depends_on\":[]"), "{m}");
+
+    let (st, _, v) = send_with(&app, "PATCH", &format!("/api/board/{epic_id}"),
+        Some(done), &[("X-Amux-Session", "lane-510")]).await;
+    assert_eq!(st, StatusCode::OK, "archived children release their epic: {v}");
+    let (_, _, closed) = send_with(&app, "GET", &format!("/api/board/{epic_id}"), None, &[]).await;
+    assert_eq!(closed["status"], json!("done"), "{closed}");
+    assert_eq!(closed["depends_on"], json!(kids), "no dependency edit was needed: {closed}");
+}
+
 // ---- AMUX-4786: the refusal names the DEPENDENCY's type, not a constant -----
 
 /// Park a dependency at `done` carrying an exact type.
@@ -9357,4 +9435,55 @@ async fn an_unchanged_board_with_nothing_stale_still_answers_304() {
     );
     let (st, _, _) = send_with(&app, "GET", "/api/board", None, &[("if-none-match", &etag)]).await;
     assert_eq!(st, StatusCode::NOT_MODIFIED);
+}
+
+// ---- GET /api/board?match= (AF-1789) --------------------------------------
+//
+// Workers searched the board by downloading all of it (?all=1&slim=0) and
+// grepping title+desc themselves. The filter runs on the server now, over the
+// whole desc even for a slim reply, and says it ran.
+
+#[tokio::test]
+async fn board_match_filters_on_id_title_and_desc_and_says_it_ran() {
+    let (app, _dir) = app();
+    let a = create(&app, json!({"title": "alpha card", "desc": "mentions Zebra and lion", "session": "w1"})).await;
+    let b = create(&app, json!({"title": "beta card", "desc": "zebra only", "session": "w2"})).await;
+    create(&app, json!({"title": "gamma card", "desc": "nothing here", "session": "w1"})).await;
+    let (a, b) = (a["id"].as_str().unwrap().to_string(), b["id"].as_str().unwrap().to_string());
+    let ids = |v: &Value| -> Vec<String> {
+        let mut x: Vec<String> = v.as_array().unwrap().iter().map(|r| r["id"].as_str().unwrap().to_string()).collect();
+        x.sort();
+        x
+    };
+
+    let (st, h, v) = send(&app, "GET", "/api/board?match=zebra&slim=0", None).await;
+    assert_eq!(st, StatusCode::OK, "{v}");
+    let mut want = vec![a.clone(), b.clone()];
+    want.sort();
+    assert_eq!(ids(&v), want, "a word in desc matches, case-insensitively");
+    assert_eq!(hdr(&h, "x-amux-match"), "zebra");
+    assert_eq!(hdr(&h, "x-amux-match-considered"), "3");
+
+    let (_, _, v) = send(&app, "GET", "/api/board?match=ZEBRA%20lion", None).await;
+    assert_eq!(ids(&v), vec![a.clone()], "every word must appear");
+    assert!(v[0].get("desc").is_none(), "a slim reply stays slim; the match read the whole desc");
+
+    let (st, _, v) = send(&app, "GET", "/api/board?q=lion", None).await;
+    assert_eq!(st, StatusCode::OK, "q is an alias of match now: {v}");
+    assert_eq!(ids(&v), vec![a.clone()]);
+
+    let (_, _, v) = send(&app, "GET", "/api/board?match=card&session=w1", None).await;
+    assert_eq!(v.as_array().unwrap().len(), 2, "match composes with session");
+
+    let (_, _, v) = send(&app, "GET", "/api/board?match=zebra&count=1", None).await;
+    assert_eq!(v["count"], json!(2), "count counts the filtered set: {v}");
+
+    let (_, h, v) = send(&app, "GET", &format!("/api/board?match={}", b.to_lowercase()), None).await;
+    assert_eq!(ids(&v), vec![b.clone()], "the id is searched too");
+    assert!(h.get("x-amux-full-dump").is_none());
+
+    // A slim list loads only a prefix of each desc; a match must read it all.
+    let deep = create(&app, json!({"title": "delta card", "desc": format!("{} platypus", "x".repeat(2000))})).await;
+    let (_, _, v) = send(&app, "GET", "/api/board?match=platypus", None).await;
+    assert_eq!(ids(&v), vec![deep["id"].as_str().unwrap().to_string()], "a word past the slim prefix is found");
 }

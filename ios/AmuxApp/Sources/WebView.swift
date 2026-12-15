@@ -23,7 +23,7 @@ struct WebView: UIViewRepresentable {
     /// Hands ContentView the web view, for its back button.
     var onWebView: (WKWebView) -> Void = { _ in }
     let onNavigationAction: (WKNavigationAction) -> WKNavigationActionPolicy
-    var onLongPress: () -> Void = {}
+    var onSettingsGesture: () -> Void = {}
     /// The dashboard asked the app for something (`amuxApp` bridge, app.js `_appBridge`):
     /// "switch-server" or "settings".
     var onAppBridge: (String) -> Void = { _ in }
@@ -37,7 +37,7 @@ struct WebView: UIViewRepresentable {
         config.allowsInlineMediaPlayback = true
         config.dataDetectorTypes = []
 
-        let webView = WKWebView(frame: .zero, configuration: config)
+        let webView = AmuxWebView(frame: .zero, configuration: config)
         webView.navigationDelegate = context.coordinator
         webView.uiDelegate = context.coordinator
         webView.allowsBackForwardNavigationGestures = true
@@ -54,18 +54,23 @@ struct WebView: UIViewRepresentable {
         // side that knows which of its elements are pinned to an edge.
         webView.scrollView.contentInsetAdjustmentBehavior = .never
         webView.isOpaque = false
-        webView.backgroundColor = UIColor(red: 0.051, green: 0.067, blue: 0.09, alpha: 1) // #0d1117
+        webView.backgroundColor = UIColor(red: 0.129, green: 0.129, blue: 0.129, alpha: 1) // #212121, amux graphite
 
-        // Long-press opens Settings. It must never take a touch from the page:
-        // cancelsTouchesInView and delaysTouchesBegan stay false, and it
-        // recognizes alongside WebKit's own recognizers.
-        let press = UILongPressGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handleLongPress(_:)))
-        press.minimumPressDuration = 0.6
-        press.cancelsTouchesInView = false
-        press.delaysTouchesBegan = false
-        press.delaysTouchesEnded = false
-        press.delegate = context.coordinator
-        webView.addGestureRecognizer(press)
+        // A TWO-FINGER TAP opens Settings. It was a one-finger long press, which
+        // is also how iOS starts a text selection, so selecting any text opened
+        // the Settings sheet over it (owner, 2026-12-12: "whenever i highlight
+        // text in ios this pops up"). A one-finger press now belongs to the
+        // page. The dashboard's Switch server button, the error screen and the
+        // offline strip still open Settings too. It must never take a touch
+        // from the page: cancelsTouchesInView and delaysTouchesBegan stay
+        // false, and it recognizes alongside WebKit's own recognizers.
+        let twoFinger = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handleTwoFingerTap(_:)))
+        twoFinger.numberOfTouchesRequired = 2
+        twoFinger.cancelsTouchesInView = false
+        twoFinger.delaysTouchesBegan = false
+        twoFinger.delaysTouchesEnded = false
+        twoFinger.delegate = context.coordinator
+        webView.addGestureRecognizer(twoFinger)
 
         // Pull-to-refresh
         let refresh = UIRefreshControl()
@@ -74,6 +79,9 @@ struct WebView: UIViewRepresentable {
         context.coordinator.refreshControl = refresh
         context.coordinator.webView = webView
         DispatchQueue.main.async { onWebView(webView) }
+        #if DEBUG && targetEnvironment(simulator)
+        SimTestHarness.shared.attach(webView)   // simulator tests only (SimTestHarness.swift)
+        #endif
 
         // Capture JS console.log/error/warn into os_log
         let script = WKUserScript(source: """
@@ -102,6 +110,12 @@ struct WebView: UIViewRepresentable {
         // The Record tab drives the native recorder, which keeps recording
         // while the app is hidden (RecorderBridge.swift).
         config.userContentController.add(context.coordinator, name: "amuxRecorder")
+        // The Record tab's screen recording starts the AmuxBroadcast extension
+        // through the system picker (ScreenRecorderBridge.swift).
+        config.userContentController.add(context.coordinator, name: "amuxScreenRecorder")
+        // The Converse tab's voice conversation, which keeps going with the
+        // screen locked (ConverseBridge.swift).
+        config.userContentController.add(context.coordinator, name: "amuxConverse")
         // Messages notifications (NotifyBridge.swift).
         config.userContentController.add(context.coordinator, name: "amuxNotify")
         // Teleprompter selfie takes go to Photos through this bridge (AA-39).
@@ -110,6 +124,11 @@ struct WebView: UIViewRepresentable {
         // The page called this bridge for weeks before the app registered it, so in the app
         // both buttons were hidden or did nothing.
         config.userContentController.add(context.coordinator, name: "amuxApp")
+        // Whether the selection is plain page text or inside something the
+        // owner edits (AmuxWebView below).
+        config.userContentController.add(context.coordinator, name: "amuxEditMenu")
+        config.userContentController.addUserScript(WKUserScript(source: AmuxWebView.selectionScript,
+                                                                injectionTime: .atDocumentStart, forMainFrameOnly: true))
         config.userContentController.addUserScript(script)
 
         context.coordinator.requestedURL = url
@@ -390,11 +409,18 @@ struct WebView: UIViewRepresentable {
         /// The page on screen gets the recorder and notification bridges.
         func takeBridges(_ webView: WKWebView) {
             RecorderBridge.shared.setUp(webView: webView)
+            ScreenRecorderBridge.shared.setUp(webView: webView)
+            ConverseBridge.shared.setUp(webView: webView)
             NotifyBridge.shared.setUp(webView: webView)
         }
 
         // JS console → os_log bridge
         func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
+            if message.name == "amuxEditMenu" {
+                let editing = (message.body as? [String: Any])?["editing"] as? Bool ?? true
+                (webView as? AmuxWebView)?.systemMenuWanted = editing
+                return
+            }
             if message.name == "amuxApp" {
                 let op = (message.body as? [String: Any])?["op"] as? String ?? ""
                 logger.info("ios_app_bridge op=\(op, privacy: .public) active=\(self.parent.isActive)")
@@ -404,6 +430,14 @@ struct WebView: UIViewRepresentable {
             }
             if message.name == "amuxNotify" {
                 NotifyBridge.shared.handle(message.body as? [String: Any] ?? [:])
+                return
+            }
+            if message.name == "amuxScreenRecorder" {
+                ScreenRecorderBridge.shared.handle(message.body as? [String: Any] ?? [:])
+                return
+            }
+            if message.name == "amuxConverse" {
+                ConverseBridge.shared.handle(message.body as? [String: Any] ?? [:])
                 return
             }
             if message.name == "amuxRecorder" {
@@ -458,9 +492,32 @@ struct WebView: UIViewRepresentable {
 
         func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction,
                      decisionHandler: @escaping (WKNavigationActionPolicy) -> Void) {
+            // A link the page marked to download (download attribute, a blob
+            // export) is saved to Files, not navigated to (Downloads.swift).
+            if navigationAction.shouldPerformDownload {
+                decisionHandler(.download)
+                return
+            }
             // Allow all navigations — OAuth is handled in-place via the gateway JS
             // (window.open override converts popup OAuth to same-window navigation)
             decisionHandler(parent.onNavigationAction(navigationAction))
+        }
+
+        // A response the server sends as an attachment, or one the web view
+        // cannot show, is a download too.
+        func webView(_ webView: WKWebView, decidePolicyFor navigationResponse: WKNavigationResponse,
+                     decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void) {
+            let cd = (navigationResponse.response as? HTTPURLResponse)?.value(forHTTPHeaderField: "Content-Disposition")
+            let save = DownloadPlacement.isAttachment(contentDisposition: cd, canShow: navigationResponse.canShowMIMEType)
+            decisionHandler(save ? .download : .allow)
+        }
+
+        func webView(_ webView: WKWebView, navigationAction: WKNavigationAction, didBecome download: WKDownload) {
+            DownloadSaver.shared.take(download, from: webView)
+        }
+
+        func webView(_ webView: WKWebView, navigationResponse: WKNavigationResponse, didBecome download: WKDownload) {
+            DownloadSaver.shared.take(download, from: webView)
         }
 
         // Camera and microphone for the configured server (teleprompter
@@ -589,7 +646,21 @@ struct WebView: UIViewRepresentable {
                     stopReconnectProbe()
                     parent.offline = nil
                 }
+                reportPendingTermination(webView)
             }
+            lastFinishAt = Date()
+        }
+
+        /// Send the killed page's beacon from the page that replaced it.
+        private func reportPendingTermination(_ webView: WKWebView) {
+            guard let beacon = pendingTermination,
+                  let data = try? JSONSerialization.data(withJSONObject: beacon),
+                  let json = String(data: data, encoding: .utf8) else { return }
+            pendingTermination = nil
+            let js = "(function(){try{fetch((typeof API!=='undefined'?API:'')+'/api/client-debug',{method:'POST',"
+                + "headers:{'Content-Type':'application/json'},keepalive:true,body:JSON.stringify(\(json))})"
+                + ".catch(function(){});}catch(e){}})()"
+            webView.evaluateJavaScript(js)
         }
 
         func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
@@ -621,8 +692,19 @@ struct WebView: UIViewRepresentable {
             logger.debug("Server redirect → \(webView.url?.absoluteString ?? "nil")")
         }
 
+        /// A page whose process iOS killed (usually memory) cannot report
+        /// itself; the next page load does. Owner, 2026-12-12: "when i scroll
+        /// to the right on the board the ios app just breaks", which left no
+        /// trace on the server until this beacon.
+        private var pendingTermination: [String: Any]?
+        private var lastFinishAt: Date?
+
         func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
             logger.fault("WebContent process terminated — reloading")
+            pendingTermination = ["kind": "ios-webcontent-terminated", "verdict": "page_process_killed",
+                                  "view": webView.url?.fragment ?? "",
+                                  "page_up_s": lastFinishAt.map { Int(Date().timeIntervalSince($0)) } ?? -1,
+                                  "measured": true, "n_considered": 1]
             // The page is gone, so an offline reload falls back to the saved
             // copy instead of keeping a page that no longer exists.
             showingDashboard = false
@@ -632,10 +714,10 @@ struct WebView: UIViewRepresentable {
             armWatchdog(host: webView.url?.host ?? parent.url.host)
         }
 
-        @objc func handleLongPress(_ sender: UILongPressGestureRecognizer) {
-            guard sender.state == .began else { return }
-            logger.info("long-press: opening Settings")
-            parent.onLongPress()
+        @objc func handleTwoFingerTap(_ sender: UITapGestureRecognizer) {
+            guard sender.state == .ended else { return }
+            logger.info("two-finger tap: opening Settings")
+            parent.onSettingsGesture()
         }
 
         func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer,
@@ -669,4 +751,58 @@ final class SelfHostedTrust: NSObject, URLSessionDelegate {
 extension WebView {
     static func goBack(in webView: WKWebView?) { webView?.goBack() }
     static func goForward(in webView: WKWebView?) { webView?.goForward() }
+}
+
+
+/// The dashboard's web view. Selecting page text drew iOS's Copy / Look Up /
+/// Translate bar on top of amux's own selection toolbar (Look up, Copy, Read
+/// aloud, Pin), which already covers those (owner, 2026-12-12: "get rid of
+/// this default thing in ios too"). The system menu is dropped while the
+/// selection is page text and kept for anything the owner edits, where it
+/// carries Paste. Unknown state keeps it.
+final class AmuxWebView: WKWebView {
+    var systemMenuWanted = true {
+        didSet {
+            if oldValue != systemMenuWanted {
+                logger.debug("edit_menu verdict=\(self.systemMenuWanted ? "system" : "amux_only", privacy: .public)")
+            }
+        }
+    }
+
+    /// Posts `editing: false` only for a non-empty selection of page text with
+    /// no editable element focused, and `true` otherwise.
+    static let selectionScript = """
+    (function(){
+      var last = null;
+      function editable(el){ return !!el && (el.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(el.tagName)); }
+      function state(){
+        if (editable(document.activeElement)) return true;
+        var s = document.getSelection();
+        if (!s || !s.rangeCount || s.isCollapsed) return true;
+        var n = s.anchorNode, el = n && (n.nodeType === 1 ? n : n.parentElement);
+        return !el || !!el.closest('input,textarea,[contenteditable]:not([contenteditable="false"])');
+      }
+      function post(){
+        var e = state();
+        if (e === last) return;
+        last = e;
+        try { window.webkit.messageHandlers.amuxEditMenu.postMessage({editing: e}); } catch (x) {}
+      }
+      document.addEventListener('selectionchange', post, true);
+      document.addEventListener('focusin', post, true);
+      document.addEventListener('focusout', function(){ setTimeout(post, 0); }, true);
+    })();
+    """
+
+    override func canPerformAction(_ action: Selector, withSender sender: Any?) -> Bool {
+        systemMenuWanted ? super.canPerformAction(action, withSender: sender) : false
+    }
+
+    override func buildMenu(with builder: UIMenuBuilder) {
+        super.buildMenu(with: builder)
+        guard !systemMenuWanted else { return }
+        for menu: UIMenu.Identifier in [.standardEdit, .lookup, .share, .learn, .replace, .format, .speech] {
+            builder.remove(menu: menu)
+        }
+    }
 }

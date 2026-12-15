@@ -118,6 +118,25 @@ pub fn routes() -> Router<AppState> {
         .layer(axum::middleware::from_fn(refuse_isolated_caller))
 }
 
+/// Refusal counts per (worker, path) at which `board_off_write_retried` warns:
+/// the first since this server started (the builder restarts it on every main
+/// commit, so a count alone might never grow), the third, then each tenfold
+/// step. A script that never stops is named a few times a day, not every run.
+fn board_off_warn_at(n: u64) -> bool {
+    n == 1 || n == 3 || (n >= 10 && n.to_string().strip_prefix('1').is_some_and(|z| z.bytes().all(|b| b == b'0')))
+}
+
+/// Counts board_off refusals per worker and path for this process. Returns
+/// the count when it is one `board_off_warn_at` names (AF-1791).
+fn note_board_off_refusal(worker: &str, path: &str) -> Option<u64> {
+    static COUNTS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, u64>>> =
+        std::sync::OnceLock::new();
+    let mut map = COUNTS.get_or_init(Default::default).lock().ok()?;
+    let n = map.entry(format!("{worker}\0{path}")).or_insert(0);
+    *n += 1;
+    board_off_warn_at(*n).then_some(*n)
+}
+
 /// An ISOLATED worker has no board (Ethan, 2026-10-10: "isolated = no
 /// understanding of board").
 ///
@@ -150,10 +169,26 @@ async fn refuse_isolated_caller(
             tracing::info!(target: "amux::board", session = %name, method = %req.method(), path = %req.uri().path(),
                 measured = true, n_considered = 1, verdict = "board_unused_refused",
                 "board: refused a request from a worker whose board switches are all off");
+            // AF-1791: a refusal that repeats is a script or standing
+            // instruction still pointed at a board the worker no longer has
+            // (mixpeek-homepage-claude: 67 refused writes to one card in two
+            // weeks, every ~65 min, from a cron script). The info line above
+            // fires per request and reads as noise; this one names the repeat.
+            if let Some(n) = note_board_off_refusal(&name, req.uri().path()) {
+                tracing::warn!(target: "amux::board", session = %name, method = %req.method(), path = %req.uri().path(),
+                    refusals = n, measured = true, n_considered = n, verdict = "board_off_write_retried",
+                    "board: '{name}' has no board and has been refused {n} time(s) on this path since this server started; \
+                     something it runs (a script, schedule or standing instruction) still writes to the board (AF-1791)");
+            }
             return err(StatusCode::FORBIDDEN, json!({
                 "error": format!("'{name}' has every board switch off, so it has no board"),
                 "code": "board_off",
-                "how": "Keep task state in your own files. The owner can turn the board back on in the worker's Board tab.",
+                // ONE SHARED RECORD (owner, 2026-12-13; docs/design/task-handoff.md):
+                // private task files drift from the board and nobody can see a
+                // lost task, so the remedy is the explicit switch, not a ledger.
+                "how": format!("Turn your board on explicitly: PATCH /api/sessions/{name}/config {{\"board_enabled\": true, \"reason\": \"<why>\"}}. \
+                                It records only and never types into you. A peer in your reach can do the same for you with a reason, \
+                                and the owner can in the worker's Board tab."),
             }));
         }
         if !name.is_empty() && crate::api::session_verbs::session_is_isolated(&name)
@@ -1664,9 +1699,9 @@ async fn get_contract(
             "atomicity": "the root becomes an epic and all 2-50 children are created in one SQLite writer transaction; any invalid child creates zero",
             "required_per_child": ["unique title", "concrete description", "non-epic type", "p0-p3 priority", "earlier-task dependency indexes", "concrete next_action", "1-12 falsifiable acceptance_criteria"],
             "idempotency": "the normalized plan SHA-256 is durable on the root epic; an identical retry returns idempotent=true and a different retry returns 409 decomposition_plan_conflict",
-            "dependency_execution": "todo/backlog claims are refused until every dependency is resolved: runtime-changing types require verified; other types may finish at done; missing or discarded dependencies remain blocking, and a committed successor is not stranded by unrelated todo queue depth",
+            "dependency_execution": "todo/backlog claims are refused until every dependency is resolved: runtime-changing types require verified; other types may finish at done; missing or discarded dependencies remain blocking, an archived dependency holds a claim but not review or done (listed as dependency_archived with the write that drops it), and a committed successor is not stranded by unrelated todo queue depth",
             "graph": "GET /api/graph/board: versioned snapshot of tasks, workers, artifacts and recorded messages, typed provenance, cycle/missing-reference verification, and deterministic prerequisite-first layers. GET /api/graph/board/verify or amux board graph --check: lightweight structural preflight using the same verifier, without task prose. Structural order is not a workflow readiness or artifact-existence claim. Mutate through board/decompose/artifacts APIs; periodic board.graph_integrity detects legacy corruption.",
-            "completion": "when every required child and linked canonical outcome meets the dependency completion gate (verified for runtime changes; done for other types), board-drive closes the root epic; discarded and quarantined required outcomes do not count as success",
+            "completion": "when every required child and linked canonical outcome meets the dependency completion gate (verified for runtime changes; done for other types), board-drive closes the root epic; discarded and quarantined required outcomes do not count as success, and archived required outcomes are retired and do not hold the root",
         },
         // AMUX-2933 (ts-gke). The list filters WORK and were documented
         // NOWHERE — "discoverable only by guessing", and the cap was worse than
@@ -1728,6 +1763,12 @@ async fn get_contract(
                         this view (archived, deleted, out of scope). x-amux-ids-asked says the \
                         filter ran. The dashboard's change feed patches changed cards with it \
                         in one read instead of one GET per card",
+                "match": "words = cards whose id, title or desc contain every word, \
+                          case-insensitive, over all cards (no terminal cap). x-amux-match and \
+                          x-amux-match-considered say it ran (AF-1789)",
+                "q": "alias of match",
+                "query": "alias of match",
+                "search": "alias of match",
             },
             // NOT a filter — descriptive metadata about what `slim` DROPS, so it
             // lives outside `filters`. It sat inside `filters` from 64a9cb7d until
@@ -1757,9 +1798,12 @@ async fn get_contract(
                 "read_it_as": "an absent key on a slim row means null: row.get(k) is None either way. A key with a value is never dropped this way; the keys dropped regardless of value are `slim_omits`",
                 "why": "AMUX-5374: ~21 always-null keys per row took the 10k-card list from 4.1MB to 6.8MB",
             },
-            "not_a_filter": {
-                "q / query / search": "REFUSED with 400 — /api/board does not search, it would \
-                                       return the entire board. Use /api/search?q=",
+            "text_filter": {
+                "match": "?match=<words>: cards whose id, title or desc contain every word, \
+                          case-insensitive, over all cards (no terminal cap). q, query and search \
+                          are aliases. x-amux-match and x-amux-match-considered say it ran (AF-1789)",
+                "full_dump": "an unscoped ?slim=0 list of 1000+ cards answers with x-amux-full-dump: 1 \
+                              and logs board_full_dump naming the caller",
             },
             "terminal_cap": {
                 "default_unscoped": 100,
@@ -4135,7 +4179,7 @@ fn note_slow_board_list(elapsed: std::time::Duration, rows: usize, slim: bool, p
 
 // ---- GET /api/board ------------------------------------------------------
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Default)]
 pub struct ListParams {
     #[serde(default)]
     pub status: Option<String>,
@@ -4226,6 +4270,11 @@ pub struct ListParams {
     pub query: Option<String>,
     #[serde(default)]
     pub search: Option<String>,
+    // `?match=` (AF-1789): the text filter the three keys above were refused
+    // for lacking. They are its aliases now, because the filter RUNS and the
+    // reply says so in `x-amux-match`.
+    #[serde(default, rename = "match")]
+    pub match_text: Option<String>,
 }
 
 /// Query keys GET /api/board actually consumes. Anything else is dropped
@@ -4256,7 +4305,79 @@ const RECOGNISED_BOARD_PARAMS: &[&str] = &[
     "q",
     "query",
     "search",
+    "match",
 ];
+
+/// The words of a `?match=` filter (AF-1789), lowercased. `None` when no
+/// filter was asked for or it holds no word, so an empty `?q=` lists as before.
+fn match_terms(p: &ListParams) -> Option<Vec<String>> {
+    let raw = p
+        .match_text
+        .as_deref()
+        .or(p.q.as_deref())
+        .or(p.query.as_deref())
+        .or(p.search.as_deref())?;
+    let terms: Vec<String> = raw.split_whitespace().map(str::to_lowercase).collect();
+    (!terms.is_empty()).then_some(terms)
+}
+
+/// Rows above which an unscoped full-prose list counts as a dump of the board.
+const FULL_DUMP_MIN_ROWS: usize = 1000;
+
+/// An unscoped, unfiltered, full-prose list of at least `FULL_DUMP_MIN_ROWS`
+/// cards (AF-1789): the read a worker makes to grep the board itself.
+fn is_full_dump(slim: bool, scoped: bool, by_ids: bool, matched: bool, rows: usize) -> bool {
+    !slim && !scoped && !by_ids && !matched && rows >= FULL_DUMP_MIN_ROWS
+}
+
+/// Every term appears in the card's id, title or desc, case-insensitively.
+fn row_matches(r: &bs::IssueRow, terms: &[String]) -> bool {
+    let hay = format!("{}\n{}\n{}", r.id, r.title, r.desc).to_lowercase();
+    terms.iter().all(|t| hay.contains(t.as_str()))
+}
+
+#[cfg(test)]
+mod board_load_tests {
+    use super::*;
+
+    #[test]
+    fn only_an_unscoped_unfiltered_full_list_of_the_board_is_a_dump() {
+        assert!(is_full_dump(false, false, false, false, FULL_DUMP_MIN_ROWS));
+        assert!(!is_full_dump(true, false, false, false, 30_000), "slim");
+        assert!(!is_full_dump(false, true, false, false, 30_000), "session= or status=");
+        assert!(!is_full_dump(false, false, true, false, 30_000), "ids=");
+        assert!(!is_full_dump(false, false, false, true, 30_000), "match=");
+        assert!(!is_full_dump(false, false, false, false, FULL_DUMP_MIN_ROWS - 1), "a small board");
+    }
+
+    #[test]
+    fn a_repeated_board_off_refusal_warns_first_third_then_tenfold() {
+        let warned: Vec<u64> = (1..=1200).filter(|n| board_off_warn_at(*n)).collect();
+        assert_eq!(warned, vec![1, 3, 10, 100, 1000]);
+    }
+
+    #[test]
+    fn board_off_refusals_are_counted_per_worker_and_path() {
+        let w = "af1791-test-worker";
+        assert_eq!(note_board_off_refusal(w, "/api/board/X-1/status-update"), Some(1));
+        assert_eq!(note_board_off_refusal(w, "/api/board/X-1/status-update"), None);
+        assert_eq!(note_board_off_refusal(w, "/api/board/X-2"), Some(1), "another path counts apart");
+        assert_eq!(note_board_off_refusal(w, "/api/board/X-1/status-update"), Some(3));
+    }
+
+    #[test]
+    fn match_terms_are_lowercased_words_and_q_is_an_alias() {
+        let p = |m: Option<&str>, q: Option<&str>| ListParams {
+            match_text: m.map(str::to_string),
+            q: q.map(str::to_string),
+            ..Default::default()
+        };
+        assert_eq!(match_terms(&p(Some("Zebra  Lion"), None)), Some(vec!["zebra".into(), "lion".into()]));
+        assert_eq!(match_terms(&p(None, Some("lion"))), Some(vec!["lion".into()]));
+        assert_eq!(match_terms(&p(Some("  "), None)), None, "an empty filter lists as before");
+        assert_eq!(match_terms(&p(None, None)), None);
+    }
+}
 /// Cache-buster keys clients legitimately append; never a filter typo, so they
 /// are not surfaced as "ignored" (that would be pure noise on every polled tab).
 pub(crate) const BENIGN_QUERY_KEYS: &[&str] = &[
@@ -4689,25 +4810,13 @@ pub async fn list_board(
         }
     }
 
-    if let Some(term) =
-        p.q.as_deref()
-            .or(p.query.as_deref())
-            .or(p.search.as_deref())
-    {
-        return (
-            axum::http::StatusCode::BAD_REQUEST,
-            axum::Json(serde_json::json!({
-                "ok": false,
-                "error": "/api/board does not search — it would have returned the ENTIRE board",
-                "you_sent": term,
-                "use_instead": format!("/api/search?q={term}"),
-                "why": "This param was silently ignored until 2026-08-11, so the full board came \
-                        back looking like ranked results. Refusing loudly beats answering wrongly.",
-                "board_filters": ["status", "session", "archived", "done_limit", "all", "slim", "full", "quota", "count", "ids", "limit", "offset"],
-            })),
-        )
-            .into_response();
-    }
+    // TEXT FILTER (AF-1789). `?q=` was refused from 2026-08-11 because it was
+    // silently ignored and the whole board came back looking like results.
+    // Refusing it did not stop the searching: workers fetched `?all=1&slim=0`
+    // (~260 MB, ~5 s) and grepped title+desc themselves, 265 times a day
+    // (measured 2026-12-11). So the filter runs here now, before any row is
+    // built, and `x-amux-match` says it ran.
+    let terms = match_terms(&p);
     let split = |s: &Option<String>| -> Vec<String> {
         s.as_deref()
             .unwrap_or("")
@@ -4782,7 +4891,8 @@ pub async fn list_board(
     // `?all=1` uncaps the terminal set for the unscoped list — the documented,
     // now-discoverable escape from the render cap (AMUX-3154). An explicit
     // `?done_limit=N` still wins over it (a caller who names a bound gets it).
-    let uncap_all = qp_truthy(p.all.as_deref());
+    // A text search is a bounded question too: it searches every card.
+    let uncap_all = qp_truthy(p.all.as_deref()) || terms.is_some();
     let done_limit = p
         .done_limit
         .unwrap_or(if scoped || uncap_all { 0 } else { 100 });
@@ -4805,7 +4915,8 @@ pub async fn list_board(
     // not need the whole string. `Full` is not a fallback here, it is the shape
     // `?full=1` / `?slim=0` asked for, and it is what every other caller of
     // these two functions still gets.
-    let prose = if slim {
+    // A text filter reads the whole desc even for a slim reply.
+    let prose = if slim && terms.is_none() {
         bs::Prose::SlimDerivations
     } else {
         bs::Prose::Full
@@ -4826,7 +4937,7 @@ pub async fn list_board(
     // A plain count needs no card bodies: hydrating them to take a length cost
     // the dashboard's archive badge 3.4 s on average (AF-1151). Quota and ids
     // have their own selections, so they stay on the path below.
-    if qp_truthy(p.count.as_deref()) && !quota && ids.is_none() {
+    if qp_truthy(p.count.as_deref()) && !quota && ids.is_none() && terms.is_none() {
         return match store
             .read_async(move |conn| {
                 Ok(bs::count_issues_capped(
@@ -4905,11 +5016,15 @@ pub async fn list_board(
         Ok((kept, term_total, term_kept, working, attempt_nums, phases))
     })
     .await;
-    let (kept, term_total, term_kept, working, attempt_nums, mut phases) = match joined {
+    let (mut kept, term_total, term_kept, working, attempt_nums, mut phases) = match joined {
         Ok(Ok(v)) => v,
         Ok(Err(e)) => return internal(e),
         Err(e) => return internal(e),
     };
+    let match_considered = kept.len();
+    if let Some(terms) = terms.as_deref() {
+        kept.retain(|r| row_matches(r, terms));
+    }
     let total = kept.len();
     let now = now_secs();
 
@@ -5032,6 +5147,23 @@ pub async fn list_board(
     // drops the param and answers with the whole board) can tell the two apart.
     if let Some(n) = ids_asked {
         put(&mut headers, "x-amux-ids-asked", n.to_string());
+    }
+    // AF-1789: the filter ran, over how many cards. An older server drops the
+    // param and answers with everything; this header is how a client tells.
+    if let Some(terms) = terms.as_deref() {
+        put(&mut headers, "x-amux-match", terms.join(" "));
+        put(&mut headers, "x-amux-match-considered", match_considered.to_string());
+    }
+    // AF-1789: the whole board with every desc and log. The request-log
+    // middleware turns this marker into a `board_full_dump` WARN naming the
+    // caller, and the hint is for a caller that reads headers.
+    if is_full_dump(slim, p.session.is_some() || p.status.is_some(), ids_asked.is_some(), terms.is_some(), items.len()) {
+        put(&mut headers, "x-amux-full-dump", "1".to_string());
+        put(
+            &mut headers,
+            "x-amux-hint",
+            "this was the whole board with every desc and log; ?session=<worker> or ?match=<words> answers the usual question in a fraction of it".to_string(),
+        );
     }
     // BACKE-3228: announce any query params we ignored, so a filter typo cannot
     // masquerade as an empty/absent result. Non-breaking (informational header).
@@ -5936,6 +6068,33 @@ pub async fn create_item(
                 },
             );
         }
+    }
+    // A HEADERLESS CALLER IS NOT THE OWNER BY ABSENCE (amux-security, red-team
+    // run 7). The cross-board guard below keys on the caller's header, so a
+    // worker that dropped it could file a card on any lane's board, and the
+    // card is delivered into that lane's turn. A card for a lane with no
+    // worker identity needs the owner's proof (is_owner_request); an
+    // unassigned one reaches no lane and stays open to in-process writers.
+    // A verified local member is not headerless in this sense: the server
+    // installed its identity, and its scope is enforced on its own (a member
+    // scoped to one worker files on that worker's board and is refused
+    // elsewhere, e2e/local-multiplayer.spec.ts).
+    if request_to.is_none() && hdr_session.is_empty() && !session.is_empty()
+        && super::org::local_member_scope(&headers).is_none()
+        && !super::standing_approvals::is_owner_request(&headers)
+    {
+        tracing::warn!(requested_owner = %session, measured = true, n_considered = 1,
+            verdict = "board_create_unproven_refused",
+            "a card for a lane's board with no worker identity and no owner proof was refused");
+        return err(
+            StatusCode::FORBIDDEN,
+            json!({
+                "error": "a card on a lane's board needs a worker identity or the owner's proof",
+                "code": "cross_board_create_unproven",
+                "requested_owner": session,
+                "how_to_fix": "a worker sends X-Amux-Session (amux board add does); the owner uses the dashboard or the amux CLI outside a worker, which send the owner bearer",
+            }),
+        );
     }
     if request_to.is_none() && !hdr_session.is_empty() && session != hdr_session
         && !super::session_verbs::speaks_for_owner(&hdr_session)
@@ -10210,6 +10369,217 @@ mod progress_notify_dedupe_tests {
     }
 }
 
+/// Shared per-lane window for qualifying note wakes. Ordinary peer progress
+/// stays on the card; state changes and verdicts retain immediate delivery.
+const WAKE_WINDOW_SECS: f64 = 900.0;
+
+fn wake_author_is_privileged(author: &str) -> bool {
+    let a = author.trim().to_ascii_lowercase();
+    a.starts_with("coordinator") || matches!(a.as_str(), "james" | "human" | "ethan" | "badschaff")
+}
+
+#[derive(Default)]
+struct WakeLaneState {
+    last_delivered_at: Option<f64>,
+    pending: usize,
+}
+
+static WAKE_STATE: std::sync::Mutex<Option<std::collections::HashMap<String, WakeLaneState>>> =
+    std::sync::Mutex::new(None);
+
+/// A pending wake reserves the shared lane slot while its asynchronous enqueue
+/// runs. Dropping the permit (including cancellation) releases the reservation.
+struct WakePermit {
+    lane: String,
+    tracked: bool,
+}
+
+impl WakePermit {
+    fn finish(mut self, delivered_at: Option<f64>) {
+        self.release(delivered_at);
+    }
+
+    fn release(&mut self, delivered_at: Option<f64>) {
+        if !self.tracked {
+            return;
+        }
+        if let Ok(mut guard) = WAKE_STATE.lock() {
+            if let Some(lanes) = guard.as_mut() {
+                if let Some(state) = lanes.get_mut(&self.lane) {
+                    if let Some(at) = delivered_at {
+                        state.last_delivered_at = Some(
+                            state.last_delivered_at.map_or(at, |last| last.max(at)),
+                        );
+                    }
+                    state.pending = state.pending.saturating_sub(1);
+                }
+            }
+        }
+        self.tracked = false;
+    }
+}
+
+impl Drop for WakePermit {
+    fn drop(&mut self) {
+        self.release(None);
+    }
+}
+
+/// Reserve the shared lane slot until enqueue succeeds or fails. State changes,
+/// verdicts and review requests bypass the window. Human/coordinator notes are
+/// limited per lane; ordinary peer progress does not wake.
+/// FAIL OPEN on a poisoned lock only for qualifying notes.
+fn wake_reserve_at(
+    lane: &str,
+    author: &str,
+    state_changed: bool,
+    verdict_note: bool,
+    now: f64,
+) -> Result<WakePermit, String> {
+    let urgent = state_changed || verdict_note;
+    if !urgent && !wake_author_is_privileged(author) {
+        return Err("ordinary progress is saved on the card without waking the lane".to_string());
+    }
+    let Ok(mut guard) = WAKE_STATE.lock() else {
+        return Ok(WakePermit { lane: lane.to_string(), tracked: false });
+    };
+    let lanes = guard.get_or_insert_with(Default::default);
+    let state = lanes.entry(lane.to_string()).or_default();
+    if !urgent {
+        let last = state.last_delivered_at;
+        if state.pending > 0 || last.is_some_and(|at| now - at < WAKE_WINDOW_SECS) {
+            return Err(format!(
+                "{lane} was already woken or is being woken within the last 15 minutes and this note changes no status or \
+                 blocked_on (batched, AMUX-364); the note is saved on the card and they will see it \
+                 on their next card read. Use a status change or `amux board ask` if it is urgent."
+            ));
+        }
+    }
+    state.pending += 1;
+    Ok(WakePermit { lane: lane.to_string(), tracked: true })
+}
+
+fn wake_now() -> f64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs_f64())
+        .unwrap_or(0.0)
+}
+
+/// Reserve + commit in one step (tests and replay model a delivered wake).
+#[cfg(test)]
+fn wake_throttle_at(
+    lane: &str,
+    author: &str,
+    state_changed: bool,
+    verdict_note: bool,
+    now: f64,
+) -> Option<String> {
+    match wake_reserve_at(lane, author, state_changed, verdict_note, now) {
+        Ok(permit) => {
+            permit.finish(Some(now));
+            None
+        }
+        Err(reason) => Some(reason),
+    }
+}
+
+fn wake_throttle(lane: &str, author: &str, state_changed: bool, verdict_note: bool) -> Result<WakePermit, String> {
+    wake_reserve_at(lane, author, state_changed, verdict_note, wake_now())
+}
+
+fn is_review_verdict_note(note: &str) -> bool {
+    note.lines()
+        .any(|line| line.trim_start().starts_with("VERDICT:"))
+}
+
+/// An explicit request for review appended to a card already in review. It is
+/// delivered to the reviewer immediately, unlike ordinary progress.
+fn is_explicit_review_request(note: &str) -> bool {
+    let lower = note.to_ascii_lowercase();
+    ["review request", "request review", "please review", "ready for review"]
+        .iter()
+        .any(|phrase| lower.contains(phrase))
+}
+
+/// AMUX-364 item 2: a reviewer's progress note on a card in review is saved on
+/// the card but never wakes the author lane. Verdict notes still wake.
+fn review_progress_stays_on_card(
+    reviewer: Option<&str>,
+    caller: &str,
+    in_review: bool,
+    note: Option<&str>,
+) -> bool {
+    let is_reviewer = reviewer.map(str::trim).is_some_and(|r| !r.is_empty() && r == caller);
+    in_review && is_reviewer && note.is_some_and(|n| !is_review_verdict_note(n))
+}
+
+#[cfg(test)]
+mod wake_throttle_tests {
+    use super::*;
+
+    #[test]
+    fn reviewer_progress_notes_do_not_wake_author_but_verdicts_do() {
+        let p = Some("review progress: tests running");
+        let v = Some("VERDICT: MERGE at abc");
+        assert!(review_progress_stays_on_card(Some("rev"), "rev", true, p));
+        assert!(!review_progress_stays_on_card(Some("rev"), "rev", true, v));
+        assert!(!review_progress_stays_on_card(Some("rev"), "peer", true, p));
+        assert!(!review_progress_stays_on_card(Some("rev"), "rev", false, p));
+        assert!(!review_progress_stays_on_card(None, "rev", true, p));
+    }
+
+    #[test]
+    fn ordinary_progress_never_wakes_either_path() {
+        let t0 = 1_000_000.0;
+        for lane in ["owner-progress", "reviewer-progress"] {
+            assert!(wake_reserve_at(lane, "peer", false, false, t0).is_err());
+            assert!(wake_reserve_at(lane, "peer", false, false, t0 + 901.0).is_err());
+        }
+    }
+
+    #[test]
+    fn qualifying_notes_share_lane_window_and_urgent_events_bypass_it() {
+        let t0 = 2_000_000.0;
+        assert!(wake_throttle_at("lane-shared", "human", false, false, t0).is_none());
+        assert!(wake_throttle_at("lane-shared", "coordinator-1", false, false, t0 + 1.0).is_some());
+        assert!(wake_throttle_at("lane-shared", "peer", true, false, t0 + 2.0).is_none());
+        assert!(wake_throttle_at("lane-shared", "peer", false, true, t0 + 3.0).is_none());
+        assert!(wake_throttle_at("lane-shared", "human", false, false, t0 + 904.0).is_none());
+        assert!(wake_throttle_at("lane-other", "human", false, false, t0).is_none());
+    }
+
+    #[test]
+    fn reservation_is_atomic_and_failed_enqueue_releases_slot() {
+        let t0 = 4_000_000.0;
+        let pending = wake_reserve_at("lane-pending", "human", false, false, t0).unwrap();
+        assert!(wake_reserve_at("lane-pending", "coordinator", false, false, t0 + 1.0).is_err());
+        drop(pending);
+        let delivered = wake_reserve_at("lane-pending", "human", false, false, t0 + 2.0).unwrap();
+        delivered.finish(Some(t0 + 2.0));
+        assert!(wake_reserve_at("lane-pending", "human", false, false, t0 + 3.0).is_err());
+    }
+
+    #[test]
+    fn review_verdict_is_recognized() {
+        assert!(is_review_verdict_note("VERDICT: CHANGES at abc - fix this"));
+        assert!(is_review_verdict_note("context first\n  VERDICT: MERGE at abc"));
+        assert!(!is_review_verdict_note("review progress: tests are still running"));
+    }
+
+    #[test]
+    fn explicit_review_request_on_card_in_review_is_urgent_progress_is_not() {
+        let t0 = 5_000_000.0;
+        // A peer's explicit request appended to a card already in review passes.
+        assert!(is_explicit_review_request("Please review the reservation fix"));
+        assert!(wake_reserve_at("lane-rr", "peer", is_explicit_review_request("Review request: rebased"), false, t0).is_ok());
+        // Ordinary peer progress on the same card is still throttled.
+        assert!(!is_explicit_review_request("tests are green locally"));
+        assert!(wake_reserve_at("lane-rr-progress", "peer", false, false, t0).is_err());
+    }
+
+}
+
 enum PatchOut {
     NotFound,
     /// Any pre-write refusal (400/409) with its exact body.
@@ -10246,7 +10616,7 @@ enum PatchOut {
         /// (session, from_status, to_status) when a status change happened,
         /// for reactive pickup: if the transition freed the lane (done/verified/
         /// discarded), fire an immediate pickup instead of waiting 60s.
-        status_transition: Option<(String, String, String)>,
+        status_transition: Option<Box<(String, String, String)>>,
         /// (owner_session, title, note) when a NON-owner appended a progress
         /// note to someone else's card (AVE-36). `amux board progress`
         /// reported success while notifying nobody, and `ask` notified — with
@@ -10255,7 +10625,13 @@ enum PatchOut {
         /// a row on a card they were actively working. The write that already
         /// happens gains its consequence: a named consumer (the owner), at
         /// the next turn boundary, deduped.
-        progress_notify: Option<(String, String, String)>,
+        progress_notify: Option<Box<(String, String, String)>>,
+        /// AMUX-364: status or blocked_on moved in this same PATCH. Only such
+        /// a note, a review verdict, or one from a human/coordinator may wake
+        /// the owner more than once per WAKE_WINDOW_SECS.
+        wake_state_changed: bool,
+        /// Review verdict notes are actionable even during the batching window.
+        wake_verdict: bool,
         /// The REVIEWER a note in `review` is actually for (AMUX-3771). Separate
         /// from `progress_notify` because owner and reviewer are different roles
         /// and the workaround this replaces was to conflate them.
@@ -11219,7 +11595,10 @@ pub async fn patch_item(
     };
     let slot_w = slot.clone();
     let id_w = id.clone();
-    let caller_for_notify = caller_lane.clone();
+    // AMUX-364: a verified local human has an empty caller_lane (kept empty on
+    // purpose for the guards), but their notes DO qualify to wake the owner.
+    let notify_human = is_local_member;
+    let caller_for_notify = if notify_human { "human".to_string() } else { caller_lane.clone() };
     // AMUX-5238: the prose this PATCH adds, kept for capture reconciliation
     // after the write lands. Read before `map` moves into the closure.
     let capture_note: String = ["desc_append", "evidence"]
@@ -13156,10 +13535,10 @@ pub async fn patch_item(
                             // message explaining a refusal and the rule
                             // producing it now read the SAME row, so they cannot
                             // describe different cards.
-                            let dep_state: Option<(String, String)> = match conn.query_row(
-                                "SELECT status, COALESCE(type, '') FROM issues WHERE id=?1 AND deleted IS NULL",
+                            let dep_state: Option<(String, String, bool)> = match conn.query_row(
+                                "SELECT status, COALESCE(type, ''), COALESCE(archived, 0) != 0 FROM issues WHERE id=?1 AND deleted IS NULL",
                                 [dep],
-                                |r| Ok((r.get(0)?, r.get(1)?)),
+                                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                             ) {
                                 Ok(v) => Some(v),
                                 Err(rusqlite::Error::QueryReturnedNoRows) => None,
@@ -13172,7 +13551,44 @@ pub async fn patch_item(
                                     "card": dep,
                                     "fix": format!("{dep} names no card; remove it from depends_on with a reason"),
                                 })),
-                                Some((status, item_type)) if !bs::dependency_is_resolved(&status, &item_type) => {
+                                // RETIRED, not unfinished (AF-1686, GitHub #510).
+                                // An archived card is immutable and never
+                                // dispatched, so nobody can finish it: holding
+                                // review/done on it strands the dependent the
+                                // way a missing card would, and an epic whose
+                                // remaining children were archived as obsolete
+                                // could not close without a hand edit. It is
+                                // listed and releases completion. A claim
+                                // (doing) still waits, because archiving is
+                                // reversible and an unproduced input stays
+                                // unproduced; the fix names the write that
+                                // drops it.
+                                Some((status, item_type, true)) if !bs::dependency_is_resolved(&status, &item_type) => {
+                                    let remaining: Vec<&String> =
+                                        next.depends_on.iter().filter(|d| *d != dep).collect();
+                                    let holds = target == TaskStatus::Doing;
+                                    tracing::info!(
+                                        target: "amux::board", card = %next.id, dependency = %dep,
+                                        to = %target_raw, measured = true, n_considered = next.depends_on.len(),
+                                        verdict = if holds { "archived_dependency_holds_claim" } else { "archived_dependency_released" },
+                                        "board: acceptance preflight weighed an archived dependency"
+                                    );
+                                    missing.push(json!({
+                                        "check": "dependency_archived",
+                                        "blocking": holds,
+                                        "card": dep,
+                                        "status": status,
+                                        "fix": format!(
+                                            "{dep} is archived, so it no longer holds review or done. Drop it from {}'s dependencies: \
+                                             curl -sk -X PATCH -H 'Content-Type: application/json' -H \"X-Amux-Session: $AMUX_SESSION\" \
+                                             -d '{}' \"$(amux url)/api/board/{}\"",
+                                            next.id,
+                                            json!({"depends_on": remaining}),
+                                            next.id
+                                        ),
+                                    }));
+                                }
+                                Some((status, item_type, _)) if !bs::dependency_is_resolved(&status, &item_type) => {
                                     // NAMED, not hardcoded. This parenthetical
                                     // read "code-type work completes at
                                     // verified" for every dependency, including
@@ -14849,7 +15265,18 @@ pub async fn patch_item(
                 next.version = row.version + 1;
             }
             next.updated = now_secs();
+            // A progress note is not a revision of the admitted work.
+            let ver_before = (appended_full.is_some()
+                && row.title == next.title
+                && row.next_action == next.next_action)
+                .then(|| crate::db::attempts::card_version(conn, &next.id))
+                .flatten();
             bs::save_patched(conn, &mut next)?;
+            if let Some(old_v) = ver_before {
+                crate::db::attempts::preserve_card_version(conn, &next.id, &old_v)?;
+            } else if row.title != next.title || row.desc != next.desc || row.next_action != next.next_action {
+                conn.execute("DELETE FROM admission_card_versions WHERE card = ?1", [&next.id])?;
+            }
             // RR-0052 Invariant 1: the PATCH door is the other lease choke point.
             // After the save, so a refusal above can never leave an attempt behind.
             crate::db::attempts::record_lease_change(
@@ -15042,11 +15469,11 @@ pub async fn patch_item(
             };
             let event = ev_snap(&next, mutation);
             let st = status_event.as_ref().map(|(f, t)| {
-                (
+                Box::new((
                     next.session.clone().unwrap_or_default(),
                     f.clone(),
                     t.clone(),
-                )
+                ))
             });
             // AVE-36: a non-owner's append earns the owner a notice. Self-notes
             // and unattributed callers notify nobody (the automation that
@@ -15073,10 +15500,19 @@ pub async fn patch_item(
                 .filter(|r| !r.is_empty() && *r != caller_lane)
                 .filter(|r| Some(r.as_str()) != next.session.as_deref())
                 .filter(|_| bs::parse_status(&next.status) == Some(TaskStatus::Review));
+            let reviewer_progress_only = review_progress_stays_on_card(
+                next.reviewer.as_deref(),
+                &caller_lane,
+                bs::parse_status(&next.status) == Some(TaskStatus::Review),
+                appended_note_for_reviewer.as_deref(),
+            );
             let progress_notify = appended_note.and_then(|note| {
                 let owner = next.session.clone().unwrap_or_default();
-                (!owner.is_empty() && !caller_lane.is_empty() && owner != caller_lane)
-                    .then(|| (owner, next.title.clone(), note))
+                (!owner.is_empty()
+                    && (!caller_lane.is_empty() || notify_human)
+                    && owner != caller_lane
+                    && !reviewer_progress_only)
+                    .then(|| Box::new((owner, next.title.clone(), note)))
             });
             // A NOTE ON AN ARCHIVED CARD REACHES NOBODY, AND THE WRITE SUCCEEDS
             // (ts-gke, 2026-08-31).
@@ -15133,6 +15569,12 @@ pub async fn patch_item(
                     advisories,
                     status_transition: st,
                     progress_notify,
+                    wake_state_changed: status_event.is_some()
+                        || row.blocked_on.as_deref().map(str::trim).unwrap_or("")
+                            != next.blocked_on.as_deref().map(str::trim).unwrap_or(""),
+                    wake_verdict: appended_note_for_reviewer
+                        .as_deref()
+                        .is_some_and(is_review_verdict_note),
                     // FIRE ON THE TRANSITION INTO REVIEW, not only on a note
                     // append (AMUX-3771, second pass, found by backend).
                     //
@@ -15322,6 +15764,8 @@ pub async fn patch_item(
             advisories,
             status_transition,
             progress_notify,
+            wake_state_changed,
+            wake_verdict,
             reviewer_notify,
         }) => {
             body["applied"] = json!(true);
@@ -15346,7 +15790,7 @@ pub async fn patch_item(
             // AVE-36: the note landed; now say honestly whether the OWNER was
             // told. "progress noted" with nobody notified is how three confirms
             // in a row went unread on a card its owner was actively working.
-            if let Some((owner, title, note)) = progress_notify {
+            if let Some((owner, title, note)) = progress_notify.map(|b| *b) {
                 if !crate::api::session_verbs::is_running(&owner).await {
                     body["owner_notified"] = json!(false);
                     body["owner_notify_reason"] = json!(format!(
@@ -15354,43 +15798,57 @@ pub async fn patch_item(
                          nobody was told; re-run `amux board ask {id}` when they are up if it \
                          needs their attention"
                     ));
-                    // THE NOTE'S CONTENT IS PART OF THE KEY (AMUX-3935).
-                    //
-                    // The key was (owner, card, author) with a 10-minute window, which
-                    // collapses "the same note twice" and "a second, DIFFERENT note
-                    // about the same card" into one case. A review conversation is
-                    // necessarily the second kind: context first, then the verdict that
-                    // rests on it — so the later message is systematically the
-                    // higher-value one, and it is the one that was dropped.
-                    //
-                    // Two instances on 2026-08-30, both from mixpeek-homepage-claude,
-                    // both with that ordering. The first dropped a review verdict
-                    // carrying a BLOCKING condition on how AMUX-3920 should close; it
-                    // reached me only because they appended a pointer to a third card.
-                    // The second dropped a verification result on AMUX-3933 — and the
-                    // note it suppressed was their close-out on THIS defect, which is
-                    // as self-demonstrating as it gets.
-                    //
-                    // Flood protection is preserved exactly: a burst of IDENTICAL
-                    // appends still collapses to one notice. What no longer collapses is
-                    // a note that says something new.
-                } else if !progress_notify_once(&format!(
-                    "{owner}|{id}|{caller_for_notify}|{:x}",
-                    {
-                        use std::hash::{Hash, Hasher};
-                        let mut h = std::collections::hash_map::DefaultHasher::new();
-                        note.hash(&mut h);
-                        h.finish()
-                    }
-                )) {
-                    body["owner_notified"] = json!(false);
-                    body["owner_notify_reason"] = json!(
+                } else {
+                    match wake_throttle(
+                        &owner,
+                        &caller_for_notify,
+                        wake_state_changed,
+                        wake_verdict,
+                    ) {
+                        Err(why) => {
+                            // AMUX-364: batched wakes. The note is saved; only the
+                            // extra turn-boundary interruption is withheld.
+                            body["owner_notified"] = json!(false);
+                            body["owner_notify_reason"] = json!(why);
+                        }
+                        Ok(wake_permit) => {
+                            // THE NOTE'S CONTENT IS PART OF THE KEY (AMUX-3935).
+                            //
+                            // The key was (owner, card, author) with a 10-minute window, which
+                            // collapses "the same note twice" and "a second, DIFFERENT note
+                            // about the same card" into one case. A review conversation is
+                            // necessarily the second kind: context first, then the verdict that
+                            // rests on it — so the later message is systematically the
+                            // higher-value one, and it is the one that was dropped.
+                            //
+                            // Two instances on 2026-08-30, both from mixpeek-homepage-claude,
+                            // both with that ordering. The first dropped a review verdict
+                            // carrying a BLOCKING condition on how AMUX-3920 should close; it
+                            // reached me only because they appended a pointer to a third card.
+                            // The second dropped a verification result on AMUX-3933 — and the
+                            // note it suppressed was their close-out on THIS defect, which is
+                            // as self-demonstrating as it gets.
+                            //
+                            // Flood protection is preserved exactly: a burst of IDENTICAL
+                            // appends still collapses to one notice. What no longer collapses is
+                            // a note that says something new.
+                            if !progress_notify_once(&format!(
+                                "{owner}|{id}|{caller_for_notify}|{:x}",
+                                {
+                                    use std::hash::{Hash, Hasher};
+                                    let mut h = std::collections::hash_map::DefaultHasher::new();
+                                    note.hash(&mut h);
+                                    h.finish()
+                                }
+                            )) {
+                                body["owner_notified"] = json!(false);
+                                body["owner_notify_reason"] = json!(
                         "an IDENTICAL note from you on this card was already delivered in the \
                          last 10 minutes (deduped); the note itself is saved. A note with \
                          different text always delivers (AMUX-3935)."
                     );
-                } else {
-                    let prompt = format!(
+                            } else {
+                                let prompt = format!(
                         // "[board note on ...]", NOT "[amux board note on ...]".
                         // There is no `note` verb; the old header read as a
                         // command a lane could run, in the one position — the
@@ -15403,45 +15861,49 @@ pub async fn patch_item(
                          is delivery of a peer's note, not a status request.)",
                         title.chars().take(60).collect::<String>()
                     );
-                    // REPORT WHAT THE ENQUEUE ACTUALLY DID (AMUX-3938). This
-                    // was `let _ =` followed by an unconditional
-                    // `owner_notified: true`, so the sender was told the owner
-                    // had been notified even when the chokepoint REFUSED — an
-                    // isolated lane, an archived lane, a permanently blocked
-                    // target. That is the same sender/recipient disagreement
-                    // this card family is about: from the sender it looked
-                    // delivered, from the owner it never arrived, and neither
-                    // side could see the mismatch. `steer_enqueue` is
-                    // `#[must_use]` precisely so this is a decision, not an
-                    // oversight; the honest handling is to pass the refusal on.
-                    match crate::api::session_verbs::steer_enqueue(
-                        &state,
-                        &owner,
-                        &prompt,
-                        "board-progress",
-                        &caller_for_notify,
-                    )
-                    .await
-                    {
-                        Ok(_) => {
-                            body["owner_notified"] = json!(true);
-                            body["owner_notify_note"] = json!(format!(
-                                "{owner} will see the note at their next turn boundary"
-                            ));
-                        }
-                        Err(reason) => {
-                            body["owner_notified"] = json!(false);
-                            body["owner_notify_reason"] = json!(format!(
+                                // REPORT WHAT THE ENQUEUE ACTUALLY DID (AMUX-3938). This
+                                // was `let _ =` followed by an unconditional
+                                // `owner_notified: true`, so the sender was told the owner
+                                // had been notified even when the chokepoint REFUSED — an
+                                // isolated lane, an archived lane, a permanently blocked
+                                // target. That is the same sender/recipient disagreement
+                                // this card family is about: from the sender it looked
+                                // delivered, from the owner it never arrived, and neither
+                                // side could see the mismatch. `steer_enqueue` is
+                                // `#[must_use]` precisely so this is a decision, not an
+                                // oversight; the honest handling is to pass the refusal on.
+                                match crate::api::session_verbs::steer_enqueue(
+                                    &state,
+                                    &owner,
+                                    &prompt,
+                                    "board-progress",
+                                    &caller_for_notify,
+                                )
+                                .await
+                                {
+                                    Ok(_) => {
+                                        wake_permit.finish(Some(wake_now()));
+                                        body["owner_notified"] = json!(true);
+                                        body["owner_notify_note"] = json!(format!(
+                                            "{owner} will see the note at their next turn boundary"
+                                        ));
+                                    }
+                                    Err(reason) => {
+                                        body["owner_notified"] = json!(false);
+                                        body["owner_notify_reason"] = json!(format!(
                                 "the note is saved on the card, but {owner} could NOT be \
                                  notified: {reason}"
                             ));
-                            tracing::warn!(
-                                board_note_undelivered = %owner,
-                                card = %id,
-                                sender = %caller_for_notify,
-                                reason = reason,
-                                "board note saved but owner not notified"
-                            );
+                                        tracing::warn!(
+                                            board_note_undelivered = %owner,
+                                            card = %id,
+                                            sender = %caller_for_notify,
+                                            reason = reason,
+                                            "board note saved but owner not notified"
+                                        );
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -15516,33 +15978,54 @@ pub async fn patch_item(
                             body.get("id").and_then(Value::as_str).unwrap_or(""),
                             title.chars().take(60).collect::<String>()
                         );
-                        match crate::api::session_verbs::steer_enqueue(
-                            &state,
+                        // AMUX-364: same per-lane 15 minute limit as the owner
+                        // path. Entering review (empty note), a status or
+                        // blocked_on change or a verdict always delivers, so a
+                        // review request is never stranded by the throttle.
+                        let review_request =
+                            note.trim().is_empty() || is_explicit_review_request(&note);
+                        let reservation = wake_throttle(
                             &reviewer,
-                            &prompt,
-                            "board-progress",
                             &caller_for_notify,
-                        )
-                        .await
-                        {
-                            Ok(_) => {
-                                body["reviewer_notified"] = json!(true);
-                                body["reviewer_notify_note"] = json!(format!(
-                                    "{reviewer} will see the review request at their next turn \
-                                     boundary"
-                                ));
-                            }
-                            Err(reason) => {
+                            wake_state_changed || review_request,
+                            wake_verdict,
+                        );
+                        match reservation {
+                            Err(why) => {
                                 body["reviewer_notified"] = json!(false);
-                                body["reviewer_notify_reason"] = json!(format!(
-                                    "the note is on the card, but reviewer '{reviewer}' could \
-                                     NOT be notified: {reason}"
-                                ));
-                                tracing::warn!(
-                                    reviewer_undelivered = %reviewer,
-                                    reason = reason,
-                                    "board note: review request not delivered"
-                                );
+                                body["reviewer_notify_reason"] = json!(why);
+                            }
+                            Ok(wake_permit) => {
+                                match crate::api::session_verbs::steer_enqueue(
+                                    &state,
+                                    &reviewer,
+                                    &prompt,
+                                    "board-progress",
+                                    &caller_for_notify,
+                                )
+                                .await
+                                {
+                                    Ok(_) => {
+                                        wake_permit.finish(Some(wake_now()));
+                                        body["reviewer_notified"] = json!(true);
+                                        body["reviewer_notify_note"] = json!(format!(
+                                            "{reviewer} will see the review request at their next turn \
+                                             boundary"
+                                        ));
+                                    }
+                                    Err(reason) => {
+                                        body["reviewer_notified"] = json!(false);
+                                        body["reviewer_notify_reason"] = json!(format!(
+                                            "the note is on the card, but reviewer '{reviewer}' could \
+                                             NOT be notified: {reason}"
+                                        ));
+                                        tracing::warn!(
+                                            reviewer_undelivered = %reviewer,
+                                            reason = reason,
+                                            "board note: review request not delivered"
+                                        );
+                                    }
+                                }
                             }
                         }
                     }
@@ -15579,7 +16062,7 @@ pub async fn patch_item(
             // no-ops unless the text names a MSG id.
             let reached_done = status_transition
                 .as_ref()
-                .is_some_and(|(_, _, to)| matches!(to.as_str(), "done" | "verified"));
+                .is_some_and(|b| matches!(b.2.as_str(), "done" | "verified"));
             if capture_note.contains("MSG-") || reached_done {
                 let st = state.clone();
                 let (card, note) = (id.clone(), capture_note.clone());
@@ -15601,7 +16084,7 @@ pub async fn patch_item(
                 });
             }
             // REACTIVE DRIVE through the same gates as the periodic sweep.
-            if let Some((session, _from, to)) = status_transition {
+            if let Some((session, _from, to)) = status_transition.map(|b| *b) {
                 if matches!(to.as_str(), "done" | "verified" | "discarded") && !session.is_empty() {
                     let st = state.clone();
                     crate::db::interactions::spawn(async move {
@@ -15950,6 +16433,33 @@ mod af701_archive_guard_tests {
             eprintln!("route {id} -> {status}: {}", String::from_utf8_lossy(&b));
         }
         status
+    }
+
+    #[tokio::test]
+    async fn admission_version_survives_progress_patch_but_not_spec_edits() {
+        let (state, store) = fixture();
+        let id = seed(&store, "lane", "todo");
+        let version = crate::db::attempts::card_version(&store.read().unwrap(), &id).unwrap();
+        for note in ["first failure", "second failure"] {
+            assert_eq!(
+                route(&state, &id, owner_headers("lane"), json!({"desc_append": note})).await,
+                StatusCode::OK
+            );
+            assert_eq!(
+                crate::db::attempts::card_version(&store.read().unwrap(), &id).as_deref(),
+                Some(version.as_str()),
+                "a progress append must not mint a fresh admission version"
+            );
+        }
+        assert_eq!(
+            route(&state, &id, owner_headers("lane"), json!({"title": "revised work"})).await,
+            StatusCode::OK
+        );
+        assert_ne!(
+            crate::db::attempts::card_version(&store.read().unwrap(), &id).as_deref(),
+            Some(version.as_str()),
+            "a spec edit must mint a fresh admission version"
+        );
     }
 
     // Ethan, 2026-09-28: "whenever we approve it needs to be saved across the harness".
@@ -16337,6 +16847,32 @@ mod af701_archive_guard_tests {
         assert_eq!(current(&store, &id).status, "doing");
         assert_eq!(route(&state, &id, me(), done("`pytest server/tests/unit/test_budget.py` -> 3 passed at 3054da0b8a1")).await, StatusCode::OK);
         assert_eq!(current(&store, &id).status, "done");
+    }
+
+    /// amux-security, red-team run 7: a worker that drops its header could
+    /// file a card on any lane's board. With an owner credential configured, a
+    /// headerless card for a lane needs the owner's proof; an unassigned card,
+    /// and every card on a host with no credential, are created as before.
+    #[tokio::test]
+    async fn a_headerless_card_on_a_lanes_board_needs_the_owners_proof() {
+        use crate::api::human_proof::{test_override, Mode, OWNER_PROOF_HEADER};
+        let (state, _store) = fixture();
+        let card = |t: &str, s: &str| Json(json!({"title": t, "session": s}));
+        let g = test_override::set(Mode::Report, true);
+        let r = create_item(State(state.clone()), HeaderMap::new(), card("headerless card for lane x", "lane-x")).await;
+        assert_eq!(r.status(), StatusCode::FORBIDDEN);
+        let b = axum::body::to_bytes(r.into_body(), 1 << 16).await.unwrap();
+        assert!(String::from_utf8_lossy(&b).contains("cross_board_create_unproven"));
+        let mut owner = HeaderMap::new();
+        owner.insert(OWNER_PROOF_HEADER, axum::http::HeaderValue::from_static("1"));
+        let r = create_item(State(state.clone()), owner, card("owner card for lane x", "lane-x")).await;
+        assert!(r.status().is_success(), "the owner's proven request files it: {}", r.status());
+        let r = create_item(State(state.clone()), HeaderMap::new(), card("unassigned headerless card", "")).await;
+        assert!(r.status().is_success(), "an unassigned card reaches no lane: {}", r.status());
+        drop(g);
+        let _g = test_override::set(Mode::Report, false);
+        let r = create_item(State(state.clone()), HeaderMap::new(), card("card on a host with no credential", "lane-x")).await;
+        assert!(r.status().is_success(), "no owner credential, so nothing to prove: {}", r.status());
     }
 
     /// Contract A3 (AH-389): once an epic's done line is frozen, a worker

@@ -87,6 +87,9 @@ test('the text still goes in when the server cannot be reached, and a selection 
   await input.evaluate((t: HTMLTextAreaElement) => t.setSelectionRange(4, 9));
   await page.route('**/api/dictate', route => route.fulfill({ status: 500, json: { error: 'down' } }));
   await page.evaluate(() => (window as any)._hkNativeKey('Globe Hold', {}));
+  // Each take is started (after the saved settings are read) before the app answers it.
+  const starts = async () => (await asked(page)).filter(op => op === 'start').length;
+  await expect.poll(starts).toBe(1);
   await page.evaluate(() => (window as any)._hkNativeKey('Globe Release'));
   await app(page, { type: 'done', text: 'right', ms: 900, finish_ms: 40 });
   await expect(input).toHaveValue('say right here');
@@ -94,6 +97,7 @@ test('the text still goes in when the server cannot be reached, and a selection 
   // Words dictated before a word get a space after them.
   await input.evaluate((t: HTMLTextAreaElement) => { t.value = 'world'; t.setSelectionRange(0, 0); });
   await page.evaluate(() => (window as any)._hkNativeKey('Globe Hold', {}));
+  await expect.poll(starts).toBe(2);
   await page.evaluate(() => (window as any)._hkNativeKey('Globe Release'));
   await app(page, { type: 'done', text: 'Hello', ms: 900, finish_ms: 40 });
   await expect(input).toHaveValue('Hello world');
@@ -117,6 +121,10 @@ test('a take that fails says why in the pill, then the pill goes', async ({ page
   await settle(page);
   await box(page, '', 0);
   await page.evaluate(() => (window as any)._hkNativeKey('Globe Hold', {}));
+  // The app answers a take it was asked to start: the page reads the saved
+  // dictation settings first, so an error sent before that start was
+  // overwritten by it and the pill never closed.
+  await expect.poll(() => asked(page)).toContain('start');
   await app(page, { type: 'error', why: 'The microphone is off for amux.' });
   await expect(page.locator('#dict-popup-status')).toHaveText('The microphone is off for amux.');
   await expect(page.locator('#dict-popup')).not.toHaveClass(/open/, { timeout: 6000 });
@@ -130,7 +138,7 @@ test('with Wispr Flow running, holding 🌐 is left to it and amux says so once'
   await expect(page.locator('.toast', { hasText: 'Wispr Flow' })).toHaveCount(1);
   // 🌐🌐 still dictates with amux.
   expect(await page.evaluate(() => (window as any)._hkNativeKey('Globe Globe', { wispr: true }))).toBe('ran');
-  expect(await asked(page)).toEqual(['start']);
+  await expect.poll(() => asked(page)).toEqual(['start']);
   await page.evaluate(() => (window as any)._dictClosePopup(true));
 });
 
@@ -167,13 +175,15 @@ test('a start the app refuses as busy clears the pill and says why', async ({ pa
   await box(page, '', 0);
   await page.evaluate(() => (window as any)._hkNativeKey('Globe Globe', {}));
   await app(page, { type: 'busy' });
-  await expect(page.locator('#dict-popup-status')).toHaveText('Dictation is already running in another tab');
+  await expect(page.locator('#dict-popup-status')).toHaveText('Dictation is already running here');
   expect(await page.evaluate(() => (globalThis as any).eval('_dictRecording'))).toBe(false);
 });
 
-// Owner, 2026-11-17: "There should also only be one dictation running per amux
-// client." Two pages of one browser: starting in the second stops the first.
-test('starting a take in another tab stops the take running here', async ({ page, context }) => {
+// Owner, 2026-12-11: "Both windows must be able to dictate, each into its own
+// composer" (AF-1802; it replaces 2026-11-17's one take per client). Two pages
+// of one app: the second starts its own take and the first keeps recording;
+// each stop and cancel names its own take, so neither ends the other's.
+test('two pages each dictate at once, and each stop names its own take', async ({ page, context }) => {
   await settle(page);
   await box(page, 'x', 1);
   await page.evaluate(() => (window as any)._hkNativeKey('Globe Globe', {}));
@@ -182,7 +192,15 @@ test('starting a take in another tab stops the take running here', async ({ page
   await settle(other);
   await box(other, 'y', 1);
   await other.evaluate(() => (window as any)._hkNativeKey('Globe Globe', {}));
-  await expect.poll(() => asked(page)).toEqual(['start', 'stop']);
   expect(await asked(other)).toEqual(['start']);
+  await page.waitForTimeout(300);
+  expect(await asked(page)).toEqual(['start']);   // the first take was not stopped
+  const takeOf = (p: Page) => p.evaluate(() => (window as any)._asked.filter((m: any) => m.op === 'start')[0].take);
+  const [a, b] = [await takeOf(page), await takeOf(other)];
+  expect(a).not.toEqual(b);
+  expect(await other.evaluate(() => (window as any)._hkNativeKey('Globe', {}))).toBe('stopped');
+  const stops = await other.evaluate(() => (window as any)._asked.filter((m: any) => m.op === 'stop'));
+  expect(stops.map((m: any) => m.take)).toEqual([b]);
+  expect(await page.evaluate(() => (globalThis as any).eval('_dictRecording'))).toBe(true);
   await other.close();
 });

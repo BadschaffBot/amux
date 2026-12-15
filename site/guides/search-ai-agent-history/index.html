@@ -12,17 +12,20 @@
   <meta property="og:title" content="Search AI Agent History — Find What Your Claude Code Sessions Did (2026)">
   <meta property="og:description" content="Full-text search across all AI agent sessions, terminal logs, and chat transcripts in amux. Find errors, file changes, and decisions from any session — instantly, from desktop or phone.">
   <meta property="og:url" content="https://amux.io/guides/search-ai-agent-history/">
-  <meta property="og:image" content="https://amux.io/og-image.png">
+  <meta property="og:image" content="https://amux.io/og/guides-search-ai-agent-history.jpg">
+  <meta property="og:image:alt" content="Search AI Agent History">
+  <meta property="og:image:height" content="630">
+  <meta property="og:image:width" content="1200">
   <meta property="og:type" content="article">
   <meta name="twitter:card" content="summary_large_image">
   <meta name="twitter:title" content="Search AI Agent History — Find What Your Claude Code Sessions Did (2026)">
   <meta name="twitter:description" content="Full-text search across all AI agent sessions, terminal logs, and chat transcripts in amux. Find errors, decisions, and file changes across any session — instantly.">
-  <meta name="twitter:image" content="https://amux.io/og-image.png">
+  <meta name="twitter:image" content="https://amux.io/og/guides-search-ai-agent-history.jpg">
   <link rel="alternate" type="application/rss+xml" title="amux Blog" href="https://amux.io/blog/rss.xml">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600;700&family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="/style.css">
+  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600;700&family=IBM+Plex+Mono:wght@400;500;600&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="/style.css?v=20261212">
 
   <script type="application/ld+json">
   {
@@ -47,7 +50,7 @@
     "dateModified": "2026-10-13",
     "author": {"@type": "Organization", "name": "amux", "url": "https://amux.io"},
     "publisher": {"@type": "Organization", "name": "amux", "url": "https://amux.io"},
-    "image": "https://amux.io/og-image.png",
+    "image": "https://amux.io/og/guides-search-ai-agent-history.jpg",
     "keywords": ["search AI agent history", "search Claude Code sessions", "find what AI agent did", "search coding agent output", "FTS5 agent search"]
   }
   </script>
@@ -149,8 +152,9 @@
     ]
   }
   </script>
-  <link rel="stylesheet" href="/nav.css?v=20261108">
-  <script src="/site.js?v=20261108"></script>
+  <link rel="stylesheet" href="/nav.css?v=20261212">
+  <meta property="og:site_name" content="amux">
+  <script src="/site.js?v=20261212"></script>
 </head>
 <body>
   <header class="site-header">
@@ -165,11 +169,13 @@
           <a href="/solutions/healthcare-recruiting/" data-cta-loc="nav-solutions-healthcare-recruiting">Healthcare recruiting</a>
           <a href="/solutions/dental-practices/" data-cta-loc="nav-solutions-dental-practices">Dental practices</a>
           <a href="/solutions/merchant-cash-advance/" data-cta-loc="nav-solutions-merchant-cash-advance">Merchant cash advance</a>
+          <a href="/solutions/property-management/" data-cta-loc="nav-solutions-property-management">Property management</a>
+          <a href="/solutions/home-services/" data-cta-loc="nav-solutions-home-services">HVAC and home services</a>
           <a href="/solutions/" class="nd-all" data-cta-loc="nav-solutions-all">All solutions &rarr;</a>
-          <div class="nd-more" data-cta-loc="nav-menu"><a href="/demos/">demos</a><a href="/docs/">docs</a><a href="/pricing/">pricing</a></div>
+          <div class="nd-more" data-cta-loc="nav-menu"><a href="/features/">features</a><a href="/docs/">docs</a><a href="/pricing/">pricing</a></div>
         </div>
       </details>
-      <a href="/demos/" class="hide-mobile">demos</a>
+      <a href="/features/" class="hide-mobile">features</a>
       <a href="/docs/" class="hide-mobile">docs</a>
       <a href="/pricing/" class="hide-mobile">pricing</a>
       <div class="theme-pick">
@@ -180,8 +186,7 @@
           <button type="button" role="menuitemradio" aria-checked="false" data-theme-set="dark"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></svg>Dark</button>
         </div>
       </div>
-      <a href="/#get" class="nav-cta nav-cta-primary">Get started</a>
-      <a href="https://github.com/mixpeek/amux" target="_blank" rel="noopener" class="nav-cta nav-gh" aria-label="Star amux on GitHub"><span class="gh-label">GitHub</span> <span class="gh-stars" id="gh-stars">★</span></a>
+      <a href="https://github.com/mixpeek/amux" target="_blank" rel="noopener" class="nav-cta nav-gh" aria-label="Star amux on GitHub"><span class="gh-label">GitHub</span> <span class="gh-stars" id="gh-stars"></span></a>
     </nav>
   </header>
   <main>
@@ -294,38 +299,38 @@ curl -sk "$AMUX_URL/api/search?q=test+failure&since_h=24"</code></pre>
       <tbody>
         <tr style="border-bottom:1px solid var(--border);">
           <td style="padding:0.75rem 1rem;">Know roughly what happened, not when</td>
-          <td style="text-align:center;padding:0.75rem;">✓ Best</td>
+          <td style="text-align:center;padding:0.75rem;"><svg class="ic ic-yes" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" role="img" aria-label="Yes"><path d="M20 6 9 17l-5-5" /></svg> Best</td>
           <td style="text-align:center;padding:0.75rem;">–</td>
         </tr>
         <tr style="border-bottom:1px solid var(--border);">
           <td style="padding:0.75rem 1rem;">Review what an agent is doing right now</td>
           <td style="text-align:center;padding:0.75rem;">–</td>
-          <td style="text-align:center;padding:0.75rem;">✓ Best</td>
+          <td style="text-align:center;padding:0.75rem;"><svg class="ic ic-yes" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" role="img" aria-label="Yes"><path d="M20 6 9 17l-5-5" /></svg> Best</td>
         </tr>
         <tr style="border-bottom:1px solid var(--border);">
           <td style="padding:0.75rem 1rem;">Find an error across multiple sessions</td>
-          <td style="text-align:center;padding:0.75rem;">✓ Best</td>
+          <td style="text-align:center;padding:0.75rem;"><svg class="ic ic-yes" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" role="img" aria-label="Yes"><path d="M20 6 9 17l-5-5" /></svg> Best</td>
           <td style="text-align:center;padding:0.75rem;">–</td>
         </tr>
         <tr style="border-bottom:1px solid var(--border);">
           <td style="padding:0.75rem 1rem;">Read an agent's full reasoning on a task</td>
           <td style="text-align:center;padding:0.75rem;">–</td>
-          <td style="text-align:center;padding:0.75rem;">✓ Best</td>
+          <td style="text-align:center;padding:0.75rem;"><svg class="ic ic-yes" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" role="img" aria-label="Yes"><path d="M20 6 9 17l-5-5" /></svg> Best</td>
         </tr>
         <tr style="border-bottom:1px solid var(--border);">
           <td style="padding:0.75rem 1rem;">Verify a specific event happened</td>
-          <td style="text-align:center;padding:0.75rem;">✓ Best</td>
-          <td style="text-align:center;padding:0.75rem;">✓</td>
+          <td style="text-align:center;padding:0.75rem;"><svg class="ic ic-yes" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" role="img" aria-label="Yes"><path d="M20 6 9 17l-5-5" /></svg> Best</td>
+          <td style="text-align:center;padding:0.75rem;"><svg class="ic ic-yes" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" role="img" aria-label="Yes"><path d="M20 6 9 17l-5-5" /></svg></td>
         </tr>
         <tr style="border-bottom:1px solid var(--border);">
           <td style="padding:0.75rem 1rem;">Trace a file change across agents</td>
-          <td style="text-align:center;padding:0.75rem;">✓ Best</td>
+          <td style="text-align:center;padding:0.75rem;"><svg class="ic ic-yes" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" role="img" aria-label="Yes"><path d="M20 6 9 17l-5-5" /></svg> Best</td>
           <td style="text-align:center;padding:0.75rem;">–</td>
         </tr>
         <tr>
           <td style="padding:0.75rem 1rem;">Watch live output as it streams</td>
           <td style="text-align:center;padding:0.75rem;">–</td>
-          <td style="text-align:center;padding:0.75rem;">✓ Best</td>
+          <td style="text-align:center;padding:0.75rem;"><svg class="ic ic-yes" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" role="img" aria-label="Yes"><path d="M20 6 9 17l-5-5" /></svg> Best</td>
         </tr>
       </tbody>
     </table>

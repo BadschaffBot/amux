@@ -14,7 +14,8 @@
 // CDP_NO_RELAY=1 connects directly. amux saved profiles (AMUX_PROFILE/CDP_PORT)
 // never show the modal and never use the relay.
 
-import { readFileSync, writeFileSync, unlinkSync, existsSync, mkdirSync, openSync } from 'fs';
+import { readFileSync, writeFileSync, unlinkSync, existsSync, mkdirSync, openSync, realpathSync } from 'fs';
+import { fileURLToPath } from 'url';
 import { homedir } from 'os';
 import { resolve } from 'path';
 import { spawn, execFileSync } from 'child_process';
@@ -48,11 +49,27 @@ const RUNTIME_SCOPE = process.env.CDP_PORT
 const RUNTIME_DIR = RUNTIME_SCOPE ? resolve(RUNTIME_BASE, RUNTIME_SCOPE) : RUNTIME_BASE;
 try { mkdirSync(RUNTIME_DIR, { recursive: true, mode: 0o700 }); } catch {}
 const PAGES_CACHE = resolve(RUNTIME_DIR, 'pages.json');
+// The tabs a worker opened, so it can close them when it is done (GitHub #469:
+// "a million chrome windows", nothing closed what workers left behind).
+const WORKER = (process.env.AMUX_SESSION || '').replace(/[^a-zA-Z0-9_.@-]/g, '_');
+const TABS_FILE = WORKER ? resolve(RUNTIME_DIR, `tabs-${WORKER}.json`) : '';
+function workerTabs() {
+  try { return JSON.parse(readFileSync(TABS_FILE, 'utf8')); } catch { return []; }
+}
+function saveWorkerTabs(ids) {
+  if (TABS_FILE) writeFileSync(TABS_FILE, JSON.stringify(ids), { mode: 0o600 });
+}
+
+// The daemon protocol's version, in its socket name. A tab daemon outlives
+// the script it started from (20 min idle, forever on a busy tab), so a
+// daemon from before the outbound hold would run writes unchecked. A new
+// client never connects to an older daemon; it starts its own.
+const DAEMON_PROTO = 'og1';
 
 function sockPath(targetId) {
   return IS_WINDOWS
-    ? `\\\\.\\pipe\\cdp-${targetId}`
-    : resolve(RUNTIME_DIR, `cdp-${targetId}.sock`);
+    ? `\\\\.\\pipe\\cdp-${DAEMON_PROTO}-${targetId}`
+    : resolve(RUNTIME_DIR, `cdp-${DAEMON_PROTO}-${targetId}.sock`);
 }
 
 // DRIVE AN AMUX SAVED PROFILE (AMUX-3674).
@@ -611,6 +628,65 @@ async function loadAllStr(cdp, sid, selector, intervalMs = 1500) {
 }
 
 // Send a raw CDP command and return the result as JSON
+// ---------------------------------------------------------------------------
+// The outbound hold (owner, 12-11 via mxp-tubescience: "make sure responses go
+// thru the amux outbound approval flow"). A worker posted to Slack as Ethan
+// through `cdp eval` (a fetch to chat.postMessage with the page's token) and
+// nothing held it: the hold covered only the amux browser. Every command that
+// can put words on a page now asks amux first, as the calling worker, with the
+// page's URL: POST /api/outbound/check, the same gate the amux browser uses.
+// On a site that messages people (app.slack.com, x.com, linkedin.com, ...) it
+// passes only inside the window the owner's approval of an OUT-n opened for
+// this worker. If amux cannot answer, the write is refused: the hold fails
+// closed.
+// ---------------------------------------------------------------------------
+
+/// What the gate needs to judge a command, or null for one that cannot write.
+export function outboundAction(cmd, args) {
+  if (cmd === 'type') return { action: 'type', script: '' };
+  if (cmd === 'eval') return { action: 'eval', script: String(args[0] || '') };
+  if (cmd !== 'evalraw') return null;
+  const method = String(args[0] || '');
+  const params = String(args[1] || '');
+  if (method === 'Input.insertText' || method.startsWith('DOM.set') || method === 'DOM.removeNode'
+      || (method === 'Input.dispatchKeyEvent' && /"text"\s*:/.test(params))) {
+    return { action: 'type', script: '' };
+  }
+  if (method.startsWith('Runtime.') || method.startsWith('Network.') || method.startsWith('Fetch.')
+      || method.startsWith('Page.addScript')) {
+    return { action: 'eval', script: params || method };
+  }
+  return null;
+}
+
+function amuxBase() {
+  try { return execFileSync('amux', ['url'], { encoding: 'utf8', timeout: 5000 }).trim(); }
+  catch { return (process.env.AMUX_URL || 'https://localhost:8824').trim(); }
+}
+
+/// Null when amux lets `worker` run this command on `url`; else the refusal.
+function outboundRefusal(worker, url, gate) {
+  let status = '', body = '';
+  try {
+    const out = execFileSync('curl', ['-sk', '--max-time', '10', '-w', '\n%{http_code}', '-X', 'POST',
+      '-H', 'Content-Type: application/json', '-H', `X-Amux-Session: ${worker}`,
+      '--data-binary', '@-', `${amuxBase()}/api/outbound/check`],
+      { encoding: 'utf8', timeout: 15000, input: JSON.stringify({ url, action: gate.action, script: gate.script, via: 'cdp' }) });
+    const nl = out.lastIndexOf('\n');
+    body = out.slice(0, nl); status = out.slice(nl + 1).trim();
+  } catch (e) {
+    status = '000'; body = String(e.message || e);
+  }
+  if (status === '200') return null;
+  let msg = `amux could not check the outbound hold (HTTP ${status}), so this write is refused`;
+  try {
+    const v = JSON.parse(body);
+    if (v.code) msg = `${v.code}: ${v.error || ''}${v.next ? `\nNext: ${v.next}` : ''}`;
+  } catch {}
+  process.stderr.write(`[amux] verdict=cdp_outbound_refused worker=${worker} http=${status}\n`);
+  return msg;
+}
+
 async function evalRawStr(cdp, sid, method, paramsJson) {
   if (!method) throw new Error('CDP method required (e.g. "DOM.getDocument")');
   let params = {};
@@ -754,10 +830,16 @@ async function runDaemon(targetId) {
   }
 
   // Handle a command
-  async function handleCommand({ cmd, args }) {
+  async function handleCommand({ cmd, args, worker }) {
     resetIdle();
     try {
       let result;
+      const gate = outboundAction(cmd, args);
+      if (gate) {
+        const info = await cdp.send('Target.getTargetInfo', { targetId });
+        const refused = outboundRefusal(worker || 'unattributed-cdp', info?.targetInfo?.url || '', gate);
+        if (refused) return { ok: false, error: refused };
+      }
       switch (cmd) {
         case 'list': {
           const pages = await getPages(cdp);
@@ -969,8 +1051,9 @@ Usage: cdp <command> [args]
                                     Optional interval in ms between clicks (default 1500)
   evalraw <target> <method> [json]  Send a raw CDP command; returns JSON result
                                     e.g. evalraw <t> "DOM.getDocument" '{}'
-  open  [url]                       Open a new tab (default: about:blank)
+  open  [url] [--no-wait]           Open a new tab (default: about:blank) and wait for it to load
   close <target>                    Close a tab (Target.closeTarget)
+  close-mine                        Close every tab this worker (AMUX_SESSION) opened
                                     Note: each new tab triggers a fresh "Allow debugging?" prompt
   stop  [target]                    Stop daemon(s)
 
@@ -1114,7 +1197,8 @@ async function main() {
 
   // Open new tab
   if (cmd === 'open') {
-    const url = args[0] || 'about:blank';
+    const noWait = args.includes('--no-wait');
+    const url = args.filter(a => a !== '--no-wait')[0] || 'about:blank';
     const cdp = new CDP();
     await cdp.connect(getWsUrl());
     // A worker's tab goes in a new background window. A plain createTarget lands
@@ -1124,7 +1208,22 @@ async function main() {
     // AMUX_SESSION) it still opens where you are looking.
     const worker = !!process.env.AMUX_SESSION;
     const { targetId } = await cdp.send('Target.createTarget', worker ? { url, newWindow: true, background: true } : { url });
-    if (worker) process.stderr.write(`[amux] opened in a background window, not your active one (worker ${process.env.AMUX_SESSION})\n`);
+    // OFF THE OWNER'S SCREEN (owner, 12-11: "worker clicks and typing never
+    // land on the screen Ethan is using"). The background window is minimized
+    // at once, so it never sits in front of him; CDP input and screenshots
+    // reach the page without the window being shown.
+    let desktop = 'owner Chrome, active window';
+    if (worker) {
+      desktop = 'owner Chrome, background window';
+      try {
+        const { windowId } = await cdp.send('Browser.getWindowForTarget', { targetId });
+        await cdp.send('Browser.setWindowBounds', { windowId, bounds: { windowState: 'minimized' } });
+        desktop = 'owner Chrome, minimized window';
+      } catch (e) {
+        process.stderr.write(`[amux] verdict=cdp_minimize_failed: ${e.message}\n`);
+      }
+      process.stderr.write(`[amux] desktop: ${desktop} (worker ${process.env.AMUX_SESSION})\n`);
+    }
     // Refresh cache; new tab may not appear in getTargets immediately, so add it manually
     const pages = await getPages(cdp);
     if (!pages.some(p => p.targetId === targetId)) {
@@ -1132,7 +1231,50 @@ async function main() {
     }
     cdp.close();
     writeFileSync(PAGES_CACHE, JSON.stringify(pages), { mode: 0o600 });
-    console.log(`Opened new tab: ${targetId.slice(0, 8)}  ${url}`);
+    if (worker) saveWorkerTabs([...new Set([...workerTabs(), targetId])]);
+    // `open` used to return before the page loaded, so every worker followed it
+    // with a hand-written `sleep 6` to `sleep 9` (GitHub #469). It now returns
+    // when the load event has fired, like `nav`.
+    if (!noWait && url !== 'about:blank') {
+      const started = Date.now();
+      const conn = await getOrStartTabDaemon(targetId);
+      // Bounded like `nav` (NAVIGATION_TIMEOUT): a subresource that never
+      // completes holds the load event forever.
+      const limit = Number(process.env.CDP_OPEN_LOAD_TIMEOUT_MS) || NAVIGATION_TIMEOUT;
+      const r = await sendCommand(conn, { cmd: 'eval', args: [`new Promise(r => { if (document.readyState === 'complete') return r('complete'); addEventListener('load', () => r('complete'), { once: true }); setTimeout(() => r('timeout'), ${limit}); })`] });
+      if (!r.ok || r.result !== 'complete') {
+        const why = r.ok ? `did not finish loading within ${limit} ms (the tab is open; use it, or close it)` : `did not finish loading: ${r.error}`;
+        console.error(`Opened new tab: ${targetId.slice(0, 8)}  ${url}, but it ${why}`);
+        process.exitCode = 1;
+        return;
+      }
+      console.log(`Opened new tab: ${targetId.slice(0, 8)}  ${url}  (loaded in ${Date.now() - started} ms)`);
+    } else {
+      console.log(`Opened new tab: ${targetId.slice(0, 8)}  ${url}`);
+    }
+    if (worker) process.stderr.write(`[amux] close the tabs you opened when you are done: amux cdp close-mine\n`);
+    return;
+  }
+
+  // Close every tab this worker opened (GitHub #469).
+  if (cmd === 'close-mine') {
+    if (!WORKER) { console.error('close-mine needs AMUX_SESSION (the worker whose tabs to close)'); process.exit(1); }
+    const mine = workerTabs();
+    const cdp = new CDP();
+    await cdp.connect(getWsUrl());
+    const live = new Set((await getPages(cdp)).map(p => p.targetId));
+    let closed = 0;
+    for (const id of mine) {
+      if (!live.has(id)) continue;
+      try { await cdp.send('Target.closeTarget', { targetId: id }); closed++; } catch {}
+    }
+    const closedSet = new Set(mine);
+    writeFileSync(PAGES_CACHE, JSON.stringify((await getPages(cdp)).filter(p => !closedSet.has(p.targetId))), { mode: 0o600 });
+    cdp.close();
+    saveWorkerTabs([]);
+    process.stderr.write(`[amux] verdict=cdp_tabs_closed worker=${WORKER} closed=${closed} recorded=${mine.length}\n`);
+    console.log(`Closed ${closed} tab(s) ${WORKER} opened (${mine.length - closed} were already gone)`);
+    setTimeout(() => process.exit(0), 100);
     return;
   }
 
@@ -1147,7 +1289,9 @@ async function main() {
     const pages = await getPages(cdp);
     const target = resolvePrefix(prefix, pages.map(p => p.targetId), 'target');
     await cdp.send('Target.closeTarget', { targetId: target });
+    writeFileSync(PAGES_CACHE, JSON.stringify(pages.filter(p => p.targetId !== target)), { mode: 0o600 });
     cdp.close();
+    if (WORKER) saveWorkerTabs(workerTabs().filter(id => id !== target));
     console.log(`Closed tab ${target.slice(0, 8)}`);
     return;
   }
@@ -1176,8 +1320,28 @@ async function main() {
     console.error('No page list cached. Run "cdp list" first.');
     process.exit(1);
   }
-  const pages = JSON.parse(readFileSync(PAGES_CACHE, 'utf8'));
-  const targetId = resolvePrefix(targetPrefix, pages.map(p => p.targetId), 'target', 'Run "cdp list".');
+  let pages = JSON.parse(readFileSync(PAGES_CACHE, 'utf8'));
+  let targetId;
+  try {
+    targetId = resolvePrefix(targetPrefix, pages.map(p => p.targetId), 'target', 'Run "cdp list".');
+  } catch (e) {
+    if (!e.message.startsWith('No target')) throw e;
+    // The page cache is one file every caller rewrites, so another worker's
+    // `list` or `open` dropped a tab this caller had just opened and the next
+    // call answered "No target matching prefix" (GitHub #469). Ask Chrome.
+    const cdp = new CDP();
+    await cdp.connect(getWsUrl());
+    pages = await getPages(cdp);
+    cdp.close();
+    writeFileSync(PAGES_CACHE, JSON.stringify(pages), { mode: 0o600 });
+    const ids = pages.map(p => p.targetId);
+    if (!ids.some(id => id.toUpperCase().startsWith(targetPrefix.toUpperCase()))) {
+      process.stderr.write(`[amux] verdict=cdp_tab_gone target=${targetPrefix}\n`);
+      throw new Error(`Tab "${targetPrefix}" is not open in Chrome any more: it was closed, or Chrome discarded it. Open the page again with: amux cdp open <url>`);
+    }
+    process.stderr.write(`[amux] verdict=cdp_page_cache_refreshed target=${targetPrefix}\n`);
+    targetId = resolvePrefix(targetPrefix, ids, 'target', 'Run "cdp list".');
+  }
 
   const conn = await getOrStartTabDaemon(targetId);
 
@@ -1203,7 +1367,10 @@ async function main() {
     process.exit(1);
   }
 
-  const response = await sendCommand(conn, { cmd, args: cmdArgs });
+  // Who is asking, for the outbound hold: a daemon is shared by every worker
+  // that drives this tab, so the identity travels with each command.
+  const worker = (process.env.AMUX_SESSION || process.env.AMUX_WORKER || '').trim();
+  const response = await sendCommand(conn, { cmd, args: cmdArgs, worker });
 
   if (response.ok) {
     if (response.result) console.log(response.result);
@@ -1213,4 +1380,14 @@ async function main() {
   }
 }
 
-main().catch(e => { console.error(e.message); process.exit(1); });
+// Run only as a program, so a test can import outboundAction without
+// starting a command.
+// Real paths on both sides: `amux cdp` runs a snapshot under /var/folders,
+// which macOS links to /private/var, and node reports the resolved one.
+const isMain = (() => {
+  try { return realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url)); }
+  catch { return false; }
+})();
+if (isMain) {
+  main().catch(e => { console.error(e.message); process.exit(1); });
+}

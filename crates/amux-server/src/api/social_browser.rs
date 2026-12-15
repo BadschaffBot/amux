@@ -66,7 +66,52 @@ fn start_failure((status, error): (StatusCode, String)) -> Failure {
     }
 }
 
-const FEED: &str = "https://www.linkedin.com/feed/";
+/// The start request every browser publisher sends: HEADED. Headless Chrome
+/// names itself in its user agent ("HeadlessChrome/158"), and LinkedIn sends
+/// that browser to its sign-in wall with the same cookies a headed one is let
+/// in with (2026-12-09: the amux page's posts of 12-03, 12-04 and 12-09 all
+/// failed "showed no composer", and a headed start with the same profile
+/// landed on the feed). A headed start opens minimized on a desktop and falls
+/// back to headless on a host with no display (browser::launch).
+fn start_body(profile: &str, url: &str) -> Value {
+    json!({"profile": profile, "url": url, "session": SESSION, "join": true, "headless": false})
+}
+
+/// Whether `url` is a platform's sign-in page rather than the page asked for:
+/// the session was refused, which no retry fixes.
+fn signin_wall(url: &str) -> bool {
+    let u = url.to_ascii_lowercase();
+    ["linkedin.com/authwall", "linkedin.com/login", "linkedin.com/uas/login", "linkedin.com/checkpoint", "x.com/i/flow/login", "x.com/login"]
+        .iter()
+        .any(|w| u.contains(w))
+}
+
+/// Where the publisher's page actually is, for an error that has to say.
+async fn landed(state: &AppState) -> String {
+    eval(state, "location.href").await.ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default()
+}
+
+/// The refusal for a composer that never appeared, naming where the page went.
+/// A sign-in wall is logged as its own verdict so a sweep finds a signed-out
+/// publisher before the next scheduled post fails the same way.
+fn no_composer(platform: &str, who: &str, profile: &str, asked: &str, at: &str) -> Failure {
+    if signin_wall(at) {
+        tracing::warn!(platform, profile, landed = %at, verdict = "social_browser_signin_wall",
+            "the social publisher's browser was sent to the platform's sign-in page");
+        return Failure::refused(
+            StatusCode::FAILED_DEPENDENCY,
+            format!("{platform} sent the `{profile}` browser to its sign-in page ({at}) instead of {asked}: its session there was refused. Sign in to {platform} in Chrome, then POST /api/browser/sync-logins"),
+        );
+    }
+    Failure::refused(
+        StatusCode::FAILED_DEPENDENCY,
+        format!("{platform} showed no composer for {who} at {asked} (the page was at {at}): is the `{profile}` browser profile signed in (and an admin of the page)?"),
+    )
+}
+
+/// Opens the personal composer: the feed with its share box active, which
+/// LinkedIn redirects to /sharing/compose.
+const COMPOSE: &str = "https://www.linkedin.com/feed/?shareActive=true";
 /// LinkedIn's limit for a post's text.
 const MAX_CHARS: usize = 3000;
 
@@ -104,11 +149,15 @@ struct Target {
 const PERSONAL: Target = Target {
     account: "ethan",
     who: "Ethan Steininger",
-    url: FEED,
-    ready_js: "!![...document.querySelectorAll('[role=button],button')].find(e=>/^\\s*start a post\\s*$/i.test(e.innerText||''))",
-    open_js: "(()=>{const e=[...document.querySelectorAll('[role=button],button')].find(e=>/^\\s*start a post\\s*$/i.test(e.innerText||''));if(!e)return false;e.click();return true})()",
+    // The composer opens by URL. LinkedIn's 2026-12 feed draws "Start a post"
+    // as a div whose click() opens nothing, so #8 failed twice on 12-10 with
+    // "the LinkedIn composer did not open" while the button was on screen.
+    url: COMPOSE,
+    ready_js: "!!document.querySelector('div[role=textbox].ProseMirror, div.tiptap.ProseMirror[contenteditable=true]')",
+    open_js: "",
     editor: "div[role=textbox].ProseMirror, div.tiptap.ProseMirror[contenteditable=true]",
-    identity_js: "true",
+    // The composer names who it posts as on its first button.
+    identity_js: "[...document.querySelectorAll('button,[role=button]')].some(b=>/^\\s*Ethan Steininger\\s*$/.test(b.getAttribute('aria-label')||b.innerText||''))",
     media_label: "Media",
     // The feed is full of other people's posts: a new one there is not ours.
     list_url: "",
@@ -205,14 +254,11 @@ async fn discard(state: &AppState) {
 /// Open `t`'s composer with the caption (and file) in it. Nothing is sent.
 async fn compose(state: &AppState, t: &Target, d: &Draft) -> Result<(), Failure> {
     let drive = |verb: &'static str, body: Value| super::browser::drive(state, SESSION, verb, body);
-    super::browser::drive_status(state, SESSION, "start", json!({"profile": PROFILE, "url": t.url, "session": SESSION, "join": true}))
+    super::browser::drive_status(state, SESSION, "start", start_body(PROFILE, t.url))
         .await.map_err(start_failure)?;
     drive("navigate", json!({"url": t.url})).await.map_err(Failure::retry)?;
     if !until(state, t.ready_js, 30).await.map_err(Failure::retry)? {
-        return Err(Failure::refused(
-            StatusCode::FAILED_DEPENDENCY,
-            format!("LinkedIn showed no composer for {} at {}: is the `{PROFILE}` browser profile signed in (and an admin of the page)?", t.who, t.url),
-        ));
+        return Err(no_composer("LinkedIn", t.who, PROFILE, t.url, &landed(state).await));
     }
     if !t.open_js.is_empty() {
         eval(state, t.open_js).await.map_err(Failure::retry)?;
@@ -345,7 +391,7 @@ const PAGE_ANALYTICS: &str = "https://www.linkedin.com/company/146906104/admin/a
 const PAGE_ANALYTICS_JS: &str = "(()=>{const t=[...document.querySelectorAll('table')].find(t=>/Impressions/.test(t.innerText));if(!t)return null;const h=[...t.querySelectorAll('th')].map(c=>c.innerText.trim());return [...t.querySelectorAll('tbody tr')].map(r=>{const c=[...r.querySelectorAll('td')].map(d=>d.innerText.trim());const a=r.querySelector('a[href*=\"content=\"]');return {urn:a?decodeURIComponent((a.href.match(/content=([^&]+)/)||[])[1]||''):'',cells:Object.fromEntries(h.map((n,i)=>[n,c[i]]))}})})()";
 
 async fn linkedin_metrics(state: &AppState, urn: &str) -> Result<Value, String> {
-    super::browser::drive_status(state, SESSION, "start", json!({"profile": PROFILE, "url": PAGE_ANALYTICS, "session": SESSION, "join": true}))
+    super::browser::drive_status(state, SESSION, "start", start_body(PROFILE, PAGE_ANALYTICS))
         .await.map_err(|(_, e)| e)?;
     super::browser::drive(state, SESSION, "navigate", json!({"url": PAGE_ANALYTICS})).await?;
     if !until(state, "[...document.querySelectorAll('table')].some(t=>/Impressions/.test(t.innerText))", 30).await? {
@@ -491,6 +537,41 @@ mod tests {
     use super::*;
 
     #[test]
+    fn every_publisher_start_asks_for_a_headed_browser() {
+        // LinkedIn walls HeadlessChrome; a start that drops this is the 12-09 outage again.
+        for (profile, url) in [(PROFILE, PAGE.url), (PROFILE, PERSONAL.url), (PROFILE, PAGE_ANALYTICS), ("ethan", X_COMPOSE)] {
+            let b = start_body(profile, url);
+            assert_eq!(b["headless"], json!(false), "{url}");
+            assert_eq!((b["session"].as_str(), b["join"].as_bool(), b["url"].as_str()), (Some(SESSION), Some(true), Some(url)));
+        }
+    }
+
+    /// 12-10: clicking the feed's "Start a post" div opened nothing, twice.
+    /// The personal composer opens by URL, with nothing to click.
+    #[test]
+    fn the_personal_composer_opens_by_url() {
+        assert_eq!((PERSONAL.url, PERSONAL.open_js), (COMPOSE, ""));
+        assert!(PERSONAL.ready_js.contains("ProseMirror"), "ready means the editor is there");
+        assert!(PERSONAL.identity_js.contains("Ethan Steininger"), "the composer is checked to post as Ethan");
+    }
+
+    #[test]
+    fn a_sign_in_wall_is_named_and_a_slow_page_is_not() {
+        let wall = "https://www.linkedin.com/authwall?trk=bf&sessionRedirect=https%3A%2F%2Fwww.linkedin.com%2Fcompany%2F146906104";
+        for u in [wall, "https://www.linkedin.com/login/?session_redirect=x", "https://www.linkedin.com/uas/login?x", "https://x.com/i/flow/login"] {
+            assert!(signin_wall(u), "{u}");
+        }
+        for u in [PAGE.url, COMPOSE, "https://www.linkedin.com/sharing/compose", X_COMPOSE, "https://www.linkedin.com/company/146906104/admin/page-posts/published/", ""] {
+            assert!(!signin_wall(u), "{u}");
+        }
+        let f = no_composer("LinkedIn", PAGE.who, PROFILE, PAGE.url, wall);
+        let text = format!("{f:?}");
+        assert!(text.contains("sign-in page") && text.contains("authwall") && text.contains("sync-logins"), "{text}");
+        let f = no_composer("LinkedIn", PAGE.who, PROFILE, PAGE.url, PAGE.url);
+        assert!(format!("{f:?}").contains("is the `ethan` browser profile signed in"));
+    }
+
+    #[test]
     fn page_analytics_read_a_post_and_never_turn_a_dash_into_zero() {
         let rows = json!([
             {"urn": "urn:li:ugcPost:1", "cells": {"Impressions": "1,204", "Views": "96", "Clicks": "7", "Reactions": "12", "Comments": "3", "Reposts": "1"}},
@@ -521,6 +602,7 @@ mod tests {
     fn ctx(pairs: &'static [(&'static str, &'static str)]) -> SocialCtx {
         SocialCtx {
             env: std::sync::Arc::new(move |k: &str| pairs.iter().find(|(n, _)| *n == k).map(|(_, v)| v.to_string())),
+            oauth_home: None,
             ..SocialCtx::live()
         }
     }
@@ -556,15 +638,52 @@ mod tests {
 
 // ── X ──────────────────────────────────────────────────────────────────────
 
-/// X (Twitter) through the same `ethan` profile, which is signed in as
-/// @ethansteininger: Ethan's own account, so `account` must say "ethan" and
-/// each post is his to approve (amux-gtm, 2026-10-30). The composer is
+/// X (Twitter) through a signed-in browser profile, one per account:
+/// - "ethan": the `ethan` profile, signed in as @ethansteininger, Ethan's own
+///   account (amux-gtm, 2026-10-30);
+/// - "amux": the company account, in its own profile (`AMUX_X_AMUX_PROFILE`,
+///   default `amux-x`) as the handle `AMUX_X_AMUX_HANDLE` names (owner,
+///   2026-11-30: "post on twitter amux twitter"). X keeps one signed-in
+///   account per browser, so it cannot share `ethan`.
+///
+/// Every post checks the signed-in handle before typing, and a worker's post
+/// waits for the owner (social_publish.rs needs_owner). The composer is
 /// x.com/compose/post, found by data-testid (tweetTextarea_0, fileInput,
 /// tweetButton) and read 2026-10-30 from the live page, nothing typed.
 /// API v2 posting needs a paid tier, which is the owner's decision.
 pub struct X;
 
-const X_HANDLE: &str = "ethansteininger";
+/// One X account amux can post as: the browser profile it is signed in to,
+/// and the handle that profile must show before anything is typed.
+struct XAccount {
+    account: &'static str,
+    profile: String,
+    handle: String,
+}
+
+fn x_account(ctx: &SocialCtx, account: &str) -> Result<XAccount, Failure> {
+    match account.trim() {
+        "ethan" => Ok(XAccount { account: "ethan", profile: PROFILE.into(), handle: "ethansteininger".into() }),
+        "amux" => {
+            let handle = social::env_val(ctx, "AMUX_X_AMUX_HANDLE")
+                .map(|h| h.trim().trim_start_matches('@').to_lowercase())
+                .filter(|h| !h.is_empty())
+                .ok_or_else(|| Failure::refused(
+                    StatusCode::FAILED_DEPENDENCY,
+                    "the amux X account is not set up: sign it in to the `amux-x` browser profile and set AMUX_X_AMUX_HANDLE to its handle",
+                ))?;
+            let profile = social::env_val(ctx, "AMUX_X_AMUX_PROFILE")
+                .map(|p| p.trim().to_string())
+                .filter(|p| !p.is_empty())
+                .unwrap_or_else(|| "amux-x".into());
+            Ok(XAccount { account: "amux", profile, handle })
+        }
+        other => Err(Failure::refused(
+            StatusCode::BAD_REQUEST,
+            format!("name the X account: \"ethan\" posts as @ethansteininger, \"amux\" as the company account; {other:?} is not one"),
+        )),
+    }
+}
 const X_COMPOSE: &str = "https://x.com/compose/post";
 /// The limit for an account without Premium.
 const X_MAX_CHARS: usize = 280;
@@ -577,21 +696,19 @@ async fn x_discard(state: &AppState) {
     let _ = eval_in(state, SESSION, "(()=>{const b=[...document.querySelectorAll('[role=button],button')].find(b=>/^\\s*discard\\s*$/i.test(b.innerText||''));if(b){b.click();return true}return false})()").await;
 }
 
-async fn x_compose(state: &AppState, d: &Draft) -> Result<(), Failure> {
+async fn x_compose(state: &AppState, d: &Draft, acct: &XAccount) -> Result<(), Failure> {
     let drive = |verb: &'static str, body: Value| super::browser::drive(state, SESSION, verb, body);
-    super::browser::drive_status(state, SESSION, "start", json!({"profile": PROFILE, "url": X_COMPOSE, "session": SESSION, "join": true}))
+    let (profile, handle) = (acct.profile.as_str(), acct.handle.as_str());
+    super::browser::drive_status(state, SESSION, "start", start_body(profile, X_COMPOSE))
         .await.map_err(start_failure)?;
     drive("navigate", json!({"url": X_COMPOSE})).await.map_err(Failure::retry)?;
     if !until_in(state, SESSION, &format!("!!document.querySelector({})", json!(X_EDITOR)), 30).await.map_err(Failure::retry)? {
-        return Err(Failure::refused(
-            StatusCode::FAILED_DEPENDENCY,
-            format!("X showed no composer at {X_COMPOSE}: is the `{PROFILE}` browser profile signed in?"),
-        ));
+        return Err(no_composer("X", &format!("@{handle}"), profile, X_COMPOSE, &landed(state).await));
     }
-    let who = format!("(document.querySelector('a[data-testid=AppTabBar_Profile_Link]')?.getAttribute('href')||'').toLowerCase()==='/{X_HANDLE}'");
+    let who = format!("(document.querySelector('a[data-testid=AppTabBar_Profile_Link]')?.getAttribute('href')||'').toLowerCase()==='/{handle}'");
     if eval_in(state, SESSION, &who).await.map_err(Failure::retry)? != json!(true) {
         x_discard(state).await;
-        return Err(Failure::refused(StatusCode::CONFLICT, format!("X is not signed in as @{X_HANDLE}; nothing was typed")));
+        return Err(Failure::refused(StatusCode::CONFLICT, format!("X in the `{profile}` profile is not signed in as @{handle}; nothing was typed")));
     }
     drive("click", json!({"selector": X_EDITOR})).await.map_err(Failure::retry)?;
     drive("type", json!({"text": d.caption})).await.map_err(Failure::retry)?;
@@ -621,12 +738,7 @@ impl Publisher for X {
     }
 
     fn check(&self, ctx: &SocialCtx, d: &Draft) -> Result<(), Failure> {
-        if d.account.trim() != PROFILE {
-            return Err(Failure::refused(
-                StatusCode::BAD_REQUEST,
-                format!("name the X account: \"ethan\" posts as @{X_HANDLE}, Ethan's own account (his sign-off per post); {:?} is not one", d.account),
-            ));
-        }
+        x_account(ctx, &d.account)?;
         let n = d.caption.trim().chars().count();
         if n == 0 {
             return Err(Failure::refused(StatusCode::BAD_REQUEST, "an X post needs a caption"));
@@ -652,7 +764,8 @@ impl Publisher for X {
         Box::pin(async move {
             self.check(ctx, d)?;
             let _one = PUBLISHING.lock().await;
-            let out = x_publish(state, d).await;
+            let acct = x_account(ctx, &d.account)?;
+            let out = x_publish(state, d, &acct).await;
             release(state).await;
             out
         })
@@ -664,12 +777,13 @@ impl Publisher for X {
     }
 }
 
-async fn x_publish(state: &AppState, d: &Draft) -> Result<Published, Failure> {
+async fn x_publish(state: &AppState, d: &Draft, acct: &XAccount) -> Result<Published, Failure> {
         {
-            x_compose(state, d).await?;
+            let (profile, handle) = (acct.profile.as_str(), acct.handle.as_str());
+            x_compose(state, d, acct).await?;
             if is_draft(d) {
                 x_discard(state).await;
-                tracing::info!(platform = "x", account = PROFILE, chars = d.caption.chars().count(), file = !d.file.is_empty(),
+                tracing::info!(platform = "x", account = acct.account, chars = d.caption.chars().count(), file = !d.file.is_empty(),
                     verdict = "social_browser_draft_composed", "X post composed and discarded (privacy draft)");
                 return Err(Failure::refused(StatusCode::OK, "composed in X's composer and discarded: privacy was draft, nothing was posted")
                     .with(json!({"draft": true, "composed": true})));
@@ -682,7 +796,7 @@ async fn x_publish(state: &AppState, d: &Draft) -> Result<Published, Failure> {
                 return Err(Failure::retry("X's Post button was not enabled"));
             }
             // The "Your post was sent" toast links to the post.
-            let link_js = format!("(()=>{{const a=[...document.querySelectorAll('[data-testid=toast] a[href*=\"/status/\"]')].find(a=>a.getAttribute('href').toLowerCase().startsWith('/{X_HANDLE}/status/'));return a?a.href:''}})()");
+            let link_js = format!("(()=>{{const a=[...document.querySelectorAll('[data-testid=toast] a[href*=\"/status/\"]')].find(a=>a.getAttribute('href').toLowerCase().startsWith('/{handle}/status/'));return a?a.href:''}})()");
             let mut url = String::new();
             for _ in 0..60 {
                 if let Ok(Value::String(h)) = eval_in(state, SESSION, &link_js).await {
@@ -694,16 +808,16 @@ async fn x_publish(state: &AppState, d: &Draft) -> Result<Published, Failure> {
                 tokio::time::sleep(Duration::from_millis(500)).await;
             }
             let Some(id) = url.split("/status/").nth(1).map(|s| s.split(['/', '?']).next().unwrap_or("").to_string()).filter(|s| !s.is_empty() && s.chars().all(|c| c.is_ascii_digit())) else {
-                return Err(Failure::uncertain(format!("clicked Post, but X showed no link to the post within 30 s: check @{X_HANDLE} before resending")));
+                return Err(Failure::uncertain(format!("clicked Post, but X showed no link to the post within 30 s: check @{handle} before resending")));
             };
-            tracing::info!(platform = "x", account = PROFILE, post_id = %id, verdict = "social_browser_posted", "X post published through the browser");
+            tracing::info!(platform = "x", account = acct.account, post_id = %id, verdict = "social_browser_posted", "X post published through the browser");
             Ok(Published {
                 post_id: id,
                 url,
                 visibility: "public".into(),
                 title: String::new(),
-                notes: vec![format!("posted through the amux browser as @{X_HANDLE}")],
-                extra: json!({"via": "browser", "profile": PROFILE, "account": PROFILE}),
+                notes: vec![format!("posted through the amux browser as @{handle}")],
+                extra: json!({"via": "browser", "profile": profile, "account": acct.account}),
             })
         }
 }
@@ -715,6 +829,7 @@ mod x_tests {
     fn ctx(pairs: &'static [(&'static str, &'static str)]) -> SocialCtx {
         SocialCtx {
             env: std::sync::Arc::new(move |k: &str| pairs.iter().find(|(n, _)| *n == k).map(|(_, v)| v.to_string())),
+            oauth_home: None,
             ..SocialCtx::live()
         }
     }
@@ -729,7 +844,12 @@ mod x_tests {
         let open = ctx(&[("AMUX_SOCIAL_PUBLIC", "1")]);
         assert!(X.check(&open, &draft("ethan", "hello", None)).is_ok());
         assert!(X.check(&open, &draft("", "hello", None)).unwrap_err().error.contains("name the X account"), "posting as a person is never the default");
-        assert!(X.check(&open, &draft("amux", "hello", None)).is_err(), "no amux X account is signed in");
+        assert!(X.check(&open, &draft("amux", "hello", None)).is_err(), "the amux account needs its handle set");
+        let amux = ctx(&[("AMUX_SOCIAL_PUBLIC", "1"), ("AMUX_X_AMUX_HANDLE", "@AmuxHQ")]);
+        assert!(X.check(&amux, &draft("amux", "hello", None)).is_ok(), "with a handle, amux posts");
+        let a = x_account(&amux, "amux").ok().unwrap();
+        assert_eq!((a.profile.as_str(), a.handle.as_str()), ("amux-x", "amuxhq"), "default profile; handle without @, lowercased");
+        assert!(X.check(&amux, &draft("someone", "hello", None)).is_err(), "an unknown account is refused");
         assert!(X.check(&shut, &draft("ethan", "hello", None)).unwrap_err().error.contains("AMUX_SOCIAL_PUBLIC"));
         assert!(X.check(&shut, &draft("ethan", "hello", Some("draft"))).is_ok());
         assert!(X.check(&open, &draft("ethan", &"x".repeat(X_MAX_CHARS + 1), None)).is_err());

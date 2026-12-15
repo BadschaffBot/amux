@@ -17,6 +17,7 @@ const setPref = (page: import('@playwright/test').Page, key: string, value: stri
   page.evaluate(async ([k, v]) => { await fetch('/api/prefs', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ key: k, value: v }) }); }, [key, value] as const);
 
 test('the shortcuts row has no scope label, and + pins for the worker or for every worker', async ({ page }, info) => {
+  test.skip((page.viewportSize()?.width || 0) <= 600, 'on a phone the pins are in the More menu (files-worker-only.spec.ts phone test)');
   const dir = '/tmp';
   const own = 'files_bookmarks::' + W;
   const before = { own: await (async () => { await boot(page); return JSON.stringify(await pref(page, own)); })() };
@@ -49,8 +50,9 @@ test('a worker has a Files tab that opens its directory, and its path still open
     return r.status; }, [path, method, body] as const);
   expect(await api('/api/sessions', 'POST', { name, dir: '/tmp' })).toBe(201);
   try {
-    // The page learns about the new worker from its session list.
-    await expect.poll(() => page.evaluate(async w => { await (window as any).fetchSessions(); return ((0, eval)('sessions') || []).some((s: any) => s.name === w); }, name)).toBe(true);
+    // The page learns about the new worker from its session list. 30 s, as in
+    // files-worker-only.spec.ts: on a loaded host the 5 s default ran out.
+    await expect.poll(() => page.evaluate(async w => { await (window as any).fetchSessions(); return ((0, eval)('sessions') || []).some((s: any) => s.name === w); }, name), { timeout: 30000 }).toBe(true);
     await page.evaluate(w => (window as any).openPeek(w), name);
     await page.waitForSelector('#peek-overlay', { state: 'visible', timeout: 15000 });
     const tab = page.locator('#peek-tab-files');

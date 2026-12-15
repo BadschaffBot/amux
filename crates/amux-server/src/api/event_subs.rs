@@ -53,10 +53,7 @@ pub(crate) fn ensure_columns(conn: &rusqlite::Connection) -> rusqlite::Result<()
             }
         }
     }
-    conn.execute(
-        "CREATE TABLE IF NOT EXISTS event_dispatch_cursor (name TEXT PRIMARY KEY, last_id INTEGER NOT NULL, updated_at INTEGER NOT NULL)",
-        [],
-    )?;
+    // event_dispatch_cursor is created by migration 0157.
     Ok(())
 }
 
@@ -145,6 +142,49 @@ pub(crate) fn filter_matches(filter: &Value, ev: &Value) -> bool {
     }
 }
 
+/// Why `filter` cannot be read, if it cannot. [`filter_matches`] fails closed
+/// on a shape it does not know, so a typo there saves as a trigger that never
+/// fires and says nothing; this names the problem when the filter is written.
+pub(crate) fn filter_problem(filter: &Value) -> Option<String> {
+    const OPS: [&str; 8] = ["eq", "ne", "in", "contains", "regex", "gt", "lt", "exists"];
+    match filter {
+        Value::Null => None,
+        Value::Object(o) if o.is_empty() => None,
+        Value::Object(o) => {
+            for k in ["all", "any"] {
+                if let Some(v) = o.get(k) {
+                    let Some(items) = v.as_array() else {
+                        return Some(format!("\"{k}\" must be a list of filters"));
+                    };
+                    return items.iter().find_map(filter_problem);
+                }
+            }
+            if let Some(n) = o.get("not") {
+                return filter_problem(n);
+            }
+            let field = o.get("field").and_then(Value::as_str).map(str::trim).unwrap_or("");
+            if field.is_empty() {
+                return Some(format!("a condition needs \"field\" (or all/any/not): {filter}"));
+            }
+            let op = o.get("op").and_then(Value::as_str).unwrap_or("");
+            if !OPS.contains(&op) {
+                return Some(format!("op {op:?} on {field} is not one of {}", OPS.join(", ")));
+            }
+            let want = o.get("value").unwrap_or(&Value::Null);
+            if op == "in" && !want.is_array() {
+                return Some(format!("op \"in\" on {field} needs a list value"));
+            }
+            if op == "regex" {
+                if let Err(e) = regex::RegexBuilder::new(&as_text(want)).size_limit(1 << 16).build() {
+                    return Some(format!("regex on {field} does not compile: {e}"));
+                }
+            }
+            None
+        }
+        other => Some(format!("a filter is a JSON object, not {other}")),
+    }
+}
+
 /// `{{field}}` placeholders filled from the event view; unknown ones become
 /// empty, so a dedupe key never carries a literal `{{...}}`.
 pub(crate) fn fill(template: &str, ev: &Value) -> String {
@@ -206,7 +246,22 @@ const MEANINGS: &[(&str, &str)] = &[
     ("browser.stopped", "a browser was stopped"),
     ("browser.navigated", "a browser went to a url"),
     ("email.received", "a new email arrived in a connected Gmail inbox: fields account (the inbox), from (\"Name <addr>\"), from_address, from_domain, to, cc, subject, snippet (the first lines), thread_id, message_id, labels, unread, bulk (true for a mailing list or newsletter). Match a sender with eq on from_address or from_domain, an inbox with eq on account, drop newsletters with bulk eq false; judge when the request is about what the mail means"),
-    ("linkedin.message_received", "a new unread LinkedIn message to the owner (read from the ethan browser profile about every 45 minutes, without opening it): fields account, from_name, snippet (the list preview), time_label (LinkedIn's own label, such as 3:45 PM or Nov 14), is_inmail, sponsored, conversation_url (the inbox; the list has no per-thread link), key. Match a sender with eq on from_name, drop InMail with is_inmail eq false; judge when the request is about what the message means"),
+    ("slack.message", "a person wrote in a Slack channel or DM the amux app's bot is in (Events API at /api/bridge/hook/slack, signature-checked; the bot's own posts are not events): fields team (workspace id), channel (id), channel_type (channel, group, im, mpim), user (Slack user id), text, ts, thread_ts (the thread's parent ts, empty for a top-level message), is_reply, key. Match a channel with eq on channel, a workspace with eq on team, top-level only with is_reply eq false; judge when the request is about what the message means. A reply is posted through the chat bridge (link the channel with /link) and held for the owner's approval"),
+    ("linkedin.message_received", "a new LinkedIn message (read or not) to the owner (read from the ethan browser profile about every 45 minutes, without opening it): fields account, from_name, snippet (the list preview), time_label (LinkedIn's own label, such as 3:45 PM or Nov 14), is_inmail, sponsored, conversation_url (the inbox; the list has no per-thread link), key. Match a sender with eq on from_name, drop InMail with is_inmail eq false; judge when the request is about what the message means"),
+    ("linkedin.notification", "a new card on the owner's LinkedIn notifications page (read from the ethan browser profile about every 45 minutes; opening that page clears LinkedIn's unread notification badge, for the owner too): fields account, kind (comment, reaction, mention, profile_view, repost, endorsement, connection_accepted, post_stats, post, milestone, job or other, classified from the text), actor (the first bold name, may be empty), text (the card's sentence), time_label, url (when the card links a post or profile), key. Match comments on the owner's posts with eq on kind comment, a person with contains on text or eq on actor; judge when the request is about what was said"),
+    ("linkedin.invitation_received", "a new pending LinkedIn connection invitation to the owner (read from the ethan browser profile's received-invitations page about every 45 minutes; nothing is accepted or ignored): fields account, name, headline, note (the invitation's message, often empty), key. Match a person with eq on name, invitations with a message with ne on note \"\"; judge when the request is about who they are"),
+    ("crm.channel.changed", "a watched CRM channel shows something new (a company's careers page lists a new job, a person's profile a new post): fields channel_id, kind (careers, website, linkedin, x, instagram, ...), owner_kind (contact or account), owner_id, owner_name, url, added (the new items, each with title and maybe url), n_added, summary, checked_by. Match a company or person with eq on owner_name or owner_id, a kind with eq on kind; judge when the request is about what the change means"),
+    ("crm.touch.approved", "the owner approved a planned outreach touch in the CRM, so its assignee does it now (except an email with mailbox set, which the CRM sends itself from its sending pool, and a message with send_via set (imessage, sms, whatsapp, slack, telegram, discord), which the CRM sends itself: for those the assignee does nothing): fields id, contact_id, contact_name, account_name, channel (linkedin, x, email, ...), action (dm, comment, connect, email, ...), body (the approved text), target_url, assignee. A worker matches its own with eq on assignee"),
+    ("crm.touch.done", "a CRM touch was done or failed: fields id, contact_id, contact_name, channel, action, status (done or failed), result, result_url, done_by"),
+    ("crm.contact.replied", "a person in the CRM wrote back: an email from their address or a LinkedIn message from their exact name, attached to their activity: fields contact_id, name, channel (email or linkedin), subject, snippet, open_touches (planned, drafted or approved touches still open for them), planned (sequence steps a LinkedIn message's accept just planned). Stop a sequence when open_touches is over 0. Read it and record its intent with POST /api/crm/replies/<interaction_id>/intent"),
+    ("crm.touch.due", "an open CRM touch's due day has come, announced once: fields id, contact_id, contact_name, account_name, channel, action, status (planned: draft it; drafted: waiting for the owner; approved: do it), sequence, step, due_date, assignee, next (what to do), brief_url (the person's brief to personalise from). A worker matches its own with eq on assignee"),
+    ("crm.signup", "an amux Cloud order reached the CRM or changed status: the person, their company and a deal \"amux Cloud <slug>\" are made or updated from it: fields contact_id, name, email, account_id, account_name, deal_id, stage (lead, trial, won, lost), previous_stage, change (new or status), status (the Stripe subscription status), slug, url, plan, amount_usd, mode (live or test), source, ready, activation. Plan the welcome touch with eq on change new; skip test orders with eq on mode live"),
+    ("crm.contact.booked", "a person in the CRM booked a meeting (a /demo booking logged as an inbound meeting, or a booking; a meeting note with no inbound direction is not one): their sequences stop, their deal moves to demo and a prep touch is planned for whoever worked them: fields contact_id, name, interaction_id, type, date, notes, stopped_sequences, skipped_touches, deal (the stage move, or null), prep_touch_id. Prepare the demo with eq on contact_id"),
+    ("crm.deal.stage", "a CRM deal moved stage (lead, qualification, demo, trial, proposal, won, lost), kept in its stage history: fields deal_id, title, account_id, account_name, from, to, by, why, next_step. Watch closes with eq on to won; the owner's hand-offs with eq on to demo"),
+    ("crm.mailbox.paused", "a sending inbox in the CRM's pool was paused because too many of its cold emails bounced over 7 days (AMUX_CRM_MAILBOX_MAX_BOUNCE_PCT): fields address, why, bounced_7d, sent_7d, bounce_rate. Clean the list (the bounced people are marked), then the owner sets it active again with PATCH /api/crm/mailboxes/<address>"),
+    ("crm.touch.accepted", "a LinkedIn connection request from a CRM touch was accepted (recorded by the checking worker, or seen from a message they sent): fields id, contact_id, contact_name, channel, by, planned (the sequence step that waited for this accept and is now planned, or null). Send the follow-up DM with eq on contact_id"),
+    ("crm.reply.classified", "a worker read a reply and recorded its intent, and the CRM made the move it implies: fields interaction_id, contact_id, name, intent (interested, book_later, objection, not_interested, referral), why, deal (the stage move, or null), referral_contact_id, note. Draft the booking push with eq on intent interested"),
+    ("crm.funnel.changed", "a number in the CRM funnel (GET /api/crm/funnel, contract crm.funnel.v1) may have moved: fields contract, reason (deal_stage, booked, reply_classified), contact_id, sequences. Re-read the funnel instead of polling it"),
     ("board.card.created", "a board card was created (id, title, lane, status)"),
     ("board.card.moved", "a board card changed status (old_status, status)"),
     ("board.card.updated", "a board card was edited without a status change"),
@@ -232,6 +287,83 @@ pub(crate) fn meaning(event_type: &str) -> Option<&'static str> {
 }
 
 const SAMPLES_PER_TYPE: i64 = 20;
+
+/// How long a computed catalog counts as fresh. Computing it groups a week of
+/// session_events, and SQLite plans that as a walk of the whole table (1.0M
+/// rows on 2026-12-10) that took 38-52s once the pages were cold, which made
+/// the MCP `events` tool look hung (Muse, 2026-12-09). Event types change
+/// slowly, so a stale catalog is served at once while a fresh one is
+/// computed in the background ([`catalog_served`]), and the server warms it
+/// at boot ([`warm_catalog`]).
+pub(crate) const CATALOG_TTL_S: f64 = 900.0;
+
+fn catalog_cache() -> &'static std::sync::Mutex<std::collections::HashMap<i64, (f64, Value)>> {
+    static C: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<i64, (f64, Value)>>> = std::sync::OnceLock::new();
+    C.get_or_init(Default::default)
+}
+
+/// The last catalog computed for `days`, fresh or not, with its age.
+pub(crate) fn cached_catalog(days: i64, now: f64) -> Option<(Value, f64)> {
+    let c = catalog_cache().lock().ok()?;
+    let (at, v) = c.get(&days)?;
+    Some((v.clone(), now - at))
+}
+
+fn refreshing() -> &'static std::sync::Mutex<std::collections::HashSet<i64>> {
+    static R: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<i64>>> = std::sync::OnceLock::new();
+    R.get_or_init(Default::default)
+}
+
+/// Recompute the catalog for `days` in the background, one at a time per `days`.
+pub(crate) fn refresh_catalog(state: &AppState, days: i64) {
+    if !refreshing().lock().map(|mut r| r.insert(days)).unwrap_or(false) {
+        return;
+    }
+    let store = state.store.clone();
+    tokio::spawn(async move {
+        let t = std::time::Instant::now();
+        let r = store.read_async(move |conn| Ok(catalog_remembered(conn, days)?)).await;
+        if let Ok(mut set) = refreshing().lock() {
+            set.remove(&days);
+        }
+        match r {
+            Ok(_) => tracing::info!(days, took_ms = t.elapsed().as_millis() as u64, measured = true, n_considered = 1,
+                verdict = "event_catalog_refreshed", "event catalog recomputed in the background"),
+            Err(e) => tracing::warn!(days, error = %e, measured = false, n_considered = 0,
+                verdict = "event_catalog_refresh_failed", "event catalog could not be recomputed; the last one is still served"),
+        }
+    });
+}
+
+/// The catalog a caller gets: the cached one at once (refreshed in the
+/// background when older than [`CATALOG_TTL_S`]), or a computed one when
+/// none exists yet.
+pub(crate) async fn catalog_served(state: &AppState, days: i64) -> Result<Value, String> {
+    if let Some((mut v, age)) = cached_catalog(days, crate::config::now_f64()) {
+        if age >= CATALOG_TTL_S {
+            refresh_catalog(state, days);
+        }
+        v["cached_age_s"] = json!(age.round());
+        v["stale"] = json!(age >= CATALOG_TTL_S);
+        return Ok(v);
+    }
+    state.store.read_async(move |conn| Ok(catalog_remembered(conn, days)?)).await.map_err(|e| e.to_string())
+}
+
+/// Compute the week's catalog once at boot, so no caller waits on a cold scan.
+pub(crate) fn warm_catalog(state: &AppState) {
+    refresh_catalog(state, 7);
+}
+
+/// [`catalog`], remembered. Call it inside the read so a caller that stops
+/// waiting still leaves the result for the next one.
+pub(crate) fn catalog_remembered(conn: &rusqlite::Connection, days: i64) -> rusqlite::Result<Value> {
+    let v = catalog(conn, days)?;
+    if let Ok(mut c) = catalog_cache().lock() {
+        c.insert(days, (crate::config::now_f64(), v.clone()));
+    }
+    Ok(v)
+}
 
 /// Every type emitted in the last `days`, busiest first: count, last seen,
 /// the field names in its recent `data`, one example and its meaning.
@@ -316,10 +448,25 @@ pub(crate) const DECLARED_FIELDS: &[(&str, &[&str])] = &[
         &["account", "from", "from_address", "from_domain", "to", "cc", "subject", "snippet", "thread_id", "message_id",
             "gmail_id", "labels", "unread", "bulk", "date"],
     ),
+    ("slack.message", &["team", "channel", "channel_type", "user", "text", "ts", "thread_ts", "is_reply", "key"]),
     (
         "linkedin.message_received",
         &["account", "from_name", "snippet", "time_label", "is_inmail", "sponsored", "conversation_url", "key"],
     ),
+    ("linkedin.notification", &["account", "kind", "actor", "text", "time_label", "url", "key"]),
+    ("linkedin.invitation_received", &["account", "name", "headline", "note", "key"]),
+    ("crm.channel.changed", &["channel_id", "kind", "owner_kind", "owner_id", "owner_name", "url", "added", "n_added", "summary", "checked_by"]),
+    ("crm.touch.approved", &["id", "contact_id", "contact_name", "account_id", "account_name", "channel", "action", "body", "target_url", "assignee", "due_date", "sequence", "step", "mailbox", "send_via"]),
+    ("crm.touch.done", &["id", "contact_id", "contact_name", "channel", "action", "status", "result", "result_url", "done_by"]),
+    ("crm.contact.replied", &["contact_id", "name", "interaction_id", "channel", "subject", "snippet", "open_touches", "stopped_touches", "planned"]),
+    ("crm.touch.due", &["id", "contact_id", "contact_name", "account_name", "channel", "action", "status", "sequence", "step", "due_date", "assignee", "next", "brief_url"]),
+    ("crm.signup", &["contact_id", "name", "email", "account_id", "account_name", "deal_id", "stage", "previous_stage", "change", "status", "slug", "url", "plan", "amount_usd", "mode", "source", "ready", "activation"]),
+    ("crm.contact.booked", &["contact_id", "name", "interaction_id", "type", "date", "notes", "stopped_sequences", "skipped_touches", "deal", "prep_touch_id"]),
+    ("crm.deal.stage", &["deal_id", "title", "account_id", "account_name", "from", "to", "by", "why", "next_step"]),
+    ("crm.touch.accepted", &["id", "contact_id", "contact_name", "channel", "by", "planned"]),
+    ("crm.mailbox.paused", &["address", "why", "bounced_7d", "sent_7d", "bounce_rate"]),
+    ("crm.reply.classified", &["interaction_id", "contact_id", "name", "intent", "why", "deal", "referral_contact_id", "call_touch_id", "note"]),
+    ("crm.funnel.changed", &["contract", "reason", "contact_id", "sequences"]),
 ];
 
 fn entry(t: &str, n: i64, last: i64, mut fields: std::collections::BTreeSet<String>, example: Value) -> Value {
@@ -628,7 +775,7 @@ pub(crate) async fn notify(state: &AppState, sub_name: &str, root: Option<i64>, 
     let worker = ev["worker"].as_str().or_else(|| ev["session"].as_str()).unwrap_or("").to_string();
     let body = if root.is_some() { text.to_string() } else { format!("**{sub_name}**\n\n{text}") };
     let posted = super::conversations::bridge_post(
-        state, "g:general", "amux:events", "amux events", &body, None, root, Box::new(|_, _| Ok(())),
+        state, "g:general", super::conversations::EVENTS_AUTHOR, "amux events", &body, None, root, Box::new(|_, _| Ok(())),
     )
     .await;
     let url = if worker.is_empty() { "/#messages=g:general".to_string() } else { format!("/#peek={worker}") };
@@ -733,6 +880,20 @@ mod tests {
         assert_eq!((d["title"].as_str(), d["status"].as_str(), d["old_status"].as_str()), (Some("Ship it"), Some("done"), Some("doing")));
         assert_eq!(board_event(&conn, "A-1", "UPDATE", Some("done"), Some("done"), None).0, "board.card.updated");
         assert_eq!(board_event(&conn, "A-1", "INSERT", None, Some("todo"), None).0, "board.card.created");
+    }
+
+    #[test]
+    fn a_computed_catalog_is_served_again_and_says_its_age_once_stale() {
+        let conn = crate::db::migrate::test_memdb();
+        let days = 61; // a key no other test uses
+        assert!(cached_catalog(days, crate::config::now_f64()).is_none());
+        let v = catalog_remembered(&conn, days).unwrap();
+        let now = crate::config::now_f64();
+        let (hit, age) = cached_catalog(days, now).expect("remembered");
+        assert_eq!(hit, v);
+        assert!(age < 5.0);
+        let (_, old) = cached_catalog(days, now + CATALOG_TTL_S + 1.0).expect("a stale catalog is still served");
+        assert!(old > CATALOG_TTL_S, "and says how old it is");
     }
 
     #[test]

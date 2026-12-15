@@ -52,8 +52,18 @@ check "and reported"                                  yes   "$(has "$out" "cpu h
 check "a listed name owned by another user is never touched" alive "$(alive "$ROOTISH")"
 check "under the escalation line nothing escalates"   ""    "$HEALTH_VERDICTS"
 printf '%s 1 %s 450.0 2:00:00 %s\n' "$OTHER" "$ME" "$FIX/bin/builder" > "$FIX/ps.cpu"
-HEALTH_VERDICTS=""; check_cpu_hogs 0 >/dev/null; HEALTH_VERDICTS=""; check_cpu_hogs 0 >/dev/null
+# CPU seconds and the clock come from fixtures: 600 s apart, the builder used 2700 CPU-s (450%).
+echo 1000 > "$FIX/clock"; echo "10:00" > "$FIX/cputime"
+HOG_CLOCK_CMD="cat $FIX/clock"; HOG_CPUTIME_CMD="$FIX/cputime-of"; printf '#!/bin/sh\ncat %s\n' "$FIX/cputime" > "$FIX/cputime-of"; chmod +x "$FIX/cputime-of"
+HEALTH_VERDICTS=""; check_cpu_hogs 0 >/dev/null; echo 1600 > "$FIX/clock"; echo "55:00" > "$FIX/cputime"; HEALTH_VERDICTS=""; check_cpu_hogs 0 >/dev/null
 check "a sustained hog over the escalation line is a constraint" yes "$(has "$HEALTH_VERDICTS" "^hog builder pid $OTHER at 450.0% CPU")"
+echo "1b. a spike that reads 450% now but averaged little since the last tick is not escalated (RCA hog 20261209-233214)"
+rm -rf -- "${STATE_DIR:?}"; echo 1000 > "$FIX/clock"; echo "10:00" > "$FIX/cputime"
+HEALTH_VERDICTS=""; check_cpu_hogs 0 >/dev/null; echo 1600 > "$FIX/clock"; echo "13:00" > "$FIX/cputime"
+HEALTH_VERDICTS=""; check_cpu_hogs 0 > "$FIX/cpu.out"
+check "a 30% average since the last tick escalates nothing" "" "$HEALTH_VERDICTS"
+check "and says why"                                  yes   "$(has "$(cat "$FIX/cpu.out")" 'averaged 30% since the last tick, a spike not a sustained hog')"
+HOG_CLOCK_CMD="date +%s"; HOG_CPUTIME_CMD="ps -o time= -p"
 printf '%s 1 %s 95.0 1:00:00 %s\n' "$RC" "$ME" "$FIX/bin/ReportCrash" > "$FIX/ps.cpu"; spawn RC "$FIX/bin/ReportCrash"
 printf '%s 1 %s 95.0 1:00:00 %s\n' "$RC" "$ME" "$FIX/bin/ReportCrash" > "$FIX/ps.cpu"
 rm -rf -- "${STATE_DIR:?}"; check_cpu_hogs 1 >/dev/null; check_cpu_hogs 1 > "$FIX/cpu.out"
@@ -209,6 +219,24 @@ check "the line counts them, with a verdict"           yes "$(has "$out" '12 in 
 for i in $(seq 1 12); do mkrep "$CRASH_DIR/bash-$(stamp $((i * 60 + 30))).ips" $((300 + i)) 1; done
 HEALTH_VERDICTS=""; check_crash_reports 1 > "$FIX/crash-self.out"
 check "a handler re-raising a real fault (_sigtramp) still counts" yes "$(has "$HEALTH_VERDICTS" '^crashes bash crashed 12 times in 24h')"
+
+# Mac crashes RCA 20261123-103607: Playwright's WebKit recorded ten os_fault
+# reports (ExcUserFault_..., EXC_GUARD GUARD_TYPE_USER) while an e2e drove it.
+# The process was not killed: a fault report is not a crash. Another exception
+# under the same file-name prefix still counts.
+CRASH_DIR="$FIX/crash-fault"; mkdir -p "$CRASH_DIR"
+mkfault() { # <file> <exception type> <subtype>
+  python3 -c 'import json,sys
+print(json.dumps({"bug_type":"385"}))
+print(json.dumps({"pid":7,"responsibleProc":"Playwright","coalitionName":"com.amux.server-rs","exception":{"type":sys.argv[1],"subtype":sys.argv[2]},"termination":{"namespace":"WEBKIT","code":0}}))' "$2" "$3" > "$1"
+}
+for i in $(seq 1 12); do mkfault "$CRASH_DIR/ExcUserFault_com.apple.WebKit.Networking.Development-$(stamp $((i * 60))).ips" EXC_GUARD GUARD_TYPE_USER; done
+HEALTH_VERDICTS=""; check_crash_reports 1 > "$FIX/crash-fault.out"; out=$(cat "$FIX/crash-fault.out")
+check "12 recorded faults are not a crash constraint"   no  "$(has "$HEALTH_VERDICTS" '^crashes ')"
+check "the line counts them, names who drove them, with a verdict" yes "$(has "$out" '12 in 48h are faults a process recorded with os_fault.*com.apple.WebKit.Networking.Development (responsible Playwright) x12.*verdict=crash_reports_user_fault')"
+for i in $(seq 1 12); do mkfault "$CRASH_DIR/ExcUserFault_Other-$(stamp $((i * 60 + 20))).ips" EXC_BAD_ACCESS KERN_INVALID_ADDRESS; done
+HEALTH_VERDICTS=""; check_crash_reports 1 >/dev/null
+check "an ExcUserFault name with a real fault still counts" yes "$(has "$HEALTH_VERDICTS" '^crashes ExcUserFault_Other crashed 12 times in 24h')"
 
 echo "4b. a loop that stopped crashing 6h+ ago is reported, not escalated (RCA crashes 20261017-022150)"
 CRASH_DIR="$FIX/crash-ended"; mkdir -p "$CRASH_DIR"

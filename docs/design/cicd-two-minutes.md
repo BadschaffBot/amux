@@ -162,7 +162,7 @@ Moving main's per-push work off that pool is what makes two minutes reachable at
 | Z1 | A self-hosted runner on mixpeek-dev, labelled `amux-main`, in a container per job, nice 10, capped at 24 CPUs. Used only by `push` to main and `schedule`; never by `pull_request`, so no fork can reach it. | no queue for main | a push's jobs start within 5 s (job created_at to started_at) |
 | Z2 | Per-push verdict on Z1: a target directory that persists between jobs (never cold), test binaries the diff selects, nextest at 40 threads, the selected e2e specs with Playwright workers in parallel. | test build 45 to 90 s warm, tests about 20 s once Z8 lands, e2e in parallel: under 120 s | push_to_verdict in /api/pull, p90 over 50 pushes |
 | Z3 | checks.yml for a push to main on Z1: 30 shards at once on 48 cores, planned longest 65 s | about 70 s | the checks run's wall time |
-| Z4 | Sandbox stops compiling: Z1 builds the deploy binary from its warm directory (43 to 46 s for a one-file change; same glibc, 2.39) and sandbox installs it. Sandbox cannot build main at all today: since 393951d4a one rustc peaks at 6.8 GB against its 6.5 GB limit, at 1, 2 or 3 jobs. | sandbox live about 60-90 s after the push, from about an hour | push_to_live on sandbox |
+| Z4 | Sandbox stops compiling: Z1 builds the deploy binary from its warm directory (43 to 46 s for a one-file change; same glibc, 2.39) and sandbox installs it. Sandbox cannot build main at all today: since 393951d4a one rustc peaks at 6.8 GB against its 6.5 GB limit, at 1, 2 or 3 jobs. | sandbox live about 60-90 s after the push, from about an hour. **Retired 2026-12-06:** mixpeek-dev retires (owner, 12-06), and amux-prebuilt had already failed every build since at least 14:05Z that day (docker refused its CPU count on the smaller box), leaving sandbox on a 12-05 build. Sandbox now follows ghcr.io/mixpeek/amux:main through cloud/desktop/update.sh (image mode; cloud-image-main.yml builds it on every push, 13-18 min), so it is live about 15 min after a push. Undo: restore AMUX_REPO_DIR in its server.env and its amux-builder and amux-follow-main user timers. | push_to_live on sandbox |
 | Z5 | The Mac: the gate runs locally (done), shell runs no longer hold deploys (done, 393951d4a), the compile starts at pickup (prebuild, done), the deploy compile gets its own target directory once every lane's tests unset AMUX_DEPLOY_TARGET_DIR (3283eeb11) and the builder refuses a binary under 1 MB, and runs at nice 0 if the benchmark shows it helps. | p90 compile from 284 s to under 100 s | push_to_live on the Mac (/api/pull, d461fb10a) |
 | Z6 | PRs stay on GitHub's free runners. They no longer delay main, so their policy stops being urgent. | no main run waits for a PR | queue time of main's jobs |
 | Z8 | The 227 s test crosses its cap with a test-only cap: the scan cap becomes a parameter the test sets to a few thousand, so the same edges are pinned at 1% of the rows. | lib tests from about 250 s to about 20 s | nextest's slowest test |
@@ -286,3 +286,28 @@ The Rust path is now the compile on a shared, loaded machine: the Mac runs the f
 115, mixpeek-dev runs Mixpeek at load 20 to 120. The no-spend levers are spent. What would move it
 further needs the owner: a quieter or dedicated build machine (an Apple Silicon one for the Mac
 binary), or splitting amux-server into crates so a change recompiles less.
+
+## 2026-12-13 audit: land gate p50 2202 s, p90 5456 s
+
+`scripts/cicd-audit.py` over 61 lands in 24 h: the land gate p50 is 2202 s (6 under 120 s), and
+the slowest leg is `rust` (p50 2417 s). The tests are not the cost: receipt 8ae62f10 spent 37 s in
+nextest and 2418 s in the leg, so about 98 percent of it is compiling and waiting on a shared
+target directory under load (the Mac sits at load 15 to 20, memory "strained"). A second cost sits
+before any leg: the load wait.
+
+Measured from the 26 receipts that ran loaded (all of `receipts/`): every one waited the full
+1200 s and then ran anyway, 31380 s in total, and 13 of them were "strained" by memory
+while load per core was under 2.0 (7 more were critical). The 20 waits that cleared after more
+than 300 s did so at a median of about 700 s, so a longer wait never made a gate faster than running.
+
+Change: `AMUX_LAND_GATE_LOAD_WAIT_S` defaults to 300 s, not 1200 s.
+
+| | before | after (projected from the receipts) |
+|---|---|---|
+| wait of a gate that runs anyway | 1200 s | 300 s |
+| total waiting of those 26 | 31380 s | 7800 s |
+
+The after column is a projection, not a measurement; the next audit after this lands reports the
+real `legs_p50_s.load_wait` and the p90 land gate. The compile itself stays open: one shared
+target directory serialises every lane's cargo, and a quieter or dedicated build host is the
+owner's call (money).

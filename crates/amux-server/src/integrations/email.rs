@@ -29,7 +29,7 @@
 //! All HTTP goes through the [`HttpTransport`] trait so tests mock the wire
 //! and never touch the network.
 
-use super::oauth_store;
+use super::{google_grant, oauth_store};
 use async_trait::async_trait;
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
@@ -268,6 +268,15 @@ fn push_addr(out: &mut Vec<String>, token: &str) {
 }
 
 /// Percent-encode a query-string value (RFC 3986 unreserved set kept).
+/// A Gmail API error worth one more try: a 5xx, a 429, or a dropped
+/// connection. A 4xx other than 429 is an answer, not an outage.
+fn gmail_error_is_transient(e: &str) -> bool {
+    let l = e.to_ascii_lowercase();
+    ["gmail api 5", "gmail api 429", "timed out", "timeout", "error sending request", "connection", "reset by peer", "broken pipe"]
+        .iter()
+        .any(|m| l.contains(m))
+}
+
 pub fn urlencode(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for b in s.bytes() {
@@ -361,6 +370,10 @@ pub struct MimeSpec<'a> {
     /// message, byte-for-byte as before; non-empty wraps that body in a
     /// multipart/mixed with one base64 part per file.
     pub attachments: &'a [Attachment],
+    /// Extra top-level headers (name, value), such as List-Unsubscribe on a
+    /// cold email from the CRM's sending pool. A name or value with CR or LF
+    /// is dropped, so no caller can inject a header.
+    pub extra_headers: &'a [(String, String)],
 }
 
 /// A header-safe filename: no quotes or CR/LF that could break the
@@ -415,6 +428,11 @@ pub fn build_rfc822(spec: &MimeSpec) -> String {
             spec.references
         };
         lines.push(format!("References: {refs}"));
+    }
+    for (k, v) in spec.extra_headers {
+        if !k.is_empty() && !k.contains(['\r', '\n', ':']) && !v.contains(['\r', '\n']) {
+            lines.push(format!("{k}: {v}"));
+        }
     }
     lines.push(String::new());
     // The multipart/alternative body — a sub-part of the mixed container when
@@ -697,6 +715,20 @@ pub trait HttpTransport: Send + Sync {
     ) -> Result<(u16, Value, Option<String>), String> {
         Err("post_json_with_header not implemented by this transport".into())
     }
+    /// Form POST with HTTP Basic client authentication (RFC 6749 2.3.1): X's
+    /// confidential-client token endpoint wants the client id and secret in
+    /// the Authorization header, which `post_form` cannot carry. Defaulted
+    /// to an error like `post_raw`, so a transport that never implemented it
+    /// fails the exchange loudly instead of sending an unauthenticated form.
+    async fn post_form_basic(
+        &self,
+        _url: &str,
+        _form: &[(String, String)],
+        _user: &str,
+        _password: &str,
+    ) -> Result<(u16, Value), String> {
+        Err("post_form_basic not implemented by this transport".into())
+    }
 }
 
 /// Production transport (reqwest, 30s timeout — the Python side bounds each
@@ -759,6 +791,16 @@ impl HttpTransport for ReqwestTransport {
         form: &[(String, String)],
     ) -> Result<(u16, Value), String> {
         let req = self.client.post(url).form(form);
+        to_pair(req.send().await.map_err(|e| e.to_string())?).await
+    }
+    async fn post_form_basic(
+        &self,
+        url: &str,
+        form: &[(String, String)],
+        user: &str,
+        password: &str,
+    ) -> Result<(u16, Value), String> {
+        let req = self.client.post(url).basic_auth(user, Some(password)).form(form);
         to_pair(req.send().await.map_err(|e| e.to_string())?).await
     }
     async fn post_raw(
@@ -1089,14 +1131,23 @@ impl GmailClient {
         let refresh = tf
             .refresh_token
             .ok_or_else(|| "not_connected (no refresh_token stored)".to_string())?;
+        // A grant Google already rejected is tried once an hour, not on every
+        // read (AF-1742: the events reader asked every minute for 22 days).
+        let now = crate::config::now_f64();
+        if let google_grant::Gate::Skip { since, next_probe_in } =
+            google_grant::before_refresh(&self.home, account, &refresh, now)
+        {
+            return Err(google_grant::parked_error(account, since, next_probe_in, now));
+        }
         let form = vec![
             ("grant_type".into(), "refresh_token".into()),
-            ("refresh_token".into(), refresh),
+            ("refresh_token".into(), refresh.clone()),
             ("client_id".into(), tf.client_id.clone()),
             ("client_secret".into(), tf.client_secret.clone()),
         ];
         let (status, body) = self.http.post_form(&tf.token_uri, &form).await?;
         if status >= 400 {
+            google_grant::refresh_failed(&self.home, account, &refresh, status, &body, now);
             return Err(format!("token refresh failed ({status}): {body}"));
         }
         // Legacy client config may supply these fields; preserve all other
@@ -1110,6 +1161,7 @@ impl GmailClient {
         let access = updated["token"].as_str().unwrap().to_string();
         oauth_store::persist_refresh(&self.home, "google", account, &path, &document, updated)
             .map_err(|e| e.to_string())?;
+        google_grant::refresh_ok(&self.home, account, &refresh, &body, now);
         Ok(access)
     }
 
@@ -1303,7 +1355,7 @@ impl GmailClient {
         out
     }
 
-    async fn list_ids(
+    pub(crate) async fn list_ids(
         &self,
         account: &str,
         q: &str,
@@ -1435,6 +1487,26 @@ impl GmailClient {
         include_signature: bool,
         attachments: &[Attachment],
     ) -> Result<Value, String> {
+        self.compose_send_with_headers(account, to, subject, body, cc, in_reply_to, references, thread_id, include_signature, attachments, &[]).await
+    }
+
+    /// [`Self::compose_send`] with extra top-level headers (the CRM sender's
+    /// List-Unsubscribe).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn compose_send_with_headers(
+        &self,
+        account: &str,
+        to: &str,
+        subject: &str,
+        body: &str,
+        cc: &str,
+        in_reply_to: &str,
+        references: &str,
+        thread_id: &str,
+        include_signature: bool,
+        attachments: &[Attachment],
+        extra_headers: &[(String, String)],
+    ) -> Result<Value, String> {
         // The send-as entry carries both the signature and the display name.
         // Without the name the From header is the bare address, and recipients
         // see "ethan@mixpeek.com" with a blank avatar instead of the person.
@@ -1478,6 +1550,7 @@ impl GmailClient {
             html: &html,
             boundary: &boundary,
             attachments,
+            extra_headers,
         });
         let mut send_body = Map::new();
         send_body.insert("raw".into(), json!(base64url(rfc822.as_bytes())));
@@ -1498,7 +1571,60 @@ impl GmailClient {
 
     /// Python `_gmail_find_message_by_rfc822`: indexed `rfc822msgid:` lookup
     /// -> metadata resource (or None).
+    /// Where a message carrying `token` sits in `account`'s mailbox: its Gmail
+    /// id and labels (searched in:anywhere, so Spam counts), or None when no
+    /// message matches. Err when the search itself failed, which is not "missing".
+    pub async fn locate_token(&self, account: &str, token: &str) -> Result<Option<(String, Vec<String>)>, String> {
+        let list = self.list_ids(account, &format!("\"{token}\" in:anywhere"), 1, None).await?;
+        let Some(id) = list.get("messages").and_then(Value::as_array).and_then(|a| a.first()).and_then(|m| m.get("id")).and_then(Value::as_str) else {
+            return Ok(None);
+        };
+        let url = format!("{GMAIL_BASE}/messages/{id}?format=minimal");
+        let m = self.api(account, "GET", &url, None).await?;
+        let labels = m.get("labelIds").and_then(Value::as_array).map(|a| a.iter().filter_map(Value::as_str).map(str::to_string).collect()).unwrap_or_default();
+        Ok(Some((id.to_string(), labels)))
+    }
+
+    /// Add and remove labels on one message (warm-up: out of Spam, into the
+    /// inbox, marked important).
+    pub async fn modify_labels(&self, account: &str, gmail_id: &str, add: &[&str], remove: &[&str]) -> Result<(), String> {
+        let url = format!("{GMAIL_BASE}/messages/{gmail_id}/modify");
+        self.api(account, "POST", &url, Some(&json!({ "addLabelIds": add, "removeLabelIds": remove }))).await.map(|_| ())
+    }
+
     pub async fn find_message_by_rfc822(&self, account: &str, rfc822_id: &str) -> Option<Value> {
+        self.find_message_by_rfc822_r(account, rfc822_id).await.ok().flatten()
+    }
+
+    /// `find_message_by_rfc822` that tells a failed lookup from a missing
+    /// message: Ok(None) is "Gmail answered and has no such message", Err is
+    /// "Gmail did not answer". A transient failure (5xx, 429, a dropped
+    /// connection) is retried twice. 2026-12-09 18:10-18:19Z: Gmail answered
+    /// 502 25 times, and three releases of an owner-approved reply said
+    /// "message not found in any connected account" while the message existed.
+    pub async fn find_message_by_rfc822_r(&self, account: &str, rfc822_id: &str) -> Result<Option<Value>, String> {
+        let mut last = String::new();
+        for attempt in 0..3u64 {
+            if attempt > 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(800 * attempt)).await;
+            }
+            match self.find_message_by_rfc822_once(account, rfc822_id).await {
+                Ok(v) => return Ok(v),
+                Err(e) => {
+                    let transient = gmail_error_is_transient(&e);
+                    tracing::warn!(account, attempt, transient, error = %e.chars().take(200).collect::<String>(),
+                        verdict = "email_rfc822_lookup_failed", "a message-id lookup failed at Gmail");
+                    last = e;
+                    if !transient {
+                        break;
+                    }
+                }
+            }
+        }
+        Err(last)
+    }
+
+    async fn find_message_by_rfc822_once(&self, account: &str, rfc822_id: &str) -> Result<Option<Value>, String> {
         let rid = rfc822_id
             .trim()
             .trim_start_matches('<')
@@ -1509,15 +1635,17 @@ impl GmailClient {
             // (2026-10-16: every Claude sign-in link filed as spam was unreadable,
             // and account rotation stalled the fleet for 80 minutes).
             .list_ids(account, &format!("rfc822msgid:{rid} in:anywhere"), 1, None)
-            .await
-            .ok()?;
-        let mid = list
-            .get("messages")?
-            .as_array()?
-            .first()?
-            .get("id")?
-            .as_str()?
-            .to_string();
+            .await?;
+        let Some(mid) = list
+            .get("messages")
+            .and_then(Value::as_array)
+            .and_then(|a| a.first())
+            .and_then(|m| m.get("id"))
+            .and_then(Value::as_str)
+            .map(str::to_string)
+        else {
+            return Ok(None);
+        };
         let url = self.metadata_url(
             &mid,
             &[
@@ -1530,7 +1658,7 @@ impl GmailClient {
                 "In-Reply-To",
             ],
         );
-        self.api(account, "GET", &url, None).await.ok()
+        self.api(account, "GET", &url, None).await.map(Some)
     }
 
     /// Fetch ONE message with `format=full` and return its FULL parsed body (not
@@ -1729,6 +1857,16 @@ impl GmailClient {
     /// Python `_gmail_get_thread`: full thread with decoded bodies; every
     /// unread message in it is marked read (python's read-on-open behavior,
     /// best-effort — a failed modify never fails the read).
+    /// The RFC 5322 Message-IDs of a thread's messages, oldest first, read
+    /// with format=metadata so nothing about the thread changes (get_thread
+    /// marks unread mail read). A follow-up sets In-Reply-To and References
+    /// from them, which is how the RECIPIENT's mail threads it: a Gmail
+    /// threadId threads only the sender's own mailbox.
+    pub async fn thread_message_ids(&self, account: &str, thread_id: &str) -> Result<Vec<String>, String> {
+        let url = format!("{GMAIL_BASE}/threads/{}?format=metadata&metadataHeaders=Message-ID", urlencode(thread_id));
+        Ok(message_ids_of(&self.api(account, "GET", &url, None).await?))
+    }
+
     pub async fn get_thread(&self, account: &str, thread_id: &str) -> Value {
         let url = format!("{GMAIL_BASE}/threads/{}?format=full", urlencode(thread_id));
         let thread = match self.api(account, "GET", &url, None).await {
@@ -1890,6 +2028,34 @@ impl GmailClient {
         Ok((plan.to, cc, plan.subject))
     }
 
+    /// When the message a reply answers was written by someone outside the
+    /// connected accounts: its Gmail receive time in epoch seconds. `None`
+    /// when it is ours, not found, or carries no time. The sent-mail guard
+    /// (api/email_prior.rs) uses it so a reply to a NEW inbound is not read
+    /// as a repeat of our own earlier send (gtm-engine, 2026-12-02: three
+    /// prospect replies refused as `email_already_sent`).
+    pub async fn answered_inbound_epoch(&self, account: &str, rfc822_message_id: &str) -> Option<f64> {
+        let mut orig = self.find_message_by_rfc822(account, rfc822_message_id).await;
+        if orig.is_none() {
+            for acct in self.connected_accounts() {
+                if acct == account {
+                    continue;
+                }
+                if let Some(found) = self.find_message_by_rfc822(&acct, rfc822_message_id).await {
+                    orig = Some(found);
+                    break;
+                }
+            }
+        }
+        let orig = orig?;
+        let from = crate::api::email_prior::address(header_map(&orig).get("from").map(String::as_str).unwrap_or(""));
+        if from.is_empty() || self.connected_accounts().iter().any(|a| a.eq_ignore_ascii_case(&from)) {
+            return None;
+        }
+        let ms = internal_date(&orig);
+        (ms > 0).then_some(ms as f64 / 1000.0)
+    }
+
     /// Python `_gmail_reply_send`: reply in-thread (clean body + signature,
     /// correct In-Reply-To/References/threadId) to the message identified by
     /// its RFC822 Message-ID. Cross-account: a thread living on another
@@ -1932,23 +2098,37 @@ impl GmailClient {
         attachments: &[Attachment],
         extra_cc: &str,
     ) -> Result<Value, String> {
-        let mut orig = self
-            .find_message_by_rfc822(account, rfc822_message_id)
-            .await;
+        let mut failed: Option<String> = None;
+        let mut orig = match self.find_message_by_rfc822_r(account, rfc822_message_id).await {
+            Ok(v) => v,
+            Err(e) => {
+                failed = Some(e);
+                None
+            }
+        };
         let mut thread_account = account.to_string();
         if orig.is_none() {
             for acct in self.connected_accounts() {
                 if acct == account {
                     continue;
                 }
-                if let Some(found) = self.find_message_by_rfc822(&acct, rfc822_message_id).await {
-                    orig = Some(found);
-                    thread_account = acct;
-                    break;
+                match self.find_message_by_rfc822_r(&acct, rfc822_message_id).await {
+                    Ok(Some(found)) => {
+                        orig = Some(found);
+                        thread_account = acct;
+                        break;
+                    }
+                    Ok(None) => {}
+                    Err(e) => failed = failed.or(Some(e)),
                 }
             }
         }
         let Some(orig) = orig else {
+            // A lookup that failed is not a missing message: say which, so a
+            // caller retries a Gmail outage instead of doubting the id.
+            if let Some(e) = failed {
+                return Err(format!("could not look up the message at Gmail (it may exist; retry): {e}"));
+            }
             return Err("message not found in any connected account — check message_id".into());
         };
         let headers = header_map(&orig);
@@ -2067,6 +2247,20 @@ impl GmailClient {
         }
         let truncated = page_token.is_some() && ids.len() >= want;
         ids.truncate(want);
+        let out = self.summaries(account, &ids).await;
+        // AF-704: `page_token` here is whatever the loop's LAST list_ids call
+        // returned — None once Gmail has no more pages, Some(...) exactly
+        // when `truncated` is also true. Publishing it beside `truncated`
+        // gives a caller the one thing needed to walk a window in slices
+        // instead of hitting the same 500-cap on every retry.
+        Ok(json!({ "messages": out, "truncated": truncated, "next_page_token": page_token }))
+    }
+
+    /// The inbox summary of each listed message (`[{id}]` as `list_ids`
+    /// returns them), in list order; a message whose metadata could not be
+    /// read is left out and logged. `inbox_messages` and the email.received
+    /// watcher (which reads only the ids it has not seen) share it.
+    pub(crate) async fn summaries(&self, account: &str, ids: &[Value]) -> Vec<Value> {
         // AMUX-3337: per-message metadata fetches run with BOUNDED CONCURRENCY,
         // not serially. The serial loop was the latency engine behind the
         // 28s/53s/95s inbox reads the SLA tick ate every 4 hours: N messages
@@ -2149,12 +2343,7 @@ impl GmailClient {
                     || matches!(hv("precedence").trim().to_ascii_lowercase().as_str(), "bulk" | "list" | "junk"),
             }));
         }
-        // AF-704: `page_token` here is whatever the loop's LAST list_ids call
-        // returned — None once Gmail has no more pages, Some(...) exactly
-        // when `truncated` is also true. Publishing it beside `truncated`
-        // gives a caller the one thing needed to walk a window in slices
-        // instead of hitting the same 500-cap on every retry.
-        Ok(json!({ "messages": out, "truncated": truncated, "next_page_token": page_token }))
+        out
     }
 
     /// Python `_gmail_latest_matching`: resolve "the latest message
@@ -2227,6 +2416,21 @@ fn header_map(msg: &Value) -> HashMap<String, String> {
 
 /// Same map from a bare PAYLOAD object (a thread's per-message payloads have
 /// no `/payload` prefix — `header_map` above reads a full message resource).
+/// The Message-ID header of each message in a Gmail thread resource, in order.
+pub fn message_ids_of(thread: &Value) -> Vec<String> {
+    thread
+        .get("messages")
+        .and_then(Value::as_array)
+        .map(|ms| {
+            ms.iter()
+                .filter_map(|m| header_map_of(m.get("payload").unwrap_or(&Value::Null)).get("message-id").cloned())
+                .map(|id| id.trim().to_string())
+                .filter(|id| !id.is_empty())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 fn header_map_of(payload: &Value) -> HashMap<String, String> {
     let mut out = HashMap::new();
     if let Some(hs) = payload.get("headers").and_then(Value::as_array) {
@@ -2522,6 +2726,24 @@ pub fn read_email_log(home: &Path, days: i64, limit: usize, session_filter: &str
 
 #[cfg(test)]
 mod tests {
+    /// mxp-brand-a-day, 12-08: a pool follow-up landed in its own thread at
+    /// the recipient. The thread's Message-IDs, oldest first, are what its
+    /// In-Reply-To and References are built from.
+    #[test]
+    fn a_threads_message_ids_are_read_oldest_first_and_blanks_dropped() {
+        let t = serde_json::json!({"messages": [
+            {"payload": {"headers": [{"name": "Message-ID", "value": " <a1@mail.gmail.com> "}]}},
+            {"payload": {"headers": [{"name": "Subject", "value": "Re: x"}]}},
+            {"payload": {"headers": [{"name": "message-id", "value": "<b2@mail.gmail.com>"}]}}
+        ]});
+        assert_eq!(super::message_ids_of(&t), vec!["<a1@mail.gmail.com>".to_string(), "<b2@mail.gmail.com>".to_string()]);
+        assert!(super::message_ids_of(&serde_json::json!({"error": "x"})).is_empty());
+        let raw = super::build_rfc822(&super::MimeSpec { from: "a@x.io", to: "b@y.io", cc: "", subject: "Re: x",
+            in_reply_to: "<b2@mail.gmail.com>", references: "<a1@mail.gmail.com> <b2@mail.gmail.com>",
+            plain: "hi", html: "", boundary: "bnd", attachments: &[], extra_headers: &[] });
+        assert!(raw.contains("In-Reply-To: <b2@mail.gmail.com>") && raw.contains("References: <a1@mail.gmail.com> <b2@mail.gmail.com>"), "{raw}");
+    }
+
     use super::*;
 
     /// AF-538. The four arms measured over the live store, 500 rows / 90 days:
@@ -2899,6 +3121,7 @@ mod tests {
             html: "<p>hello</p>",
             boundary: "=_bnd",
             attachments: std::slice::from_ref(&att),
+            extra_headers: &[],
         };
         let msg = build_rfc822(&spec);
         assert!(
@@ -2924,6 +3147,7 @@ mod tests {
         };
         let spec2 = MimeSpec {
             attachments: std::slice::from_ref(&att2),
+            extra_headers: &[],
             ..spec
         };
         let msg2 = build_rfc822(&spec2);
@@ -3135,6 +3359,7 @@ mod tests {
             html: "<div>plain body</div>",
             boundary: "=_amux_test",
             attachments: &[],
+            extra_headers: &[],
         };
         let msg = build_rfc822(&spec);
         let want = concat!(
@@ -3177,6 +3402,7 @@ mod tests {
             html: "h",
             boundary: "=_b",
             attachments: &[],
+            extra_headers: &[],
         };
         let msg = build_rfc822(&spec);
         assert!(!msg.contains("In-Reply-To"));
@@ -3197,6 +3423,7 @@ mod tests {
             html: "h",
             boundary: "=_b",
             attachments: &[],
+            extra_headers: &[],
         };
         let msg = build_rfc822(&spec);
         assert!(msg.contains("References: <only@id>\r\n"), "{msg}");
@@ -3678,6 +3905,29 @@ mod tests {
         assert!(err.contains("invalid_grant"), "{err}");
     }
 
+    /// AF-1742: the events reader asked Google every minute for a grant it had
+    /// already rejected. The second read inside the hour must not call Google.
+    #[tokio::test]
+    async fn a_rejected_grant_is_not_refreshed_again_within_the_hour() {
+        let home = temp_home_with_token("acct@example.com", false);
+        let http = MockHttp::new(vec![
+            ("FORM", "oauth2.googleapis.com/token", 400,
+                json!({ "error": "invalid_grant", "error_description": "Bad Request" })),
+            ("FORM", "oauth2.googleapis.com/token", 400,
+                json!({ "error": "invalid_grant", "error_description": "Bad Request" })),
+        ]);
+        let client = GmailClient::new(http.clone(), home.path().to_path_buf());
+        let first = client.access_token("acct@example.com", None).await.unwrap_err();
+        assert!(first.starts_with("token refresh failed (400)"), "{first}");
+        let second = client.access_token("acct@example.com", None).await.unwrap_err();
+        assert!(second.starts_with(google_grant::PARKED_PREFIX) && second.contains("invalid_grant"), "{second}");
+        let forms = http.calls.lock().unwrap().iter().filter(|(m, _, _)| m == "FORM").count();
+        assert_eq!(forms, 1, "the parked grant was presented to Google again");
+        let rec = google_grant::public_record(home.path(), "acct@example.com", crate::config::now_f64());
+        assert_eq!(rec["last_refresh_error"]["error_description"], json!("Bad Request"));
+        assert!(rec["parked_since"].is_number(), "{rec}");
+    }
+
     #[test]
     fn from_header_names_the_sender_and_falls_back_to_the_address() {
         assert_eq!(
@@ -4052,6 +4302,24 @@ mod tests {
             err,
             "message not found in any connected account — check message_id"
         );
+    }
+
+    // 2026-12-09 18:10-18:19Z: Gmail answered 502 and three releases of an
+    // approved reply said the parent was "not found". A failed lookup is
+    // reported as one, so the caller retries instead of doubting the id.
+    #[tokio::test]
+    async fn reply_send_reports_a_failed_lookup_as_a_failure_not_a_missing_message() {
+        let home = temp_home_with_token("acct@example.com", true);
+        let http = MockHttp::new(vec![("GET", "q=rfc822msgid", 502, json!({ "error": "bad gateway" }))]);
+        let client = GmailClient::new(http, home.path().to_path_buf());
+        let err = client
+            .reply_send("acct@example.com", "<CAPK+uBso@mail.gmail.com>", "b", false, false, false, &[])
+            .await
+            .unwrap_err();
+        assert!(err.starts_with("could not look up the message at Gmail"), "{err}");
+        assert!(!err.contains("not found in any connected account"), "{err}");
+        assert!(gmail_error_is_transient("gmail api 502 after retries: x"));
+        assert!(!gmail_error_is_transient("gmail api 404: nope"));
     }
 
     #[tokio::test]

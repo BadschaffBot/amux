@@ -1,5 +1,554 @@
 [
   {
+    "hash": "461c6993fb4a361403c1d64f5a4a9c00a0eea518",
+    "short": "461c6993",
+    "title": "The dashboard, Mac app and iPhone app in the new amux brand",
+    "date": "2026-12-12",
+    "type": "feat",
+    "tags": [
+      "design",
+      "themes",
+      "mobile"
+    ],
+    "description": "Every amux app now follows the brand at amux.io/brand: new amux Dark and amux Light palettes, IBM Plex Sans and Plex Mono, and Lucide icons in place of emoji. Other themes still set the background and accent, but text and status colors stay amux's, so a failed worker always reads red and text stays readable."
+  },
+  {
+    "hash": "c8c4c968c85a5cfee25bb524f39c23263191248f",
+    "short": "c8c4c968",
+    "title": "Dictate into any Mac app from a floating bar",
+    "date": "2026-12-12",
+    "type": "feat",
+    "tags": [
+      "dictation",
+      "mac",
+      "voice"
+    ],
+    "description": "The Mac app adds a small dictation bar that floats on every Space without taking focus. Hold fn in any app and speak: the text is transcribed on device and pasted at the cursor, typically in 100 to 500 ms after you let go. Click the bar to start and stop instead, and drag it to the bottom, left or right of the screen."
+  },
+  {
+    "hash": "ecf295b5733b5cf99167b0ab3911155c9f3db530",
+    "short": "ecf295b5",
+    "title": "Dictation learns a word the moment you correct it",
+    "date": "2026-12-12",
+    "type": "feat",
+    "tags": [
+      "dictation",
+      "voice",
+      "ux"
+    ],
+    "description": "Fix a word dictation got wrong and amux adds it to your dictionary straight away, with Undo in a toast instead of a question. Only real fixes count, such as names, casing and terms. It works in the dashboard, the iPhone app and, through the Mac dictation bar, in any Mac app; password fields are never read."
+  },
+  {
+    "hash": "e7028d8d9ac233cfc85af7881fa3f09f9bbe8cf2",
+    "short": "e7028d8d",
+    "title": "The board on your phone loads only what you look at",
+    "date": "2026-12-12",
+    "type": "fix",
+    "tags": [
+      "board",
+      "mobile",
+      "performance"
+    ],
+    "description": "Opening a worker's board or searching the board used to download every card with its full history, which could make the iPhone app reload. Now the archive loads only the scope you are looking at and searches run on the server, so the board stays fast on a phone however large it grows."
+  },
+  {
+    "hash": "3253c49b027ef195e983901c49deea116518cb8b",
+    "short": "3253c49b",
+    "title": "One-off schedules run on time, once",
+    "date": "2026-12-12",
+    "type": "fix",
+    "tags": [
+      "scheduler",
+      "reliability"
+    ],
+    "description": "A one-off schedule no longer waits behind busy recurring runs: two run slots are kept for one-offs. A one-off you run by hand now counts as done, so it does not fire a second time."
+  },
+  {
+    "hash": "42c8c17d8bfe6024efa13f202253e4cc4b3a0070",
+    "short": "42c8c17d",
+    "title": "A worker can save a token it creates to the vault",
+    "date": "2026-12-11",
+    "type": "feat",
+    "tags": [
+      "vault",
+      "secrets",
+      "security"
+    ],
+    "description": "When a worker mints or receives a token, such as an API key, it can now store it in the vault under its own scope. It cannot change or shadow anything you or another worker set, and no reply ever shows the value: only you can reveal it."
+  },
+  {
+    "hash": "9bb92b92c4c4aa2a9228d4bda35675dd58c2d912",
+    "short": "9bb92b92",
+    "title": "A worker's name is a link to that worker",
+    "date": "2026-12-12",
+    "type": "feat",
+    "tags": [
+      "messages",
+      "workers",
+      "ux"
+    ],
+    "description": "When one worker mentions another in Messages, Chat or the terminal view, the name now opens that worker, with its status dot and hover card. Contributed on GitHub by a community member."
+  },
+  {
+    "hash": "d5cdefa888f892a49c7b1570c2c2e0ba3719051e",
+    "short": "d5cdefa8",
+    "title": "Search everything from your phone",
+    "date": "2026-12-11",
+    "type": "feat",
+    "tags": [
+      "mobile",
+      "search",
+      "ux"
+    ],
+    "description": "Cmd+K now has a phone version. Tap the search icon in the top bar, pull down on the top bar from any screen, or hold the + button, and a full-screen search opens with the box at the bottom where your thumb is. A Search amux shortcut on the home-screen icon opens it directly."
+  },
+  {
+    "hash": "d3df2c967276e93a7222629d628aff18cf0ec1b5",
+    "short": "d3df2c96",
+    "title": "Outbound shows what a person already got, on every channel",
+    "date": "2026-12-11",
+    "type": "feat",
+    "tags": [
+      "outbound",
+      "crm",
+      "approvals"
+    ],
+    "description": "A held message now sits beside every recent send to the same person, across email, LinkedIn and the other channels, so you can see a repeat before you approve it. A repeat goes out only if you choose Send anyway, and an approved message reads as sent once it is delivered."
+  },
+  {
+    "hash": "6cb56ecc729cb3fb6035ef23c7eec40166a4f028",
+    "short": "6cb56ecc",
+    "title": "Agents' browsers and apps stay out of your way",
+    "date": "2026-12-11",
+    "type": "fix",
+    "tags": [
+      "browser",
+      "computer-use",
+      "mac"
+    ],
+    "description": "A worker's browser now runs headless or in a minimized background window, so it never opens in front of what you are doing, and a Mac app a worker opens hands your front app back. Each run says which desktop it used, for example headless or your screen in the background."
+  },
+  {
+    "hash": "5c50ee4aacaa3d627267cdd792cb79576796a6b2",
+    "short": "5c50ee4a",
+    "title": "Dictate in every amux window at once",
+    "date": "2026-12-11",
+    "type": "fix",
+    "tags": [
+      "dictation",
+      "voice",
+      "mac"
+    ],
+    "description": "With two or more amux windows or tabs open, each one now dictates into its own message box, at the same time or one after another. Before, only one window could dictate and the others got stuck."
+  },
+  {
+    "hash": "f81ac066f5b58ed223f33526e95cf9c19a6cb38d",
+    "short": "f81ac066",
+    "title": "Converse shows a live log of the conversation",
+    "date": "2026-12-11",
+    "type": "feat",
+    "tags": [
+      "voice",
+      "converse",
+      "workers"
+    ],
+    "description": "Every step of a voice conversation now appears as it starts: what you said, what was heard, each tool the worker calls with its arguments, and how the reply ended, with a running timer. A conversation stays with one worker and can follow several of its channels at once."
+  },
+  {
+    "hash": "e2248802438a869764612d45d733f176b5e5627b",
+    "short": "e2248802",
+    "title": "See which model every worker runs before you delegate",
+    "date": "2026-12-11",
+    "type": "feat",
+    "tags": [
+      "cli",
+      "workers",
+      "delegation"
+    ],
+    "description": "amux workers now lists each worker's name, status, provider and the model it is running right now, live workers first. Filter by any word, such as amux workers opus, to find a worker on a stronger model for a review or a cheaper one for bulk work. Workers use the same list, so they can hand a task to the right peer on their own."
+  },
+  {
+    "hash": "7f7cafe6005c9afb5e2c75e251421d8d848f76f2",
+    "short": "7f7cafe6",
+    "title": "Talk to a worker by voice, and it acts as that worker",
+    "date": "2026-12-10",
+    "type": "feat",
+    "tags": [
+      "voice",
+      "ios",
+      "workers"
+    ],
+    "description": "The Converse tab now holds a full-duplex voice conversation that acts as the worker it speaks for: it can ask the worker's chat companion, send to its terminal when you say so, and use amux's own tools under that worker's permissions. On iPhone the call is a native call, so it keeps going with the phone locked. Anything that needs your approval, such as a held email or a payment, still waits for you."
+  },
+  {
+    "hash": "4f77b4bf7bc5c7cc6395afcf1de75fe138c602fb",
+    "short": "4f77b4bf",
+    "title": "Record your screen from the Mac, a browser or your iPhone",
+    "date": "2026-12-10",
+    "type": "feat",
+    "tags": [
+      "recording",
+      "mac",
+      "ios"
+    ],
+    "description": "The Record tab now records a window, a dragged region or the whole screen, with the full audio of a call, on the Mac app, desktop browsers and iOS. Recordings are saved to your recordings folder, where any worker can open them, for example to write up a meeting or a bug report."
+  },
+  {
+    "hash": "bf5aeb6ea20c6d3949c5cead3b57fcdf65ee4309",
+    "short": "bf5aeb6e",
+    "title": "Pin a passage or a file to a worker",
+    "date": "2026-12-10",
+    "type": "feat",
+    "tags": [
+      "workers",
+      "context",
+      "api"
+    ],
+    "description": "Highlight text in a worker's terminal and press Pin to save it to that worker, or pin files to a worker over the API. The worker's pinned list shows the passages and files beside its pinned messages, so the reference material for a job stays with the worker doing it."
+  },
+  {
+    "hash": "8b0c760bb6751119d8bb4a45211ffc76673f3d8b",
+    "short": "8b0c760b",
+    "title": "Type # to attach a file you opened recently",
+    "date": "2026-12-10",
+    "type": "feat",
+    "tags": [
+      "composer",
+      "files",
+      "ux"
+    ],
+    "description": "Typing # in a worker's message box now lists the files you opened recently in amux, with the ones opened in that worker first. Keep typing to filter by name, then pick one to attach its path to the message. Markdown headings are left alone."
+  },
+  {
+    "hash": "fda090ad86666c2fb0ba0178e07c01f4a6b8e70b",
+    "short": "fda090ad",
+    "title": "Schedules stop waking a worker for every event",
+    "date": "2026-12-10",
+    "type": "feat",
+    "tags": [
+      "scheduler",
+      "cost",
+      "automation"
+    ],
+    "description": "When a worker's own watcher fires a schedule again inside its cooldown, amux now folds those runs into one run at the end of the window, which reads everything that piled up. Creating or editing a schedule also tells you which scheduling practices it breaks, such as a frequent model schedule with no check that skips idle runs. Fewer wasted turns means lower model spend."
+  },
+  {
+    "hash": "186005a8148ffc4160d3ddfd4c14d34069d22261",
+    "short": "186005a8",
+    "title": "Approve a CRM sequence once, and it all goes out",
+    "date": "2026-12-10",
+    "type": "feat",
+    "tags": [
+      "crm",
+      "outreach",
+      "approvals"
+    ],
+    "description": "You can now approve a whole sequence in one step instead of every email and LinkedIn touch. The approval records exactly what you saw: the steps, the people, the inboxes and the send window. If any of that changes afterwards, the sequence waits for you again."
+  },
+  {
+    "hash": "30f6d1813b91bdea181e1a7ca0eaa78c9e327a1c",
+    "short": "30f6d181",
+    "title": "Answer a worker's question over the API",
+    "date": "2026-12-09",
+    "type": "feat",
+    "tags": [
+      "api",
+      "workers",
+      "automation"
+    ],
+    "description": "When a worker stops on a multiple-choice question, the API now returns the whole question and every option. Another worker, Muse or a script can answer it by option, with free text or by cancelling, and then confirm the worker carried on. No one has to be at the terminal."
+  },
+  {
+    "hash": "e436d30de00aa5d79d7580b60d7c782ad049a0a6",
+    "short": "e436d30d",
+    "title": "Each worker has its own Outbound tab",
+    "date": "2026-12-09",
+    "type": "feat",
+    "tags": [
+      "outbound",
+      "workers",
+      "dashboard"
+    ],
+    "description": "A worker's detail view now has an Outbound tab with only that worker's emails, messages, social posts and CRM touches. It looks and works the same as the main Outbound view, and its counts cover that worker alone."
+  },
+  {
+    "hash": "60d127235384c53925b4ab8c64fcf76923a5ec3f",
+    "short": "60d12723",
+    "title": "MCP clients are named in the record",
+    "date": "2026-12-09",
+    "type": "feat",
+    "tags": [
+      "mcp",
+      "audit",
+      "security"
+    ],
+    "description": "A message or action sent through amux's MCP server by an outside client, such as Muse or the ChatGPT app, is now recorded under that client's name instead of reading as if you typed it. The audit trail shows which tool did what."
+  },
+  {
+    "hash": "5b225ec1c62eeec6ac9280f02e9632f2e4f2d2d9",
+    "short": "5b225ec1",
+    "title": "A worker's Chat tab is its own conversation",
+    "date": "2026-12-09",
+    "type": "fix",
+    "tags": [
+      "chat",
+      "workers"
+    ],
+    "description": "Messages in a worker's Chat tab no longer land in its terminal. Chat now runs as a separate conversation with the same model and the same tools as the terminal: peek, messages, files and the rest."
+  },
+  {
+    "hash": "42e729938704860e4e256d4ae4badcf9269b5485",
+    "short": "42e72993",
+    "title": "Scheduled LinkedIn posts publish again",
+    "date": "2026-12-09",
+    "type": "fix",
+    "tags": [
+      "social",
+      "linkedin",
+      "scheduler"
+    ],
+    "description": "LinkedIn began sending amux's headless publishing browser to its sign-in wall, so scheduled posts failed. The publisher now starts a normal browser window, and posts go out on schedule again."
+  },
+  {
+    "hash": "b4a1714269e23ae80bce542e042b95337e8e21e9",
+    "short": "b4a17142",
+    "title": "amux box: a private cloud machine for one goal",
+    "date": "2026-12-08",
+    "type": "feat",
+    "tags": [
+      "cloud",
+      "workers",
+      "cli"
+    ],
+    "description": "amux box up --goal starts a private cloud machine with no public IP for one job, holding only the permissions you name. It shuts down when its time limit runs out, when its goal check passes, or after 30 idle minutes, then deletes itself and sends you a receipt with the hours and cost. The new Boxes tab lists them."
+  },
+  {
+    "hash": "e2a805a0230191e7f895f44991a8a6b85a4d5590",
+    "short": "e2a805a0",
+    "title": "Schedules that fire on events, like a LinkedIn message",
+    "date": "2026-12-08",
+    "type": "feat",
+    "tags": [
+      "scheduler",
+      "automation",
+      "linkedin"
+    ],
+    "description": "A schedule can now start on an event instead of a clock: a LinkedIn message, a new connection or any other event amux records. Filter it with a pattern or a sentence in plain words, and set a cooldown so a burst of events runs it once."
+  },
+  {
+    "hash": "b0ae9539d7198785aff7c6b75b1d0c25831b52a2",
+    "short": "b0ae9539",
+    "title": "Every screen updates live",
+    "date": "2026-12-08",
+    "type": "feat",
+    "tags": [
+      "dashboard",
+      "realtime"
+    ],
+    "description": "Outbound, CRM, the social queue and the rest of the dashboard now refresh the moment their data changes, instead of on a 30 second timer. It works on every write, including messages sent in the background, so a phone and a laptop show the same thing within a second."
+  },
+  {
+    "hash": "5add148efa7aee99d14208e9e50473a3a4acc4f3",
+    "short": "5add148e",
+    "title": "See every person in a CRM sequence by step",
+    "date": "2026-12-08",
+    "type": "feat",
+    "tags": [
+      "crm",
+      "outreach"
+    ],
+    "description": "A sequence now shows who is at each step, when each email went out and from which inbox, and whether it was delivered, bounced or answered, with LinkedIn connects and DMs beside them. Each step has totals and reply, bounce and accept rates."
+  },
+  {
+    "hash": "eaa7c0cbb019839012bb7f619523b1fdb3a0bad0",
+    "short": "eaa7c0cb",
+    "title": "Give a worker a group that expires",
+    "date": "2026-12-08",
+    "type": "feat",
+    "tags": [
+      "workers",
+      "groups",
+      "permissions"
+    ],
+    "description": "When you add a worker to a group you can set it to expire after an hour, a day, 7 days or 30 days. Each group chip shows the time left, and amux takes the worker out of the group when it runs out."
+  },
+  {
+    "hash": "c5061f4f37854b5fc928f6b81b6707bf55025f96",
+    "short": "c5061f4f",
+    "title": "File previews for every type, videos included",
+    "date": "2026-12-08",
+    "type": "feat",
+    "tags": [
+      "files",
+      "preview"
+    ],
+    "description": "The Files preview drawer now shows what the full viewer shows: videos and audio play inline, and PDFs, web pages, Word, PowerPoint and spreadsheets render in place. Other files show their contents, such as archive entries or database tables."
+  },
+  {
+    "hash": "1e1af90d85ecd46c6b1e0c69ba8a657d21189da0",
+    "short": "1e1af90d",
+    "title": "Your next meeting in the Mac menu bar",
+    "date": "2026-12-07",
+    "type": "feat",
+    "tags": [
+      "desktop",
+      "calendar",
+      "mac"
+    ],
+    "description": "The amux icon in the Mac menu bar now shows your next calendar event, and clicking it lists the rest of the day. It merges amux's own events with every Google calendar you have turned on, skips declined and cancelled ones, and keeps repeating events at their usual time across a daylight-saving change."
+  },
+  {
+    "hash": "d4e9c129b9993882d2830c718a28f381fa587987",
+    "short": "d4e9c129",
+    "title": "Workers fix a held message before you decide",
+    "date": "2026-12-07",
+    "type": "feat",
+    "tags": [
+      "outbound",
+      "approvals",
+      "messaging"
+    ],
+    "description": "A worker that filed a WhatsApp, iMessage, LinkedIn or X message waiting for your approval can now rewrite it in place instead of filing a second copy. You see the new words in Outbound and Needs you, and an Approve you pressed on the old words is refused, so nothing goes out that you did not read."
+  },
+  {
+    "hash": "dbda5b6039a36db50a43ee3e67050bbe248cfa31",
+    "short": "dbda5b60",
+    "title": "Every button answers a tap in the iPhone app",
+    "date": "2026-12-07",
+    "type": "fix",
+    "tags": [
+      "ios",
+      "mobile",
+      "dashboard"
+    ],
+    "description": "iOS sometimes dropped a tap that landed while the screen was repainting, so a button looked dead. A short, still tap on any button that gets no click now presses it, or the same button after a repaint, and the miss is logged so it can be traced."
+  },
+  {
+    "hash": "50e59fdc0150320c48206c32848bb1ceb2dd1a39",
+    "short": "50e59fdc",
+    "title": "Ask answers in Messages render as rich Markdown",
+    "date": "2026-12-07",
+    "type": "fix",
+    "tags": [
+      "messages",
+      "search"
+    ],
+    "description": "Answers in the Messages Ask panel now show headings, lists, links and tables, and every cited MSG id is a button that opens that message. The suggestion chips step aside once you have an answer, so it gets the room."
+  },
+  {
+    "hash": "3e979b2769590d528068cebe5178a0bfddba3dc4",
+    "short": "3e979b27",
+    "title": "Gemini Notebook from amux with /google-notebook",
+    "date": "2026-12-05",
+    "type": "feat",
+    "tags": [
+      "skills",
+      "google",
+      "research"
+    ],
+    "description": "The new /google-notebook skill creates Gemini Notebook (formerly NotebookLM) notebooks from amux, adds files, links and YouTube videos as sources, asks grounded questions, and generates briefings, audio overviews, slides and quizzes. It signs in with your own Chrome session, no password, and can download a whole notebook to a local folder."
+  },
+  {
+    "hash": "8fd02e2d09002c6f1f936c016e0ea08ebc57494d",
+    "short": "8fd02e2d",
+    "title": "Downloads in the iPhone app save to Files",
+    "date": "2026-12-05",
+    "type": "feat",
+    "tags": [
+      "ios",
+      "files"
+    ],
+    "description": "Tapping Download in the iPhone and iPad app now saves the file instead of doing nothing. Files from the file viewer, log exports and theme exports land in On My iPhone > amux in the Files app, and the page tells you where each one went. A second file with the same name is numbered, never overwritten."
+  },
+  {
+    "hash": "69011853b280cee47eadcb2c94d7eb14a034a193",
+    "short": "69011853",
+    "title": "WhatsApp messages send while your Mac is locked",
+    "date": "2026-12-05",
+    "type": "feat",
+    "tags": [
+      "whatsapp",
+      "messaging",
+      "outbound"
+    ],
+    "description": "amux now sends WhatsApp messages as a linked device on your own account, so scheduled and approved messages go out while the Mac is locked. WhatsApp, iMessage and SMS texts also get the same edit and schedule controls as email in Outbound."
+  },
+  {
+    "hash": "e9d1ad45c7f618e1c4d8c600a91904ccd47c6ed7",
+    "short": "e9d1ad45",
+    "title": "Shortcuts in the Markdown editor",
+    "date": "2026-12-05",
+    "type": "feat",
+    "tags": [
+      "editor",
+      "notes"
+    ],
+    "description": "Type a shortcut word such as today and press Enter or Tab, and the Markdown editor puts in what it stands for, like the date. Make your own from + > Shortcuts with date and time tokens; they are saved on the server, so every device has them. Typing past the suggestion leaves your text alone."
+  },
+  {
+    "hash": "be60898f88d8ec5f032b8beaf9bf756778702051",
+    "short": "be60898f",
+    "title": "Move one worker to another machine",
+    "date": "2026-12-05",
+    "type": "feat",
+    "tags": [
+      "workers",
+      "migration",
+      "cli"
+    ],
+    "description": "amux export --worker packs one worker's open cards, schedules, memory, settings and goal, and importing it on another amux merges them into the same worker there. Schedules arrive paused, settings the new machine already has keep its value, and anything that looks like a credential stays behind and is listed by name."
+  },
+  {
+    "hash": "80bb57e26b2408f34c5be7e81f8b7dcf4d5640f0",
+    "short": "80bb57e2",
+    "title": "Follower and view counts for every social account",
+    "date": "2026-12-05",
+    "type": "feat",
+    "tags": [
+      "social",
+      "analytics",
+      "api"
+    ],
+    "description": "amux now records followers, posts and views for each connected account on Instagram, Facebook, Threads, TikTok, X, LinkedIn, Bluesky, Reddit and YouTube once a day, beside the per-post numbers it already kept. Read them at GET /api/social/{platform}/analytics. A failed read is stored as unmeasured and retried an hour later."
+  },
+  {
+    "hash": "d2a3c6e7eb82c4b8ef94fa99a23b82033417b11f",
+    "short": "d2a3c6e7",
+    "title": "A worker's new worker can report back to it",
+    "date": "2026-12-05",
+    "type": "feat",
+    "tags": [
+      "workers",
+      "groups"
+    ],
+    "description": "When a worker starts another worker, the new one now joins the same groups, so the two can message each other without you changing membership. It never inherits admin, and a worker can no longer give a new worker groups wider than its own."
+  },
+  {
+    "hash": "8a285058331de5a4e52526af6d10585914e19745",
+    "short": "8a285058",
+    "title": "iMessage and WhatsApp texts wait for your approval",
+    "date": "2026-12-04",
+    "type": "feat",
+    "tags": [
+      "outbound",
+      "approvals",
+      "messaging"
+    ],
+    "description": "A text a worker wants to send by iMessage, SMS or WhatsApp is held with its exact recipient and wording until you approve it, the same way email and CRM touches are. Approved texts go out once and are recorded. Texts to your own number are not held."
+  },
+  {
+    "hash": "6a070d794a802fe9ecb9e7027db5f361b41499c7",
+    "short": "6a070d79",
+    "title": "One row of controls above a folder on your phone",
+    "date": "2026-12-04",
+    "type": "fix",
+    "tags": [
+      "mobile",
+      "files"
+    ],
+    "description": "On a phone, a worker's Files tab now shows one row above the list: the path, a search button and More. Back, the only-this-worker filter and pinned folders moved into More, so the files start right under the bar."
+  },
+  {
     "hash": "e06057c294bfe3a58df2272fe54c03a71020c391",
     "short": "e06057c2",
     "title": "A new device with the right password asks you in Needs you",

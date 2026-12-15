@@ -12,14 +12,17 @@
   <meta property="og:title" content="Documentation — amux">
   <meta property="og:description" content="Complete documentation for amux — CLI reference, REST API, dashboard, board, sessions, notes, CRM, browser automation, scheduler.">
   <meta property="og:url" content="https://amux.io/docs/">
-  <meta property="og:image" content="https://amux.io/og-image.png">
+  <meta property="og:image" content="https://amux.io/og/docs.jpg">
+  <meta property="og:image:alt" content="Documentation">
+  <meta property="og:image:height" content="630">
+  <meta property="og:image:width" content="1200">
   <meta property="og:type" content="article">
   <meta name="twitter:card" content="summary_large_image">
   <link rel="alternate" type="application/rss+xml" title="amux Blog" href="https://amux.io/blog/rss.xml">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600;700&family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="/style.css">
+  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600;700&family=IBM+Plex+Mono:wght@400;500;600&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="/style.css?v=20261212">
   <script type="application/ld+json">{"@context":"https://schema.org","@type":"BreadcrumbList","itemListElement":[{"@type":"ListItem","position":1,"name":"amux","item":"https://amux.io/"},{"@type":"ListItem","position":2,"name":"Documentation","item":"https://amux.io/docs/"}]}</script>
   <script type="application/ld+json">{"@context":"https://schema.org","@type":"TechArticle","headline":"amux Documentation","description":"Complete documentation for amux — the self-hosted control plane for AI agents.","datePublished":"2026-04-24","dateModified":"2026-08-15","author":{"@type":"Organization","name":"amux","url":"https://amux.io/"},"publisher":{"@type":"Organization","name":"amux","logo":{"@type":"ImageObject","url":"https://amux.io/icon-512.png"}}}</script>
   <style>
@@ -33,8 +36,12 @@
   [data-theme="light"] .docs-toc { background: var(--bg-2); }
   [data-theme="light"] .docs-toc a { color: var(--accent); }
   </style>
-  <link rel="stylesheet" href="/nav.css?v=20261108">
-  <script src="/site.js?v=20261108"></script>
+  <link rel="stylesheet" href="/nav.css?v=20261212">
+  <meta property="og:site_name" content="amux">
+  <meta name="twitter:image" content="https://amux.io/og/docs.jpg">
+  <meta name="twitter:title" content="Documentation — amux">
+  <meta name="twitter:description" content="Complete documentation for amux — CLI reference, REST API, dashboard, board, sessions, notes, CRM, browser automation, scheduler.">
+  <script src="/site.js?v=20261212"></script>
 </head>
 <body>
   <header class="site-header">
@@ -49,11 +56,13 @@
           <a href="/solutions/healthcare-recruiting/" data-cta-loc="nav-solutions-healthcare-recruiting">Healthcare recruiting</a>
           <a href="/solutions/dental-practices/" data-cta-loc="nav-solutions-dental-practices">Dental practices</a>
           <a href="/solutions/merchant-cash-advance/" data-cta-loc="nav-solutions-merchant-cash-advance">Merchant cash advance</a>
+          <a href="/solutions/property-management/" data-cta-loc="nav-solutions-property-management">Property management</a>
+          <a href="/solutions/home-services/" data-cta-loc="nav-solutions-home-services">HVAC and home services</a>
           <a href="/solutions/" class="nd-all" data-cta-loc="nav-solutions-all">All solutions &rarr;</a>
-          <div class="nd-more" data-cta-loc="nav-menu"><a href="/demos/">demos</a><a href="/docs/">docs</a><a href="/pricing/">pricing</a></div>
+          <div class="nd-more" data-cta-loc="nav-menu"><a href="/features/">features</a><a href="/docs/">docs</a><a href="/pricing/">pricing</a></div>
         </div>
       </details>
-      <a href="/demos/" class="hide-mobile">demos</a>
+      <a href="/features/" class="hide-mobile">features</a>
       <a href="/docs/" class="hide-mobile">docs</a>
       <a href="/pricing/" class="hide-mobile">pricing</a>
       <div class="theme-pick">
@@ -64,8 +73,7 @@
           <button type="button" role="menuitemradio" aria-checked="false" data-theme-set="dark"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></svg>Dark</button>
         </div>
       </div>
-      <a href="/#get" class="nav-cta nav-cta-primary">Get started</a>
-      <a href="https://github.com/mixpeek/amux" target="_blank" rel="noopener" class="nav-cta nav-gh" aria-label="Star amux on GitHub"><span class="gh-label">GitHub</span> <span class="gh-stars" id="gh-stars">★</span></a>
+      <a href="https://github.com/mixpeek/amux" target="_blank" rel="noopener" class="nav-cta nav-gh" aria-label="Star amux on GitHub"><span class="gh-label">GitHub</span> <span class="gh-stars" id="gh-stars"></span></a>
     </nav>
   </header>
   <main>
@@ -451,7 +459,7 @@ response says how many moved.</p>
 <tr><td>GET</td><td><code>/api/skills</code></td><td>List available skills</td></tr>
 <tr><td>GET</td><td><code>/api/logs</code></td><td>Query the request log</td></tr>
 <tr><td>GET</td><td><code>/api/metrics</code></td><td>Token usage metrics</td></tr>
-<tr><td>GET</td><td><code>/api/channels</code></td><td>List inter-session channels</td></tr>
+<tr><td>GET</td><td><code>/api/conversations</code></td><td>List Messages conversations, including two workers' direct messages (<code>ww:a|b</code>)</td></tr>
 <tr><td>GET</td><td><code>/api/memory/global</code></td><td>Read global shared memory</td></tr>
 <tr><td>POST</td><td><code>/api/memory/global</code></td><td>Write global shared memory</td></tr>
 <tr><td>GET</td><td><code>/api/calendar.ics</code></td><td>iCal feed of board items with due dates</td></tr>
@@ -587,6 +595,21 @@ curl -sk -X POST -H 'Content-Type: application/json' \
   https://localhost:8824/api/skills/lint</code></pre>
 
 <p>Skills can contain any logic &mdash; shell scripts, Python code, or complex multi-step workflows. They're the primary way to teach agents project-specific operations like &ldquo;deploy to staging&rdquo; or &ldquo;run the test suite.&rdquo;</p>
+
+<h3 id="agent-plugins">Use amux from Claude Code, Codex or Gemini CLI</h3>
+
+<p>The <a href="https://github.com/mixpeek/amux-plugins" target="_blank" rel="noopener">amux plugins</a> add three skills to the agent you already use: <code>setup</code> installs or connects amux, <code>delegate</code> starts a background worker on your repo and hands it a task, and <code>status</code> reports which workers are waiting on you. They work through the <code>amux</code> CLI on your machine and ask before installing anything or starting a worker.</p>
+
+<pre><code># Claude Code
+/plugin marketplace add mixpeek/amux-plugins
+/plugin install amux@amux
+
+# Codex
+codex plugin marketplace add mixpeek/amux-plugins
+codex plugin add amux@amux
+
+# Gemini CLI
+gemini extensions install https://github.com/mixpeek/amux-plugins</code></pre>
 
 <h2 id="channels">Channels</h2>
 
@@ -762,6 +785,6 @@ amux serve  # &rarr; https://localhost:8824</code></pre>
     <span class="site-foot-links"><a href="https://github.com/mixpeek/amux" target="_blank" rel="noopener">GitHub</a><a href="https://apps.apple.com/us/app/amux-agent-multiplexer/id6760410435" target="_blank" rel="noopener">iOS app</a><a href="/privacy/">Privacy</a></span>
   </div>
 </footer>
-<script>fetch('https://api.github.com/repos/mixpeek/amux').then(function(r){return r.json()}).then(function(d){var el=document.getElementById('gh-stars');if(el&&d.stargazers_count) el.textContent='★ '+d.stargazers_count}).catch(function(){})</script>
+<script>fetch('https://api.github.com/repos/mixpeek/amux').then(function(r){return r.json()}).then(function(d){var el=document.getElementById('gh-stars');if(el&&d.stargazers_count) el.textContent=d.stargazers_count}).catch(function(){})</script>
 </body>
 </html>

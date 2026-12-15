@@ -34,7 +34,9 @@ yn() { if "$@"; then echo yes; else echo no; fi; }
 AMUX_CLEANUP_LIB_ONLY=1 . "$TICK"
 export AMUX_CLEANUP_STATE_DIR="$FIX/assess-state" AMUX_CLEANUP_RECLAIM_TRIGGER_CMD="${RECLAIM_TRIGGER_STUB:-echo 204}" AMUX_CLEANUP_DEMOTE_PS_CMD=true AMUX_CLEANUP_ESCALATE_CMD="true" AMUX_CLEANUP_HISTORY_CMD="true" AMUX_CLEANUP_CARD_CMD="true"
 
-WORKTREE_DEPTH=2; WORKTREE_SCAN_S=30; WORKTREE_WALK_S=30; WORKTREE_BUDGET_S=60
+WORKTREE_DEPTH=2; WORKTREE_SCAN_S=30; WORKTREE_WALK_S=30; WORKTREE_BUDGET_S=60; WORKTREE_REPOS=""
+# Never the real ~/.amux/tmp/.trash: reaped fixtures go to the test's own trash.
+WORKTREE_TRASH="$FIX/trash"
 printf 'launchd 1 root cwd DIR 1,18 64 2 /\n' > "$FIX/lsof.base"
 LSOF_CMD="cat $FIX/lsof.base"
 
@@ -49,7 +51,13 @@ echo one > "$FIX/toplevel/f"; git -C "$FIX/toplevel" add f; git -C "$FIX/topleve
 git -C "$FIX/toplevel" push -q origin main
 
 # backdate every file under a worktree so dir_idle reads it as idle >= 2h.
-backdate() { find "$1" -exec touch -t 202001010000 {} + 2>/dev/null; }
+# A worktree's git admin dir is backdated with it: the arm reads idleness from
+# its index, HEAD and reflog first.
+backdate() {
+  find "$1" -exec touch -t 202001010000 {} + 2>/dev/null
+  local g; g=$(sed -n 's/^gitdir: //p' "$1/.git" 2>/dev/null)
+  [ -z "$g" ] || [ ! -d "$g" ] || find "$g" -exec touch -t 202001010000 {} + 2>/dev/null
+}
 
 echo "1. discovery: a worktree's .git FILE qualifies; a real clone's .git DIRECTORY does not"
 mkdir -p "$FIX/root1"
@@ -127,6 +135,150 @@ mkdir -p "$FIX/root7/fake"
 echo "gitdir: /nonexistent-$$" > "$FIX/root7/fake/.git"
 LSOF_CMD="cat $FIX/lsof.base" reap_idle_worktrees "$FIX/root7" 2 0 > "$FIX/out7.txt"
 check "a fake .git file is not treated as reapable" "yes" "$(yn [ -d "$FIX/root7/fake" ])"
+
+echo "8. a commit that LANDED under another sha (amux land replays) is merged; a unique one is not (disk RCA 20261206-224133)"
+mkdir -p "$FIX/root8"
+git -C "$FIX/toplevel" worktree add -q --detach "$FIX/root8/landed" main
+echo two > "$FIX/root8/landed/g"; git -C "$FIX/root8/landed" add g
+git -C "$FIX/root8/landed" -c user.email=t@test -c user.name=t commit -qm two
+# The same patch reaches origin/main as a different commit, the way a land replays it.
+git -C "$FIX/toplevel" -c user.email=o@test -c user.name=other cherry-pick "$(git -C "$FIX/root8/landed" rev-parse HEAD)" >/dev/null
+git -C "$FIX/toplevel" push -q origin main; git -C "$FIX/toplevel" fetch -q origin
+mk_scenario "$FIX/root8" unique clean unmerged idle
+backdate "$FIX/root8/landed"
+reap_idle_worktrees "$FIX/root8" 2 0 > "$FIX/out8.txt"
+check "the landed one is reaped"            "no"  "$(yn [ -d "$FIX/root8/landed" ])"
+check "its reap line names the landing"     "yes" "$(yn grep -q 'reaped worktree .*landed (idle >= 2h, landed under new shas, clean) (verdict=worktree_landed_reaped)' "$FIX/out8.txt")"
+check "the summary counts it"               "yes" "$(yn grep -q 'landed under new shas 1$' "$FIX/out8.txt")"
+check "the unique commit's worktree is kept" "yes" "$(yn [ -d "$FIX/root8/unique" ])"
+# A cherry that cannot finish keeps the worktree as unmeasured.
+mkdir -p "$FIX/root8b"
+git -C "$FIX/toplevel" worktree add -q --detach "$FIX/root8b/slow" main
+echo three > "$FIX/root8b/slow/h"; git -C "$FIX/root8b/slow" add h
+git -C "$FIX/root8b/slow" -c user.email=t@test -c user.name=t commit -qm three
+git -C "$FIX/toplevel" -c user.email=o@test -c user.name=other cherry-pick "$(git -C "$FIX/root8b/slow" rev-parse HEAD)" >/dev/null
+git -C "$FIX/toplevel" push -q origin main; git -C "$FIX/toplevel" fetch -q origin
+backdate "$FIX/root8b/slow"
+mkdir -p "$FIX/slowgit"; REALGIT=$(command -v git)
+printf '#!/bin/bash\n[ "$3" = cherry ] && sleep 5\nexec %s "$@"\n' "$REALGIT" > "$FIX/slowgit/git"; chmod +x "$FIX/slowgit/git"
+PATH="$FIX/slowgit:$PATH" WORKTREE_CHERRY_S=1 reap_idle_worktrees "$FIX/root8b" 2 0 > "$FIX/out8b.txt"
+check "a cherry past its bound keeps it"    "yes" "$(yn [ -d "$FIX/root8b/slow" ])"
+check "and counts it unmeasured"            "yes" "$(yn grep -q 'unmeasured 1,' "$FIX/out8b.txt")"
+
+echo "9. lane scratch (~/.amux/tmp/<lane>/<checkout>) is a default root, and the oldest checkout goes first"
+check "the default roots include ~/.amux/tmp at depth 3" "yes" "$(yn bash -c 'case ":$1:" in *":$2/.amux/tmp@3:"*) exit 0;; esac; exit 1' _ "$(AMUX_CLEANUP_WORKTREE_ROOTS= HOME=/h AMUX_CLEANUP_LIB_ONLY=1 bash -c ". \"$TICK\"; printf %s \"\$WORKTREE_ROOTS\"")" /h)"
+mkdir -p "$FIX/root9/laneA" "$FIX/root9/laneB"
+git -C "$FIX/toplevel" worktree add -q --detach "$FIX/root9/laneB/young" main
+git -C "$FIX/toplevel" worktree add -q --detach "$FIX/root9/laneA/old" main
+backdate "$FIX/root9/laneB/young"; backdate "$FIX/root9/laneA/old"
+touch -t 201901010000 "$FIX/root9/laneA/old/.git"; touch -t 201906010000 "$FIX/root9/laneB/young/.git"
+reap_idle_worktrees "$FIX/root9@3" 2 1 > "$FIX/out9.txt"
+check "both depth-3 checkouts are found"    "2" "$WORKTREES_FOUND"
+check "the older one is judged first"       "old" "$(grep -m1 -o 'would reap worktree [^ ]*' "$FIX/out9.txt" | sed 's#.*/##')"
+
+echo "10. a never-judged checkout goes before a recently judged older one, and an over-budget pass says so"
+mkdir -p "$FIX/root10/laneA" "$FIX/root10/laneB"
+git -C "$FIX/toplevel" worktree add -q --detach "$FIX/root10/laneA/old" main
+git -C "$FIX/toplevel" worktree add -q --detach "$FIX/root10/laneB/young" main
+backdate "$FIX/root10/laneA/old"; backdate "$FIX/root10/laneB/young"
+touch -t 201901010000 "$FIX/root10/laneA/old/.git"; touch -t 201906010000 "$FIX/root10/laneB/young/.git"
+mkdir -p "$AMUX_CLEANUP_STATE_DIR"; STATE_DIR=$AMUX_CLEANUP_STATE_DIR
+printf '%s\t%s\n' "$(date +%s)" "$FIX/root10/laneA/old" > "$STATE_DIR/worktree-judged.tsv"
+reap_idle_worktrees "$FIX/root10@3" 2 1 > "$FIX/out10.txt"
+check "the never-judged one is judged first"  "young" "$(grep -m1 -o 'would reap worktree [^ ]*' "$FIX/out10.txt" | sed 's#.*/##')"
+check "the ledger records both judgements"    "2" "$(grep -c "$FIX/root10/" "$STATE_DIR/worktree-judged.tsv" | tr -d ' ')"
+WORKTREE_BUDGET_S=0 reap_idle_worktrees "$FIX/root10@3" 2 1 > "$FIX/out10b.txt"
+check "an over-budget pass names the rotation" "yes" "$(yn grep -q 'the 2 not judged go first next tick (verdict=worktree_judged_rotated)' "$FIX/out10b.txt")"
+
+echo "11. GNU stat (CI's Linux runner) does not split a candidate: its -f means --file-system and prints several lines"
+# The tick sets its own PATH, so a PATH shim cannot reach it; a function can.
+gnu_stat() {
+  case "$1" in
+    -f) printf '  File: "%s"\n    ID: 0 Namelen: 255 Type: ext2/ext3\n' "${3:-}"; return 1 ;;
+    -c) command stat -c "$2" "$3" 2>/dev/null || command stat -f %m "$3" ;;
+    *) command stat "$@" ;;
+  esac
+}
+mkdir -p "$FIX/root11/laneA" "$FIX/root11/laneB"
+git -C "$FIX/toplevel" worktree add -q --detach "$FIX/root11/laneB/young" main
+git -C "$FIX/toplevel" worktree add -q --detach "$FIX/root11/laneA/old" main
+backdate "$FIX/root11/laneB/young"; backdate "$FIX/root11/laneA/old"
+touch -t 201901010000 "$FIX/root11/laneA/old/.git"; touch -t 201906010000 "$FIX/root11/laneB/young/.git"
+( stat() { gnu_stat "$@"; }; STATE_DIR="$FIX/state11"; reap_idle_worktrees "$FIX/root11@3" 2 1 > "$FIX/out11.txt"; echo "$WORKTREES_FOUND" > "$FIX/found11.txt" )
+check "two checkouts are found twice under GNU stat" "2" "$(cat "$FIX/found11.txt")"
+check "and the older is still judged first"          "old" "$(grep -m1 -o 'would reap worktree [^ ]*' "$FIX/out11.txt" | sed 's#.*/##')"
+check "the GNU-only path reads a number"             "yes" "$(yn bash -c '[[ "$1" =~ ^[0-9]+$ ]] && [ "$1" != 9999999999 ]' _ "$( stat() { gnu_stat "$@"; }; wt_mtime "$FIX/root11/laneA/old/.git")")"
+
+echo "12. git's worktree registry names a checkout the find walk is too shallow to reach (desktop disk RCA 20261207-143710)"
+mkdir -p "$FIX/root12/lane/deep"
+git -C "$FIX/toplevel" worktree add -q --detach "$FIX/root12/lane/deep/co" main
+backdate "$FIX/root12/lane/deep/co"
+WORKTREE_REPOS="$FIX/toplevel" reap_idle_worktrees "$FIX/root12@1" 2 1 > "$FIX/out12.txt"
+check "the registry finds it at depth 3 under a depth-1 root" "yes" "$(yn grep -q 'would reap worktree .*root12/lane/deep/co' "$FIX/out12.txt")"
+check "and the summary says where it came from" "yes" "$(yn grep -q "(1 from git's worktree registry)" "$FIX/out12.txt")"
+WORKTREE_REPOS="" reap_idle_worktrees "$FIX/root12@1" 2 1 > "$FIX/out12b.txt"
+check "without the registry the walk alone misses it" "0" "$WORKTREES_FOUND"
+touch "$FIX/toplevel/.git/worktrees/co/logs/HEAD"
+WORKTREE_REPOS="$FIX/toplevel" reap_idle_worktrees "$FIX/root12@1" 2 1 > "$FIX/out12c.txt"
+check "a fresh reflog (a lane's commit or checkout) reads active, with no tree walk" "0" "$WORKTREES_ELIGIBLE"
+
+echo "13. a worktree judged eligible is reaped then, even when the judging uses up the budget (12-08 02:37Z: eligible 4, reaped 0)"
+mkdir -p "$FIX/root13/lane"
+git -C "$FIX/toplevel" worktree add -q --detach "$FIX/root13/lane/a" main
+git -C "$FIX/toplevel" worktree add -q --detach "$FIX/root13/lane/b" main
+backdate "$FIX/root13/lane/a"; backdate "$FIX/root13/lane/b"
+printf '#!/bin/bash\n[ "$3" = status ] && sleep 2\nexec %s "$@"\n' "$REALGIT" > "$FIX/slowgit/git"; chmod +x "$FIX/slowgit/git"
+PATH="$FIX/slowgit:$PATH" WORKTREE_BUDGET_S=3 reap_idle_worktrees "$FIX/root13@3" 2 0 > "$FIX/out13.txt"
+check "the first eligible one is reaped inside the budget" "no" "$(yn [ -d "$FIX/root13/lane/a" ] && [ -d "$FIX/root13/lane/b" ])"
+check "every eligible one is reaped or still judged next" "$WORKTREES_ELIGIBLE" "$WORKTREES_REAPED"
+
+echo "14. a reap moves the checkout to the trash and a background delete removes it, outside the tick"
+# Mac self RCA 20261208-055707: git worktree remove deleted a whole checkout
+# inside the tick, 130s of a 38s share for one reap. A git whose worktree remove
+# hangs stands in for a big checkout under load: the reap must not wait on it.
+mkdir -p "$FIX/root14/lane"
+git -C "$FIX/toplevel" worktree add -q --detach "$FIX/root14/lane/big" main
+backdate "$FIX/root14/lane/big"
+printf '#!/bin/bash\n[ "$3 $4" = "worktree remove" ] && sleep 20\nexec %s "$@"\n' "$REALGIT" > "$FIX/slowgit/git"; chmod +x "$FIX/slowgit/git"
+s14=$SECONDS
+PATH="$FIX/slowgit:$PATH" reap_idle_worktrees "$FIX/root14@3" 2 0 > "$FIX/out14.txt"
+e14=$(( SECONDS - s14 ))
+check "the reap did not wait on a slow delete (${e14}s)" "yes" "$(yn [ "$e14" -lt 15 ])"
+check "the checkout is gone from its path" "no" "$(yn [ -d "$FIX/root14/lane/big" ])"
+check "git no longer lists it" "no" "$(git -C "$FIX/toplevel" worktree list --porcelain | grep -qx "worktree $FIX/root14/lane/big" && echo yes || echo no)"
+check "the log says it went to the trash" "yes" "$(yn grep -q '1 reaped this tick moved there' "$FIX/out14.txt")"
+check "and a background delete started" "yes" "$(yn grep -q 'verdict=worktree_trash_delete_started' "$FIX/out14.txt")"
+for i in $(seq 1 30); do [ -z "$(ls -A "$FIX/trash" 2>/dev/null)" ] && break; sleep 0.5; done
+check "the background delete empties the trash" "" "$(ls -A "$FIX/trash" 2>/dev/null)"
+echo "15. with no trash, the arm removes the checkout itself, as before"
+git -C "$FIX/toplevel" worktree add -q --detach "$FIX/root14/lane/small" main
+backdate "$FIX/root14/lane/small"
+WORKTREE_TRASH="" reap_idle_worktrees "$FIX/root14@3" 2 0 > "$FIX/out15.txt"
+check "removed in the tick" "no" "$(yn [ -d "$FIX/root14/lane/small" ])"
+check "and not via the trash" "no" "$(yn grep -q 'moved to the trash' "$FIX/out15.txt")"
+
+echo "-- disk under its floor: the worktrees arm leads the plan (RCA 20261213-071129)"
+P="cargo_targets:75 superseded_artifacts:75 claude_tmp:100 user_tmp:30 lane_tmp:30 worktrees:50 fseventsd_churn_census:20"
+check "over the floor: the plan is unchanged" "$P" "$(arm_plan_for_disk 180.0 150 "$P")"
+check "under the floor: worktrees first at 600, nothing else moved or lost" \
+  "worktrees:600 cargo_targets:75 superseded_artifacts:75 claude_tmp:100 user_tmp:30 lane_tmp:30 fseventsd_churn_census:20" "$(arm_plan_for_disk 72.0 150 "$P")"
+check "an unmeasured disk (-1) leaves the plan alone" "$P" "$(arm_plan_for_disk -1 150 "$P")"
+check "WORKTREE_TIGHT_WEIGHT sets the weight" "worktrees:400 cargo_targets:75" "$(WORKTREE_TIGHT_WEIGHT=400 arm_plan_for_disk 10 150 "cargo_targets:75 worktrees:50")"
+
+echo "-- one worktree list per repository per tick"
+LISTS=$(mktemp -d "$FIX/lists.XXXXXX")
+wt_list_once "$FIX/toplevel" "$LISTS" > "$FIX/list-a.txt"
+check "the first read lists the repository's worktrees" "yes" "$(yn grep -q '^worktree ' "$FIX/list-a.txt")"
+check "and is cached once" "1" "$(ls "$LISTS" | grep -c . | tr -d ' ')"
+git -C "$FIX/toplevel" worktree add -q --detach "$FIX/after-cache" main
+check "a later read is the cached list, not a second git call" "no" "$(yn grep -q after-cache <(wt_list_once "$FIX/toplevel" "$LISTS"))"
+git -C "$FIX/toplevel" worktree remove -f "$FIX/after-cache"
+
+echo "-- an active checkout is told from its reflog before any git call (RCA 20261213-111226)"
+git -C "$FIX/toplevel" worktree add -q --detach "$FIX/root16/fresh" main
+reap_idle_worktrees "$FIX/root16" 2 1 > "$FIX/out16.txt"
+check "the fresh one is counted active early" "yes" "$(yn grep -q '1 active told from their reflog before any git call' "$FIX/out16.txt")"
+check "and kept" "yes" "$(yn [ -d "$FIX/root16/fresh" ])"
 
 if [ "$fails" -eq 0 ]; then
   echo "PASS: mac-cleanup-worktrees — all checks passed"

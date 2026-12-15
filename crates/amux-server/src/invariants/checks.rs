@@ -946,6 +946,16 @@ pub fn deploy_lag_threshold_s() -> i64 {
         .unwrap_or(1_800)
 }
 
+/// How long a red main may hold deploys before the hold itself fails the
+/// check (AF-1582). Shorter holds pass as CI in progress.
+pub fn deploy_red_hold_threshold_s() -> i64 {
+    std::env::var("AMUX_DEPLOY_RED_HOLD_S")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .filter(|n| *n > 0)
+        .unwrap_or(3_600)
+}
+
 /// DOES THE SERVED COMMIT ADVANCE WHEN origin/main MOVES? (AMUX-4957)
 ///
 /// The check that would have caught AMUX-4947 on day one and did not exist.
@@ -994,6 +1004,7 @@ pub fn served_commit_is_current(
         "gate_verdict": lag.gate_verdict,
         "gate_target": lag.gate_target,
         "target_wait_s": lag.target_wait_s,
+        "red_hold_threshold_s": deploy_red_hold_threshold_s(),
     });
     // The builder's own clock (AF-1055): with a green target named, judge it by
     // how long THAT has waited, not by how long main has been ahead.
@@ -1001,14 +1012,24 @@ pub fn served_commit_is_current(
         Some(w) => w > threshold_s,
         None => !lag.target_is_served,
     };
-    if lag.oldest_unserved_age_s <= threshold_s || lag.restart_pending.is_some() || !builder_late {
+    // A red main that has held deploys this long fails on its own (AF-1582):
+    // 2026-12-03 main's rust stayed red 7.7 h and the server sat on one commit
+    // for 9 h, while this passed because the served commit was the newest
+    // green one and the CI watcher that was meant to report it was paused.
+    let red_hold_s = deploy_red_hold_threshold_s();
+    let red_held_long = lag.gate_hold.is_some() && lag.oldest_unserved_age_s > red_hold_s;
+    if !red_held_long
+        && (lag.oldest_unserved_age_s <= threshold_s || lag.restart_pending.is_some() || !builder_late)
+    {
         // Behind, but not yet longer than a build plausibly takes.
         return vec![InvariantResult::pass(ID).evidence(evidence)];
     }
     let why = match (&lag.gate_hold, lag.target_wait_s) {
         (Some(hold), _) => format!(
-            "The builder is not the fault: {hold}. Fix main's CI (scripts/main-ci-watch.sh \
-             keeps a card on the amux lane for it); the server follows once a commit is green."
+            "The builder is not the fault: {hold}, past the {red_hold_s}s a red main may hold \
+             deploys (AMUX_DEPLOY_RED_HOLD_S). Fix main's CI: the newest failed run on main names \
+             the test; scripts/main-ci-watch.sh carries it to a card only while its schedule is \
+             enabled. The server follows once a commit is green."
         ),
         (None, Some(w)) => format!(
             "The builder has had a green commit to ship for {w}s and has not; check \
@@ -1174,7 +1195,7 @@ pub fn reviewer_is_independent(cards: &[(String, String, String)]) -> Vec<Invari
 ///
 /// ```text
 /// SECONDS       _amux_request_log.ts, session_events.ts, token_ledger.ts
-/// MILLISECONDS  cmd_history.ts, interaction_log.ts
+/// MILLISECONDS  cmd_history.ts, _amux_ledger.ts (and interaction_log.ts, dropped 2026-11-26)
 /// ```
 ///
 /// This has now cost four separate sessions. Two on one evening wrote
@@ -1212,8 +1233,44 @@ pub const TIMESTAMP_COLUMNS: &[(&str, &str, bool)] = &[
     // off the migrations. 44 numeric timestamp columns; 5 are milliseconds and
     // they are the whole trap.
     ("_amux_invariant_incident", "resolved_at", false),
+    // 0169: the CRM (api/crm.rs, api/crm_accounts.rs) writes epoch seconds.
+    ("crm_contacts", "icp_scored_at", false),
+    // 0190: the owner approved a person's own copy (api/crm_outbound.rs approve_copy), epoch seconds.
+    ("crm_enrollments", "copy_approved_at", false),
+    ("crm_contacts", "unsubscribed_at", false),
+    ("crm_contacts", "bounced_at", false),
+    ("crm_accounts", "icp_scored_at", false),
+    ("crm_lookalikes", "found_at", false),
+    ("crm_deal_stages", "at", false),
+    ("crm_touches", "accepted_at", false),
+    // 0186: the CRM sender (runtime_jobs/crm_sender.rs) writes epoch seconds.
+    ("crm_mailboxes", "dns_checked_at", false),
+    ("crm_warmup", "sent_at", false),
+    ("crm_warmup", "checked_at", false),
+    ("crm_warmup", "replied_at", false),
+    // 0170: api/crm_agent.rs writes epoch seconds.
+    ("crm_channels", "last_checked_at", false),
+    ("crm_channels", "last_changed_at", false),
+    ("crm_touches", "approved_at", false),
+    ("crm_touches", "done_at", false),
+    ("crm_touches", "due_announced_at", false),
+    // 0198 (AMUX-557): api/crm_seq_approval.rs writes now_secs(), epoch seconds.
+    ("crm_sequences", "approved_at", false),
+    ("crm_sequences", "paused_at", false),
+    ("crm_touches", "window_opened_at", false),
+    // 0175: api/outbound.rs writes now_f64() as i64, epoch seconds.
+    ("outbound_requests", "created_at", false),
+    ("outbound_requests", "decided_at", false),
+    ("outbound_requests", "window_until", false),
+    ("outbound_requests", "done_at", false),
+    // 0194: the scheduled send time and the next retry, epoch seconds.
+    ("outbound_requests", "send_at", false),
+    ("outbound_requests", "next_try_at", false),
     // api/history.rs (pin_message) writes epoch milliseconds.
     ("message_pins", "pinned_at", true),
+    // api/palette_history.rs writes Date-style epoch milliseconds (now_ms).
+    ("nav_visits", "last_at", true),
+    ("nav_picks", "last_at", true),
     // 0158: api/calls.rs writes now_f64() epoch seconds.
     ("calls", "requested_at", false),
     ("calls", "approved_at", false),
@@ -1279,12 +1336,16 @@ pub const TIMESTAMP_COLUMNS: &[(&str, &str, bool)] = &[
     // Social posts (0134): api/social.rs now() is chrono timestamp(), epoch seconds.
     ("social_posts", "posted_at", false),
     ("social_post_metrics", "fetched_at", false),
+    // Account snapshots (0195): social_account.rs stores social::now(), epoch seconds.
+    ("social_account_metrics", "taken_at", false),
     // The posting queue (0138): social_publish.rs uses the same social::now().
     ("social_queue", "scheduled_at", false),
     ("social_queue", "next_attempt_at", false),
     ("social_queue", "claimed_at", false),
     ("social_queue", "created_at", false),
     ("social_queue", "updated_at", false),
+    // Posting slots (0192): social_slots.rs writes social::now(), epoch seconds.
+    ("social_slots", "updated_at", false),
     // Map store (0128): map_store::now() is epoch seconds as f64.
     ("map_meta", "updated_at", false),
     ("map_pins", "created_at", false),
@@ -1399,11 +1460,15 @@ pub const TIMESTAMP_COLUMNS: &[(&str, &str, bool)] = &[
     ("cmd_history", "queued_at", true),
     ("cmd_history", "ts", true),
     ("dictation_history", "ts", true),
+    // 0197: api/dictation_events.rs writes epoch seconds (now_f64() as i64).
+    ("dictation_events", "ts", false),
     ("guard_verdicts", "outcome_ts", false),
     ("guard_verdicts", "ts", false),
     // 28cdee7b added the table; `record` stamps chrono::Utc::now().timestamp(), which is seconds.
     ("host_metrics", "ts", false),
-    ("interaction_log", "ts", true),
+    // 0189: the clipboard history (runtime_jobs/clipboard.rs) writes epoch seconds.
+    ("clipboard_history", "first_copied_at", false),
+    ("clipboard_history", "last_copied_at", false),
     ("issue_files", "added_at", false),
     ("issue_tags", "added_at", false),
     // SECONDS, like every other `issues` timestamp. Set from `row.updated`,
@@ -1478,6 +1543,20 @@ pub const TIMESTAMP_COLUMNS: &[(&str, &str, bool)] = &[
     // against a `now` of 1789414183.
     ("task_attempts", "ended_at", false),
     ("task_attempts", "started_at", false),
+    // Declared when 0176 moved these tables into migrations. SECONDS, MEASURED
+    // on the live database 2026-11-26: task_episodes MAX(started_at) 1795727552,
+    // card_budgets MAX(started_at) 1791495908.0, file_visits MAX(last_at)
+    // 1795726148.6. _amux_brex_spend has no live rows yet; api/brex.rs writes
+    // both columns with timestamp_millis(), so they are MILLISECONDS.
+    ("task_episodes", "started_at", false),
+    ("task_episodes", "start_captured_at", false),
+    ("task_episodes", "ended_at", false),
+    ("task_episodes", "end_captured_at", false),
+    ("card_budgets", "started_at", false),
+    ("card_budgets", "exhausted_at", false),
+    ("file_visits", "last_at", false),
+    ("_amux_brex_spend", "posted_at", true),
+    ("_amux_brex_spend", "created_at", true),
     ("token_ledger", "ts", false),
     ("skill_usage", "ts", false), // transcript timestamps, stored as unix seconds (AMUX-5340)
     ("trace_archive", "archived_at", false), // measured 2026-09-27: 1790517771..1790535244 over 5405 rows
@@ -3115,6 +3194,63 @@ pub const BOUNDARY_GUARD: InstalledScript = InstalledScript {
     noun: "boundary guard",
 };
 
+/// The read-only gate boundaries.toml's tenant-workload-gate names by its
+/// installed path (`gate_command`). mixpeek-dev booted on 2026-11-24 with the
+/// guard and registry updated and no gate (cloud/desktop/update.sh never copied
+/// it), and this Mac had none either, so a worker told to run it found nothing.
+/// Absence is a FAIL here, unlike the other installed scripts, because the
+/// guard's own refusal points at this file.
+pub const TENANT_GATE: InstalledScript = InstalledScript {
+    id: "hooks.tenant_gate_installed",
+    runtime_path: "~/.amux/hooks/tenant-gate.sh",
+    committed_path: "scripts/tenant-gate.sh",
+    noun: "tenant gate",
+};
+
+/// [`installed_script_matches_committed`] for the tenant gate, with a missing
+/// or non-executable file failing loudly instead of reading Unknown.
+/// `executable` is None when the mode could not be read.
+pub fn tenant_gate_installed(
+    baked_src: &str,
+    head_src: Option<&str>,
+    worktree_src: Option<&str>,
+    runtime: Result<String, std::io::Error>,
+    executable: Option<bool>,
+) -> Vec<InvariantResult> {
+    let spec = &TENANT_GATE;
+    let remedy = format!(
+        "install it from a checkout at origin/main: install -m 755 {} {} (./install.sh and \
+         cloud/desktop/update.sh both do this)",
+        spec.committed_path, spec.runtime_path
+    );
+    match runtime {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            vec![InvariantResult::fail(
+                spec.id,
+                format!("{} installed at {}", spec.noun, spec.runtime_path),
+                format!(
+                    "no {} at {}: the tenant-workload-gate refusal tells workers to run it there and \
+                     they find nothing. {remedy}",
+                    spec.noun, spec.runtime_path
+                ),
+            )
+            .evidence(json!({"runtime_path": spec.runtime_path, "committed_path": spec.committed_path, "missing": true}))]
+        }
+        Err(e) => installed_script_matches_committed(spec, baked_src, head_src, worktree_src, Err(e.to_string())),
+        Ok(text) => {
+            if executable == Some(false) {
+                return vec![InvariantResult::fail(
+                    spec.id,
+                    format!("{} at {} is executable", spec.noun, spec.runtime_path),
+                    format!("{} at {} is not executable, so running it by path fails. {remedy}", spec.noun, spec.runtime_path),
+                )
+                .evidence(json!({"runtime_path": spec.runtime_path, "executable": false}))];
+            }
+            installed_script_matches_committed(spec, baked_src, head_src, worktree_src, Ok(text))
+        }
+    }
+}
+
 /// The push gate every land goes through (AF-1129). A landed change to it
 /// reached no real push until a manual install, so the script-tests leg ran only
 /// in fixtures. The builder syncs it now; this says when that stops working.
@@ -3993,6 +4129,118 @@ pub fn host_memory_not_critical(
         )
         .evidence(ev)],
     }
+}
+
+/// AF-1683 (#505): macOS's fseventsd held a 74 GB footprint (65 GB of it
+/// compressed or swapped) for four days while swap sat at 97%, and nothing in
+/// amux named it. One failing result per non-worker process that has held at
+/// least `hog_share` of RAM by footprint for `hog_secs`, keyed by name and
+/// pid; an explicit pass for each one that cleared, so its incident heals
+/// when the process exits or shrinks instead of waiting out the absent-entity
+/// hour. A worker is never a hog here: shedding a worker's load is the
+/// resources boundary's job. Unknown until a footprint sample exists.
+/// One program a `com.amux.*` launchd job runs, compared with origin/main.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct LaunchdProgram {
+    pub job: String,
+    pub path: String,
+    /// `matches`, `stale` (differs, and its checkout has been behind main for
+    /// over an hour), `catching_up` (differs, checkout behind for under an
+    /// hour), `outside_repo` or `unreadable`.
+    pub verdict: String,
+    pub behind_s: Option<i64>,
+}
+
+/// AF-1826: a launchd job runs a script from a checkout, and a checkout that
+/// is not origin/main runs old code forever. Measured 12-12:
+/// com.amux.amuxhelper-poll ran the shared checkout's amuxhelper-poll.sh (1891
+/// commits behind), which pulled the whole board every 5 minutes, ~73 GB a day,
+/// six weeks after main's copy stopped (5f2fa607b).
+pub fn host_launchd_jobs_run_main(programs: Option<&[LaunchdProgram]>) -> Vec<InvariantResult> {
+    const ID: &str = "host.launchd_jobs_run_main";
+    let Some(programs) = programs else {
+        return vec![InvariantResult::unknown(ID, "no LaunchAgents directory on this host")
+            .evidence(json!({"measured": false, "n_considered": 0, "why_unmeasured": "no ~/Library/LaunchAgents"}))];
+    };
+    let stale: Vec<&LaunchdProgram> = programs.iter().filter(|p| p.verdict == "stale").collect();
+    if stale.is_empty() {
+        return vec![InvariantResult::pass(ID)
+            .evidence(json!({"measured": true, "n_considered": programs.len(), "programs": programs}))];
+    }
+    stale
+        .iter()
+        .map(|p| {
+            InvariantResult::fail(
+                ID,
+                "every com.amux.* launchd job runs the bytes on origin/main",
+                format!(
+                    "{} runs {}, which differs from origin/main and whose checkout has been behind main for {} min; \
+                     point the job at ~/.amux/activation-source (the builder keeps it on main)",
+                    p.job, p.path, p.behind_s.unwrap_or(0) / 60
+                ),
+            )
+            .entity(format!("{} {}", p.job, p.path))
+            .evidence(json!({"measured": true, "n_considered": programs.len(), "program": p}))
+        })
+        .collect()
+}
+
+pub fn host_no_process_hoards_memory(m: Option<&crate::runtime_jobs::host_guard::MemoryHolders>) -> Vec<InvariantResult> {
+    const ID: &str = "host.no_process_hoards_memory";
+    let Some(m) = m else {
+        return vec![InvariantResult::unknown(ID, "the host guard has not sampled process footprints yet")];
+    };
+    if !m.measured {
+        return vec![InvariantResult::unknown(
+            ID,
+            m.why_unmeasured.clone().unwrap_or_else(|| "process footprints were not measured".into()),
+        )
+        .evidence(json!({"measured": false, "n_considered": m.n_considered}))];
+    }
+    if m.ram_total_mb.is_none() {
+        // Footprints were read; only the RAM total that turns them into a
+        // share was not, so the share test is what went unmeasured.
+        return vec![InvariantResult::unknown(ID, "the host's RAM total was not read, so no footprint can be judged as a share of it")
+            .evidence(json!({"measured": true, "n_considered": m.n_considered, "ram_total_mb": null,
+                             "why_unmeasured": "RAM total unread"}))];
+    }
+    let mut out: Vec<InvariantResult> = m
+        .hogs
+        .iter()
+        .map(|h| {
+            let remedy = if h.kind == "system" {
+                "a macOS daemon: a restart of that process or a reboot frees it, and that is the owner's call"
+            } else {
+                "not a worker: whoever owns it decides whether it restarts"
+            };
+            InvariantResult::fail(
+                ID,
+                format!("no non-worker process holds {:.0}% or more of RAM by footprint for {}s", 100.0 * m.hog_share, m.hog_secs),
+                format!(
+                    "{} ({}) has held a {:.1} GB footprint ({:.0}% of RAM, {:.1} GB resident) for {}s; {}",
+                    h.name,
+                    crate::runtime_jobs::host_guard::kind_phrase(&h.kind, h.worker.as_deref()),
+                    h.footprint_mb / 1024.0,
+                    100.0 * h.share_of_ram,
+                    h.resident_mb / 1024.0,
+                    h.held_over_share_s.unwrap_or(0),
+                    remedy,
+                ),
+            )
+            .entity(crate::runtime_jobs::host_guard::holder_key(h))
+            .evidence(json!({"holder": h, "measured": true, "n_considered": m.n_considered, "sampled_at": m.sampled_at}))
+        })
+        .collect();
+    out.extend(m.cleared.iter().map(|c| {
+        InvariantResult::pass(ID).entity(c.key.clone()).evidence(json!({"cleared_at": c.cleared_at}))
+    }));
+    if m.hogs.is_empty() {
+        out.push(InvariantResult::pass(ID).evidence(json!({
+            "measured": true, "n_considered": m.n_considered, "largest": m.largest,
+            "hog_share": m.hog_share, "hog_secs": m.hog_secs,
+        })));
+    }
+    out
 }
 
 /// The after-the-fact half of AMUX-3397: a fresh `.panic` artifact in the
@@ -5864,11 +6112,42 @@ pub fn frustration_cards_are_reachable(
     local_prefixes: &BTreeSet<String>,
     source: &str,
 ) -> Vec<InvariantResult> {
+    frustration_cards_are_reachable_bounded(
+        rows,
+        cardless_lines,
+        local_prefixes,
+        &std::collections::BTreeMap::new(),
+        source,
+    )
+}
+
+/// The numeric part of a card id (`AMUX-4685` -> 4685).
+fn card_number(id: &str) -> Option<u64> {
+    id.rsplit_once('-').and_then(|(_, n)| n.parse().ok())
+}
+
+/// AMUX-441. Same check, plus `local_max`: the highest number this board has
+/// ever minted per prefix. An id whose prefix we mint but whose number is
+/// ABOVE that maximum was never a card here, so it cannot be a dangling handle
+/// on this board: it came from another install that shares the prefix (the
+/// shared ledger cites 26 such ids). It is context, like a foreign prefix.
+/// A prefix missing from `local_max` keeps the old rule.
+pub fn frustration_cards_are_reachable_bounded(
+    rows: &[LedgerRow],
+    cardless_lines: &[(usize, String)],
+    local_prefixes: &BTreeSet<String>,
+    local_max: &std::collections::BTreeMap<String, u64>,
+    source: &str,
+) -> Vec<InvariantResult> {
     const ID: &str = "frustrations.cards_are_reachable";
     let mut dangling: Vec<&LedgerRow> = Vec::new();
     let mut foreign: Vec<&LedgerRow> = Vec::new();
     for r in rows.iter().filter(|r| r.card_status.is_none()) {
-        if local_prefixes.contains(card_prefix(&r.card)) {
+        let beyond = match (local_max.get(card_prefix(&r.card)), card_number(&r.card)) {
+            (Some(max), Some(n)) => n > *max,
+            _ => false,
+        };
+        if local_prefixes.contains(card_prefix(&r.card)) && !beyond {
             dangling.push(r);
         } else {
             foreign.push(r);
@@ -6188,6 +6467,20 @@ pub fn frustration_retired_entries_stay_retired(
 #[cfg(test)]
 mod negative_controls {
     use super::*;
+
+    /// AF-1826: com.amux.amuxhelper-poll ran a 6-week-old copy of its script.
+    #[test]
+    fn a_launchd_job_on_a_stale_checkout_fails_and_one_catching_up_does_not() {
+        let p = |job: &str, verdict: &str, behind: Option<i64>| LaunchdProgram {
+            job: job.into(), path: format!("/x/{job}.sh"), verdict: verdict.into(), behind_s: behind };
+        let r = host_launchd_jobs_run_main(Some(&[p("com.amux.a", "matches", None), p("com.amux.b", "catching_up", Some(300))]));
+        assert_eq!((r.len(), r[0].status), (1, Status::Pass), "{r:?}");
+        let r = host_launchd_jobs_run_main(Some(&[p("com.amux.a", "matches", None), p("com.amux.amuxhelper-poll", "stale", Some(3_600_000))]));
+        assert_eq!(r.len(), 1);
+        assert_eq!(r[0].status, Status::Fail);
+        assert!(r[0].observed.contains("com.amux.amuxhelper-poll") && r[0].observed.contains("activation-source"), "{}", r[0].observed);
+        assert_eq!(host_launchd_jobs_run_main(None)[0].status, Status::Unknown);
+    }
     use crate::invariants::Status;
 
     // -- AF-191: the frustrations ledger vs the board -----------------------
@@ -6364,6 +6657,23 @@ mod negative_controls {
         // every ordinary failure carries a "0 sit behind an ARCHIVED card ()"
         // clause and the signal is diluted on the rows that fire most often.
         assert!(!r3[0].observed.contains("ARCHIVED"), "{}", r3[0].observed);
+    }
+
+    /// AMUX-441: a local prefix with a number above anything this board ever
+    /// minted is another install's id, context rather than a dangling handle.
+    #[test]
+    fn a_local_prefix_id_beyond_the_boards_maximum_is_context() {
+        let local: BTreeSet<String> = ["AMUX"].iter().map(|s| s.to_string()).collect();
+        let max: std::collections::BTreeMap<String, u64> =
+            [("AMUX".to_string(), 600u64)].into_iter().collect();
+        let other = vec![lrow(2983, "AMUX-4685", "open", None)];
+        let r = frustration_cards_are_reachable_bounded(&other, &[], &local, &max, "worktree");
+        assert_eq!(r[0].status, Status::Pass, "{:?}", r[0].observed);
+        assert_eq!(r[0].evidence["foreign_prefix"].as_array().map(Vec::len), Some(1));
+        // At or below the maximum and absent: still a dangling handle.
+        let gone = vec![lrow(10, "AMUX-40", "fixed", None)];
+        let r = frustration_cards_are_reachable_bounded(&gone, &[], &local, &max, "worktree");
+        assert_eq!(r[0].status, Status::Fail);
     }
 
     /// AF-191, in the shape amux's hand classification produced: an id whose
@@ -8705,6 +9015,31 @@ mod negative_controls {
         );
     }
 
+    /// mixpeek-dev 2026-11-24: a missing tenant gate is a Fail naming the remedy,
+    /// never the Unknown a missing guard reads as; a non-executable one fails;
+    /// the committed bytes pass and older bytes drift.
+    #[test]
+    fn a_missing_tenant_gate_fails_loudly() {
+        let src = "#!/usr/bin/env bash\necho gate\n";
+        let missing = tenant_gate_installed(
+            src,
+            Some(src),
+            Some(src),
+            Err(std::io::Error::from(std::io::ErrorKind::NotFound)),
+            None,
+        );
+        assert_eq!(missing[0].invariant_id, "hooks.tenant_gate_installed");
+        assert_eq!(missing[0].status, Status::Fail, "{:?}", missing[0]);
+        assert!(missing[0].observed.contains("install -m 755 scripts/tenant-gate.sh"), "{}", missing[0].observed);
+        let noexec = tenant_gate_installed(src, Some(src), Some(src), Ok(src.into()), Some(false));
+        assert_eq!(noexec[0].status, Status::Fail);
+        assert!(noexec[0].observed.contains("not executable"));
+        let ok = tenant_gate_installed(src, Some(src), Some(src), Ok(src.into()), Some(true));
+        assert_eq!(ok[0].status, Status::Pass);
+        let old = tenant_gate_installed(src, Some(src), Some(src), Ok("# older\n".into()), Some(true));
+        assert_eq!(old[0].status, Status::Fail);
+    }
+
     /// AMUX-3033: an identical runtime guard passes, a hand-edit is DETECTED as a
     /// Fail (the whole point — an unreviewed fleet-wide edit must not hide), and
     /// an unreadable runtime (a container that never installed it) is Unknown,
@@ -9232,6 +9567,35 @@ mod negative_controls {
         );
     }
 
+    /// AF-1683 (#505): the fseventsd specimen fails by name with its remedy,
+    /// a cleared holder heals by name, and no sample is unknown, never a pass.
+    #[test]
+    fn a_system_daemon_hoarding_ram_fails_by_name_and_clears_by_name() {
+        use crate::runtime_jobs::host_guard::{ClearedHolder, MemoryHolder, MemoryHolders};
+        let hog = MemoryHolder {
+            pid: 412, name: "fseventsd".into(), command: "/usr/sbin/fseventsd".into(), kind: "system".into(), worker: None,
+            footprint_mb: 75776.0, resident_mb: 9728.0, compressed_mb: 66560.0, share_of_ram: 0.771, held_over_share_s: Some(3700),
+        };
+        let mut m = MemoryHolders {
+            measured: true, why_unmeasured: None, n_considered: 20, source: "top".into(), ram_total_mb: Some(98304.0),
+            holders: vec![hog.clone()], largest: None, hogs: vec![hog], cleared: vec![], hog_share: 0.25, hog_secs: 3600,
+            sample_ms: 900, sampled_at: 1,
+        };
+        let r = host_no_process_hoards_memory(Some(&m));
+        assert_eq!(r.len(), 1, "{r:?}");
+        assert_eq!((r[0].status, r[0].entity_key.as_str()), (Status::Fail, "fseventsd:412"));
+        assert!(r[0].observed.contains("fseventsd (the system, not a worker) has held a 74.0 GB footprint")
+            && r[0].observed.contains("reboot") && r[0].observed.contains("owner"), "{}", r[0].observed);
+        m.hogs.clear();
+        m.cleared = vec![ClearedHolder { key: "fseventsd:412".into(), cleared_at: 2 }];
+        let r = host_no_process_hoards_memory(Some(&m));
+        assert!(r.iter().any(|x| x.status == Status::Pass && x.entity_key == "fseventsd:412"), "{r:?}");
+        assert!(r.iter().all(|x| x.status == Status::Pass));
+        assert_eq!(host_no_process_hoards_memory(None)[0].status, Status::Unknown);
+        m.measured = false;
+        assert_eq!(host_no_process_hoards_memory(Some(&m))[0].status, Status::Unknown);
+    }
+
     /// The pressure check carries the kernel's verdict: only critical fails,
     /// warn stays a pass (this box visits warn under normal load), and an
     /// unmeasurable platform is unknown, NOT a pass.
@@ -9479,7 +9843,6 @@ mod negative_controls {
             "cmd_history.queued_at",
             "cmd_history.delivered_at",
             "cmd_history.ts",
-            "interaction_log.ts",
             "dictation_history.ts",
         ] {
             assert!(
@@ -9978,6 +10341,8 @@ pub struct ScheduleFiringScope {
     pub total_enabled: i64,
     /// `sched_type='once'`: no cadence by design, nothing to be late against.
     pub one_shot: i64,
+    /// `sched_type='event'` with no expression: fires on events only.
+    pub event_only: i64,
     /// `not_before` still in the future: not due to have fired yet.
     pub not_started: i64,
     /// Seconds since this server process started.
@@ -10062,6 +10427,7 @@ pub fn enabled_schedules_are_firing(
             .map(|r| json!({"schedule_id": r.schedule_id, "expr": r.expr}))
             .collect::<Vec<_>>(),
         "one_shot": scope.one_shot,
+        "event_only": scope.event_only,
         "not_started": scope.not_started,
         "within_startup_grace": grace.len(),
         "uptime_s": uptime_s,
@@ -11444,6 +11810,28 @@ mod served_commit_tests {
         assert_eq!(served_commit_is_current(Some(&ci), "", 1800)[0].status, Status::Pass);
         assert_eq!(served_commit_is_current(Some(&lag(1, 1811)), "", 1800)[0].status, Status::Fail,
             "no target named: the age rule still applies");
+    }
+
+    /// AF-1582: a red main holding deploys passes as CI in progress for an
+    /// hour, then fails on its own and names the hold, even though the served
+    /// commit is the newest green one.
+    #[test]
+    fn a_red_main_holding_deploys_past_an_hour_fails_and_names_the_hold() {
+        let gate = serde_json::json!({"verdict": "ci_gate_held_back", "tip": "f11341d00f13",
+            "tip_state": "failure", "target": "8991a0fce82d4909", "held": 6});
+        let mut l = lag(6, 3_000);
+        l.served = "8991a0fce82d".into();
+        l.target_is_served = true;
+        l.gate_hold = gate_hold_reason(&gate, &l.served);
+        assert!(l.gate_hold.is_some());
+        assert_eq!(served_commit_is_current(Some(&l), "", 1_800)[0].status, Status::Pass,
+            "under the red-hold limit it is CI in progress");
+        l.oldest_unserved_age_s = 3_601;
+        let r = served_commit_is_current(Some(&l), "", 1_800);
+        assert_eq!(r[0].status, Status::Fail, "{:?}", r[0]);
+        assert!(r[0].observed.contains("the 6 newer commit(s)") && r[0].observed.contains("3600s a red main"),
+            "{}", r[0].observed);
+        assert_eq!(r[0].evidence["red_hold_threshold_s"], 3_600);
     }
 
     /// AF-1055: 1849 s behind at 07:45 on 2026-10-30, but the green target had

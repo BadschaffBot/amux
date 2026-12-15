@@ -396,6 +396,9 @@ pub(crate) const SHIPPED_COMMANDS: &[(&str, &str)] = &[
     // Ethan, 2026-11-03: "an amux-wide skill that sets up the scaffolding ...
     // for any large goal".
     ("big-goal", include_str!("../../../../skills/big-goal.md")),
+    // Ethan, 2026-11-23: the methods that sped up GS-12 and CI/CD, as a skill
+    // that senses what holds a goal and adapts.
+    ("goal-accelerator", include_str!("../../../../skills/goal-accelerator.md")),
     // Ethan, 2026-11-05: "amux tools are the default for any sort of
     // publishing of apps/pages". A skill reaches isolated workers too, which
     // get no launch rules and so never see worker_links_guide.
@@ -403,6 +406,13 @@ pub(crate) const SHIPPED_COMMANDS: &[(&str, &str)] = &[
     // Governance PR 21: access reviews, evidence packs and incident timelines
     // from the ledger, traces and commits. Read-only; it recommends.
     ("compliance", include_str!("../../../../skills/compliance.md")),
+    // Ethan, 2026-12-03: "make this an amux skill" (Jane Street's
+    // socratic-tutor, MIT; the notice is in the file).
+    ("socratic-tutor", include_str!("../../../../skills/socratic-tutor.md")),
+    // Ethan, 2026-12-05: "Build and iterate/test a skill in amux called
+    // /google-notebook ... create a notebook and we should be able to interact
+    // with it, download the files locally".
+    ("google-notebook", include_str!("../../../../skills/google-notebook.md")),
 ];
 
 /// The frontmatter line that lets amux keep a shipped command current. A user
@@ -778,7 +788,7 @@ mod write_tests {
     #[test]
     fn the_core_skills_ship() {
         let names: Vec<&str> = SHIPPED_COMMANDS.iter().map(|(n, _)| *n).collect();
-        for want in ["slop", "iterate", "codex", "muse", "imessage", "pr-merge", "e2e-test", "worker-audit", "big-goal", "amux-publish"] {
+        for want in ["slop", "iterate", "codex", "muse", "imessage", "pr-merge", "e2e-test", "worker-audit", "big-goal", "goal-accelerator", "amux-publish", "socratic-tutor"] {
             assert!(names.contains(&want), "{want} is not shipped: {names:?}");
         }
         let audit = SHIPPED_COMMANDS.iter().find(|(n, _)| *n == "worker-audit").unwrap().1;
@@ -787,6 +797,17 @@ mod write_tests {
         let desc = frontmatter_fields(publish).0;
         assert!(desc.contains("Netlify") && desc.contains("amux publish"),
             "the description is what makes a worker load it before an outside host: {desc}");
+    }
+
+    /// /google-notebook ships with its helper embedded, so a fresh install can
+    /// create it, and the helper renews the sign-in from Chrome rather than
+    /// asking for a password.
+    #[test]
+    fn the_google_notebook_skill_ships_with_its_helper() {
+        let g = SHIPPED_COMMANDS.iter().find(|(n, _)| *n == "google-notebook").expect("google-notebook is not shipped").1;
+        for part in ["~/.amux/google-notebook/gnb", "notebooklm-py==$V", "amux cdp open", "import-cookies", "gnb pull", "verdict=auth_ok"] {
+            assert!(g.contains(part), "the skill lacks {part}");
+        }
     }
 
     /// Governance PR 21: the compliance skill ships, names the three CLI reads

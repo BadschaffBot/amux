@@ -10,7 +10,7 @@ Every feature either compounds with model capability or fights it. Run these
 checks before you build and again before you call it done. Full incident history
 and worked examples: `docs/ethos-incidents.md`.
 
-## The 8 rules
+## The 9 rules
 
 **1. Does capability reach the model, or only exist?**
 Who receives this by default, without opting in? Prefer opt-out over opt-in.
@@ -78,9 +78,22 @@ labels, distinct titles), not the guard.
 Whose data is this? Would they recognise the change as theirs? Report and
 recommend; do not sweep.
 
+**9. Does every turn amux starts earn a model turn?**
+A nudge, continue, re-prompt, wake or notice into a worker is a full model turn
+over its whole context (about $0.60 at Opus list price on 2026-12-03). Before it
+is sent, compute what changed since the last one; if nothing did, send nothing
+and log a verdict that says why. Progress is WORK (an edit, a write, a commit, a
+land, a send, an API write), never a read-only check, or a lane that answers
+each prompt with one status read resets every bound. Every producer that starts
+turns names its stop condition and its backoff. Measured 2026-12-03: the goal
+keeper sent amux-app 47 continues in a day to a goal whose every remaining step
+needed the owner, and mxp-decomp 56, because one status check per reply counted
+as progress and the stall check never ran on isolated lanes. The usage report's
+"Deliveries" table (`/api/usage/report.md`) counts what each producer sent.
+
 ## Applying this
 
-Before building: 1, 2, 3, 5. Before claiming done: 4, 6, 7. Before touching
+Before building: 1, 2, 3, 5, 9. Before claiming done: 4, 6, 7. Before touching
 anything you did not create: 8.
 
 **The compounding question:** when the next model is meaningfully better than
@@ -91,7 +104,7 @@ this one, does this feature get better with it, or does it become the ceiling?
 | ID | Issue | Status | Exit |
 |---|---|---|---|
 | D1 | Terminal-scraping as control plane | Mitigated. Report endpoint outranks scrape; scrape is fallback for hookless/crashed lanes | Every consumer reads reported state; scrapers demoted to liveness only |
-| D2 | amux answering prompts on model's behalf | Mitigated. Policy set once via prefs (`rate_limit_action`, `resume_mode_action`). Only these two prompts, per Ethan | Claude Code exposes rate-limit state via hook/JSON; delete pattern table |
+| D2 | amux answering prompts on model's behalf | Mitigated. Policy set once via prefs (`rate_limit_action`, `resume_mode_action`, `account_switch_action`). Only these three prompts, per Ethan. The third (owner request 2026-12-09, AF-1747): amux's own login rotator switches the machine-wide Claude login, and Claude Code then parks every older session behind an Exit-default account dialog, so the harness answers what the harness caused. Navigation reads the rendered options, never a key count | Claude Code exposes rate-limit state via hook/JSON; delete pattern table |
 | D3 | Hardcoded weak-model helpers | Fixed. `AMUX_HELPER_MODEL` in server.env | Exit met |
 | D4 | Caps on what model may see | Fixed. `AMUX_OBS_EVAL_CAP`/`AMUX_OBS_STATE_CAP` in server.env | Revisit defaults as windows grow |
 | D5 | Auto-compact at hardcoded 50% | Mitigated. Pref `auto_compact_threshold` (0 disables) | Models manage own context |

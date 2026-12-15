@@ -42,21 +42,23 @@ mk() {
   touch -t 202001010000 "$D/libmvs_shard-aaaaaaaaaaaaaaaa.rlib"
   : > "$D/mvs_shard-9999999999999999.mvs_shard.x-cgu.01.rcgu.o"; touch -t 202001010000 "$D/mvs_shard-9999999999999999.mvs_shard.x-cgu.01.rcgu.o"
   : > "$D/mvs_shard-8888888888888888.mvs_shard.x-cgu.02.rcgu.o"   # fresh: a compile in flight
+  : > "$D/mvs_shard-7777777777777777.temp-stream-0a0662"; touch -t 202001010000 "$D/mvs_shard-7777777777777777.temp-stream-0a0662"
+  : > "$D/mvs_shard-6666666666666666.temp-stream-1b1773"   # fresh: a link in flight
 }
 run() { prune_superseded_artifacts "$R" "${1:-3}" "${2:-60}" "${3:-0}" > "$FIX/out.txt"; }
 
-echo "0. a kept target over the cargo budget keeps one fewer per stem; under it, keep is unchanged"
+echo "0. a kept target over the cargo budget keeps the newest one per stem; under it, keep is unchanged"
 mk
 superseded_keep 3 "$T" 1 > "$FIX/keep.txt"
-check "over the cap: keep lowered to 2" 2 "$SUPERSEDED_KEEP_EFFECTIVE"
+check "over the cap: keep lowered to 1" 1 "$SUPERSEDED_KEEP_EFFECTIVE"
 check "and it says so" yes "$(grep -q 'verdict=superseded_keep_lowered_over_cap' "$FIX/keep.txt" && echo yes || echo no)"
 superseded_keep 3 "$T" 999999999 > "$FIX/keep.txt"
 check "under the cap: keep stays 3" 3 "$SUPERSEDED_KEEP_EFFECTIVE"
 superseded_keep 1 "$T" 1 > "$FIX/keep.txt"
 check "never below 1" 1 "$SUPERSEDED_KEEP_EFFECTIVE"
 superseded_keep 3 "$T" 1 > /dev/null; run "$SUPERSEDED_KEEP_EFFECTIVE" 60
-check "over the cap, the third newest goes too" no "$(ex "$D/mvs_shard-3333333333333333")"
-check "over the cap, the two newest stay" yes "$(ex "$D/mvs_shard-4444444444444444")"
+check "over the cap, the second newest goes too" no "$(ex "$D/mvs_shard-4444444444444444")"
+check "over the cap, the newest stays" yes "$(ex "$D/mvs_shard-5555555555555555")"
 
 echo "0b. a kept target's superseded incremental trees are pruned; the two newest and idle-young ones stay"
 I="$FIX/kept/debug/incremental"; rm -rf -- "${FIX:?}/kept"; mkdir -p "$I"
@@ -83,6 +85,9 @@ check "newest kept"                 yes "$(ex "$D/mvs_shard-5555555555555555")"
 check "an rlib is never an executable target" yes "$(ex "$D/libmvs_shard-aaaaaaaaaaaaaaaa.rlib")"
 check "an old orphaned .rcgu.o pruned"        no  "$(ex "$D/mvs_shard-9999999999999999.mvs_shard.x-cgu.01.rcgu.o")"
 check "a fresh .rcgu.o (compile in flight) kept" yes "$(ex "$D/mvs_shard-8888888888888888.mvs_shard.x-cgu.02.rcgu.o")"
+check "an old unfinished link output pruned"   no  "$(ex "$D/mvs_shard-7777777777777777.temp-stream-0a0662")"
+check "a fresh link output (link in flight) kept" yes "$(ex "$D/mvs_shard-6666666666666666.temp-stream-1b1773")"
+check "the summary counts link outputs" yes "$(grep -q '+ 1 unfinished link output(s)' "$FIX/out.txt" && echo yes || echo no)"
 check "the summary counts them" yes "$(grep -q 'pruned 2 superseded executable(s) + 1 orphaned .rcgu.o' "$FIX/out.txt" && echo yes || echo no)"
 
 echo "1b. a shared target with no CACHEDIR.TAG is still pruned (disk RCA 20261025-190143)"

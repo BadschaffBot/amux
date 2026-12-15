@@ -44,7 +44,10 @@ HOME = os.path.expanduser(os.environ.get("AMUX_LAND_GATE_HOME", "~/.amux/land-ga
 LOG = os.path.expanduser("~/.amux/logs/land-gate.log")
 RECEIPT_TTL_S = 14 * 86400
 MAX_LOCAL_SPECS = int(os.environ.get("AMUX_LAND_GATE_MAX_SPECS", "12"))
-RUST_TIMEOUT_S = int(os.environ.get("AMUX_LAND_GATE_RUST_TIMEOUT_S", "2400"))
+# 5400, measured (GitHub #526): a full amux-server leg took 4087s on this
+# host while it was strained, so 2400 read rust_unmeasured on changes that
+# would have passed. A leg that finishes sooner is unaffected.
+RUST_TIMEOUT_S = int(os.environ.get("AMUX_LAND_GATE_RUST_TIMEOUT_S", "5400"))
 E2E_TIMEOUT_S = int(os.environ.get("AMUX_LAND_GATE_E2E_TIMEOUT_S", "2400"))
 MIGRATIONS = "crates/amux-server/migrations/"
 SMOKE_FALLBACK = ["worker-toolbar-boot.spec.ts", "settings-layout.spec.ts"]
@@ -266,6 +269,17 @@ def owner_leg(repo, base, head, tiers, request=True):
 
 # ---------- revert trailers ----------
 
+def revert_blocks_first(legs):
+    """The reason to skip the slow legs, or None. A missing `Revert:` trailer
+    blocks the land whatever the tests say, and it was reported only after
+    them: AF-1521's sixth attempt ran 1145 s of Rust, e2e and review before
+    `blocked_by: revert` (12-01, AF-1537). An owner approval still pending is
+    not a reason: the tests are done by the time the owner approves."""
+    if (legs.get("revert") or {}).get("verdict") == "revert_missing":
+        return "skipped: a missing Revert: trailer blocks this land whatever the tests say; add it and run again"
+    return None
+
+
 def revert_leg(repo, base, head, tiers):
     missing = []
     for c in git(repo, "rev-list", "--no-merges", "%s..%s" % (base, head)).split():
@@ -289,7 +303,14 @@ def gate_tree(name, suffix=""):
 def checkout(repo, tree, ref):
     if not os.path.isdir(os.path.join(tree, ".git")) and not os.path.isfile(os.path.join(tree, ".git")):
         os.makedirs(os.path.dirname(tree), exist_ok=True)
-        git(repo, "worktree", "add", "-q", "--detach", tree, ref, timeout=600)
+        # -f: a cleanup that deleted this folder left git's registration of it
+        # behind, and a plain add refused ("missing but already registered
+        # worktree"), so the gate errored before checking anything
+        # (2026-10-28). -f overrides only for this path.
+        listed = sh(["git", "-C", repo, "worktree", "list", "--porcelain"]).stdout
+        if ("worktree " + os.path.realpath(tree)) in listed or ("worktree " + tree) in listed:
+            print("land gate: its scratch checkout %s had been deleted; re-created it" % tree, file=sys.stderr)
+        git(repo, "worktree", "add", "-f", "-q", "--detach", tree, ref, timeout=600)
     git(tree, "reset", "-q", "--hard", ref, timeout=600)
     git(tree, "clean", "-fdq", "-e", "node_modules", "-e", "target", timeout=600)
 
@@ -342,13 +363,46 @@ SLOW_BINARIES = [b for b in os.environ.get(
     "diagnostic_contract,restart_persistence,dead_pub_api,move_bundle,public_links,board_api").split(",") if b]
 
 
-def rust_filter(files, pkgs):
+def readers(tree, pkgs, crate_dir, sub):
+    """Test binaries and modules in OTHER crates whose source names
+    `<crate_dir>/<sub>`, as nextest clauses. dashboard_assets.rs lives in
+    amux-server and reads amux-dashboard/static, so a static/ change has to
+    select it: 2eb8f94ce changed app.js, the gate ran amux-dashboard's tests
+    only, and main's rust was red for 15h51m (velocity audit 2026-11-14)."""
+    needle, out = "%s/%s" % (crate_dir, sub), set()
+    for d, pkg in pkgs.items():
+        if d == crate_dir:
+            continue
+        for path in glob.glob(os.path.join(tree, "crates", d, "tests", "*.rs")):
+            if needle in open(path, errors="replace").read():
+                out.add("(package(=%s) & binary(=%s))" % (pkg, os.path.basename(path)[:-3]))
+        src = os.path.join(tree, "crates", d, "src")
+        for path in glob.glob(os.path.join(src, "**", "*.rs"), recursive=True):
+            if needle in open(path, errors="replace").read():
+                parts = os.path.relpath(path, src)[:-3].split(os.sep)
+                if parts[0] == "bin":
+                    out.add("(package(=%s) & kind(bin))" % pkg)
+                    continue
+                if parts[-1] in ("mod", "lib", "main"):
+                    # A module root's own tests, as rust_filter selects them.
+                    parts = parts[:-1] + ["tests"]
+                out.add("(package(=%s) & kind(lib) & test(/^%s::/))" % (pkg, "::".join(parts)))
+    return out
+
+
+def rust_filter(files, pkgs, tree=None):
     """Unit tests of each changed module, and the integration test binaries of
     each changed crate (the tree-walking contract tests that redden main live
     there and take under a second each), except SLOW_BINARIES. A changed test
     file always runs. A change to Cargo files or a build script runs the
-    crate's whole unit suite. Returns (filterset, skipped binary names)."""
+    crate's whole unit suite. A change to a crate's non-Rust files (static/,
+    templates) also runs the tests in other crates that read that directory,
+    found by scanning `tree`. Returns (filterset, skipped binary names)."""
     clauses, crates, edited = set(), set(), set()
+    # Per crate, the module names its changed src files declare, or None when
+    # a change reaches the whole crate (a root, Cargo, a build script, an
+    # asset nothing includes): then every integration binary runs, as before.
+    stems = {}
     for f in files:
         m = re.match(r"^crates/([^/]+)/(.*)$", f)
         if not m or m.group(1) not in pkgs:
@@ -356,6 +410,11 @@ def rust_filter(files, pkgs):
         pkg, rest = pkgs[m.group(1)], m.group(2)
         crates.add(pkg)
         sm = re.match(r"^src/(.*)\.rs$", rest)
+        if sm and sm.group(1).split("/")[-1] not in ("mod", "lib", "main") and sm.group(1).split("/")[:1] != ["bin"]:
+            if stems.get(pkg, set()) is not None:
+                stems.setdefault(pkg, set()).add(sm.group(1).split("/")[-1])
+        elif not rest.endswith(".md") and not re.match(r"^tests/", rest):
+            stems[pkg] = None
         tm = re.match(r"^tests/([^/.]+)", rest)
         if sm:
             parts = sm.group(1).split("/")
@@ -372,28 +431,214 @@ def rust_filter(files, pkgs):
         elif tm:
             edited.add(tm.group(1))
             clauses.add("(package(=%s) & binary(=%s))" % (pkg, tm.group(1)))
+        elif rest.startswith("src/") and tree and (mods := includers(tree, m.group(1), rest)):
+            # An asset compiled into the crate (include_str!/include_bytes!)
+            # runs the tests of the modules that include it, not the crate's
+            # whole unit suite (GitHub #526: a vault_fill.js edit ran it all).
+            for mod in mods:
+                clauses.add("(package(=%s) & kind(lib) & test(/^%s::/))" % (pkg, mod))
         elif not rest.endswith(".md"):
             clauses.add("(package(=%s) & kind(lib))" % pkg)
+            if tree and "/" in rest and not rest.startswith("src/"):
+                clauses |= readers(tree, pkgs, m.group(1), rest.split("/", 1)[0])
     skipped = sorted(b for b in SLOW_BINARIES if b not in edited)
     not_slow = "".join(" & !binary(=%s)" % b for b in skipped)
+    dirs = {v: k for k, v in pkgs.items()}
     for pkg in crates:
-        clauses.add("(package(=%s) & kind(test)%s)" % (pkg, not_slow))
+        picked = integration_binaries(tree, dirs.get(pkg), stems.get(pkg)) if tree and stems.get(pkg) else None
+        if picked is None:
+            clauses.add("(package(=%s) & kind(test)%s)" % (pkg, not_slow))
+            continue
+        for b in sorted(set(picked) - set(skipped)):
+            clauses.add("(package(=%s) & binary(=%s))" % (pkg, b))
     return " | ".join(sorted(clauses)), (skipped if crates else [])
+
+
+# Integration binaries that guard the whole tree (they read source files or
+# check every route), run for any change to their crate: they are what
+# reddens main from an unrelated file, and each runs in about a second.
+CONTRACT_BINARY = re.compile(os.environ.get(
+    "AMUX_LAND_GATE_CONTRACT_BINARIES",
+    r"guard|audit|contract|completeness|declared|exist|allowlist|route_table|legacy|dashboard_|schema_fixtures|inv_tags|"
+    r"public_identifiers|dockerfile|method_not_allowed|trailing_slash|health_alias|timestamp_units"))
+
+
+def integration_binaries(tree, crate_dir, stems):
+    """The integration test binaries of one crate a change to the modules
+    `stems` can reach: the contract binaries, and every binary whose source
+    names one of the modules (as a word, an `api::` path or a `/api/` route).
+    None when the crate has no tests/ dir. The Rust leg compiled and ran all
+    127 of amux-server's for any change to it, 1100 tests in 20 min on
+    2026-12-12 (owner, same day: "speed up the cicd"); CI on main runs them
+    all, and the gate names how many it left to CI."""
+    tdir = os.path.join(tree, "crates", crate_dir or "", "tests")
+    if not crate_dir or not os.path.isdir(tdir):
+        return None
+    # Every module name counts, short ones too (land review: crm.rs, rt.rs and
+    # why.rs ran none of crm_api, rt_rooms, why_api), and a binary named
+    # after the module (crm_api, rt_rooms) always runs.
+    words = sorted(w for w in stems if w)
+    pat = re.compile(r"\b(?:%s)\b" % "|".join(re.escape(w) for w in words)) if words else None
+    named = re.compile(r"^(?:%s)(?:_|$)" % "|".join(re.escape(w) for w in words)) if words else None
+    picked, total = [], 0
+    for fn in sorted(os.listdir(tdir)):
+        if not fn.endswith(".rs"):
+            continue
+        total += 1
+        name = fn[:-3]
+        if CONTRACT_BINARY.search(name):
+            picked.append(name)
+            continue
+        if pat is None:
+            continue
+        if named.search(name):
+            picked.append(name)
+            continue
+        try:
+            with open(os.path.join(tdir, fn), encoding="utf-8", errors="replace") as fh:
+                text = fh.read()
+        except OSError:
+            continue
+        if pat.search(text) or named.search(name):
+            picked.append(name)
+    log("verdict=rust_integration_scoped crate=%s modules=%s ran=%d of=%d left_to_ci=%d" % (
+        crate_dir, ",".join(sorted(stems)), len(picked), total, total - len(picked)))
+    return picked
+
+
+def includers(tree, crate_dir, rest):
+    """Module paths (a::b) of the .rs files in this crate that compile `rest`
+    (a non-Rust file under src/) in with include_str!/include_bytes!. Empty
+    when none does, and the caller then runs the crate's whole unit suite."""
+    src = os.path.join(tree, "crates", crate_dir, "src")
+    name = os.path.basename(rest)
+    pat = re.compile(r"include_(?:str|bytes)!\s*\(\s*(?:concat!\s*\()?[^)]*" + re.escape(name) + r"\"")
+    mods = []
+    for root, _dirs, fnames in os.walk(src):
+        for fn in fnames:
+            if not fn.endswith(".rs"):
+                continue
+            path = os.path.join(root, fn)
+            try:
+                with open(path, encoding="utf-8", errors="replace") as f:
+                    text = f.read()
+            except OSError:
+                continue
+            if not pat.search(text):
+                continue
+            parts = os.path.relpath(path, src)[:-3].split(os.sep)
+            if parts[-1] in ("mod", "lib", "main"):
+                parts = parts[:-1] + ["tests"]
+            mods.append("::".join(parts))
+    if mods:
+        log("verdict=rust_asset_scoped asset=%s includers=%s" % (rest, ",".join(sorted(mods))))
+    return sorted(set(mods))
 
 
 NEXTEST_FAIL = re.compile(r"^\s+(?:FAIL|SIGSEGV|SIGABRT|TIMEOUT) \[[^\]]*\] (?:\([^)]*\) )?(\S+) (\S+)\s*$", re.M)
 
 
+SAFE_CARGO = os.path.join(HERE, "safe-cargo.sh")
+
+
+BINARY_ID = re.compile(r"\(binary_id\(=([^)]+)\) & test\(=[^)]*\)\)")
+
+
+def build_scope(expr):
+    """Cargo target flags that build only the test binaries `expr` names.
+
+    `nextest run --workspace` compiles every test target of every crate before
+    the filter picks what runs. For a rerun of named failures (by_test_expr)
+    that is waste, and for amux-server it is the memory peak: the library and
+    its unit-test harness are two ~10 GB rustc processes in parallel, 19.3 GB
+    together on 12-12 (Mac RCA 20261212-061124, family 20.1% of RAM against a
+    15% share), when the base rerun needed two integration binaries and only
+    the plain library under them. Returns ["--workspace"] for any expression it
+    cannot read in full, or one that spans packages."""
+    clauses = [c.strip() for c in expr.split(" | ")]
+    ids = [m.group(1) for c in clauses if (m := BINARY_ID.fullmatch(c))]
+    if not ids or len(ids) != len(clauses):
+        return ["--workspace"]
+    pkgs, flags = set(), []
+    for bid in ids:
+        pkg, _, target = bid.partition("::")
+        pkgs.add(pkg)
+        if not target:
+            flag = ("--lib",)
+        elif target.startswith("bin/"):
+            flag = ("--bin", target[4:])
+        elif "/" in target:
+            return ["--workspace"]
+        else:
+            flag = ("--test", target)
+        if flag not in flags:
+            flags.append(flag)
+    if len(pkgs) != 1:
+        return ["--workspace"]
+    return ["-p", pkgs.pop(), *[f for flag in flags for f in flag]]
+
+
+LIB_UNITS = re.compile(r"package\(=([^)]+)\) & kind\(lib\)")
+
+
+def prebuild_lib_harnesses(cargo, tree, env, expr, timeout):
+    """Build each selected package's unit-test harness on its own, before the run.
+
+    A workspace build that wants a crate's unit tests AND its integration tests
+    compiles the library and its unit-test harness side by side. For amux-server
+    those are two ~10 GB rustc processes: 19.6 GB in amux-cloud's gate on 12-13
+    (Mac RCA 20261213-001140, family 17% of RAM against a 15% share). Built first
+    and alone, the harness is cached, and the run's own build then peaks at one
+    whole-crate compile. The run reports any build error, so a failure here only
+    loses the head start. Returns the packages it built."""
+    pkgs = sorted(set(LIB_UNITS.findall(expr)))
+    built = []
+    for pkg in pkgs:
+        try:
+            r = sh([*cargo, "test", "--no-run", "-p", pkg, "--lib"], cwd=tree, env=env, timeout=timeout)
+        except subprocess.TimeoutExpired:
+            log("verdict=rust_lib_harness_prebuild_timeout package=%s" % pkg)
+            continue
+        if r.returncode == 0:
+            built.append(pkg)
+    if pkgs:
+        log("verdict=rust_lib_harness_prebuilt packages=%s built=%s" % (",".join(pkgs), ",".join(built) or "-"))
+    return built
+
+
 def nextest(tree, expr, extra=(), timeout=RUST_TIMEOUT_S):
     env = dict(os.environ, CARGO_TARGET_DIR=os.path.expanduser(
         os.environ.get("AMUX_LAND_GATE_TARGET", "~/.amux/rust-build-target")))
-    cmd = ["cargo", "nextest", "run", "--workspace", "--no-fail-fast", "--no-tests=pass", "-E", expr, *extra]
+    cargo = [SAFE_CARGO] if os.path.isfile(SAFE_CARGO) else ["cargo"]
+    scope = build_scope(expr)
+    if scope != ["--workspace"]:
+        log("verdict=rust_build_scoped targets=%s" % " ".join(scope))
+    else:
+        prebuild_lib_harnesses(cargo, tree, env, expr, timeout)
+    cmd = [*cargo, "nextest", "run", *scope, "--no-fail-fast", "--no-tests=pass", "-E", expr, *extra]
     t0 = time.time()
     try:
         r = sh(cmd, cwd=tree, env=env, timeout=timeout)
     except subprocess.TimeoutExpired:
         return None, "nextest did not finish in %ds" % timeout, time.time() - t0
     text = r.stdout + r.stderr
+    # cargo-budget stops a run whose process group passes its RSS cap. The gate's
+    # 12 build jobs and 8 test threads took an amux-server run past the cap
+    # (26 GB against 24 GiB, AF-1620), so every Rust-touching land read
+    # rust_unmeasured. Retry once at half the parallelism before giving up.
+    if r.returncode != 0 and '"cargo_budget_stopped"' in text and '"reason": "memory"' in text:
+        jobs = max(1, int(env.get("CARGO_BUILD_JOBS") or 12) // 2)
+        threads = max(1, int(env.get("NEXTEST_TEST_THREADS") or 8) // 2)
+        log("verdict=rust_memory_stop_retry_halved build_jobs=%d test_threads=%d" % (jobs, threads))
+        sys.stderr.write("land gate: the Rust run passed the cargo memory cap; retrying once with %d build jobs "
+                         "and %d test threads (verdict=rust_memory_stop_retry_halved)\n" % (jobs, threads))
+        env.update(CARGO_BUILD_JOBS=str(jobs), NEXTEST_TEST_THREADS=str(threads))
+        left = max(60, timeout - (time.time() - t0))
+        try:
+            r = sh(cmd, cwd=tree, env=env, timeout=left)
+        except subprocess.TimeoutExpired:
+            return None, "nextest did not finish in %ds after the halved retry" % timeout, time.time() - t0
+        text = r.stdout + r.stderr
     fails = sorted({"%s %s" % m for m in NEXTEST_FAIL.findall(text)})
     summary = re.findall(r"^\s+Summary \[.*$", text, re.M)
     if r.returncode != 0 and not fails:
@@ -409,7 +654,7 @@ def by_test_expr(names):
 
 def rust_leg(repo, tree, files, base_tree_fn):
     pkgs = crate_pkgs(tree)
-    expr, skipped = rust_filter(files, pkgs)
+    expr, skipped = rust_filter(files, pkgs, tree)
     if not expr:
         return {"verdict": "rust_not_affected"}
     fails, detail, secs = nextest(tree, expr)
@@ -421,15 +666,25 @@ def rust_leg(repo, tree, files, base_tree_fn):
     out["summary"] = detail
     if not fails:
         return dict(out, verdict="rust_pass")
-    again, _, _ = nextest(tree, by_test_expr(fails))
+    # A rerun that does not measure (no FAIL lines on a non-zero exit, or a
+    # timeout) can judge nothing, and used to leave every failure blamed on the
+    # change with flaky=[] and inherited=[] (AF-1629). Say which rerun it was.
+    again, again_detail, _ = nextest(tree, by_test_expr(fails))
+    if again is None:
+        out["rerun_unmeasured"] = str(again_detail)[-600:]
     flaky = [f for f in fails if again is not None and f not in again]
     still = [f for f in fails if f not in flaky]
     inherited = []
     if still:
         btree = base_tree_fn()
-        was, _, _ = nextest(btree, by_test_expr(still))
+        was, was_detail, _ = nextest(btree, by_test_expr(still))
+        if was is None:
+            out["base_unmeasured"] = str(was_detail)[-600:]
         inherited = [f for f in still if was is not None and f in was]
     mine = [f for f in still if f not in inherited]
+    if mine and ("rerun_unmeasured" in out or "base_unmeasured" in out):
+        log("verdict=rust_failures_unclassified failing=%d rerun_measured=%s base_measured=%s" % (
+            len(mine), "rerun_unmeasured" not in out, "base_unmeasured" not in out))
     return dict(out, verdict="rust_fail" if mine else "rust_pass", failing=mine, flaky=flaky, inherited=inherited)
 
 
@@ -444,7 +699,76 @@ def affected(tree, base):
         return None
 
 
-def playwright(tree, specs, timeout=E2E_TIMEOUT_S):
+def rank_specs(tree, base, specs, min_score=0):
+    """Order specs by how many of the change's own identifiers they name.
+
+    The local run keeps only MAX_LOCAL_SPECS, and the rest first run on main
+    after the push. Selection order put the spec that would have failed past
+    the cut twice on 2026-11-25 (49fbf33b3: settings-layout 17th of 23;
+    25b70cf05: local-multiplayer outside a smoke-only run of 45 route matches).
+    Tokens are string literals and identifiers of six or more characters from
+    the diff's changed lines; a token found in more than a quarter of the
+    candidates says nothing about any one of them and is not counted. With
+    min_score, a spec that names fewer of them is dropped."""
+    diff = git(tree, "diff", base, "HEAD", "--", "crates", "e2e")
+    toks = set()
+    for ln in diff.splitlines():
+        if ln[:1] not in "+-" or ln.startswith(("+++", "---")):
+            continue
+        ln = ln[1:]
+        if re.match(r"\s*(//|#|\*|/\*)", ln):
+            continue
+        toks.update(re.findall(r"[\"'`]([^\"'`\s]{4,80})[\"'`]", ln))
+        toks.update(re.findall(r"[#.]?[A-Za-z_][\w-]{5,}", ln))
+    texts = {}
+    for sp in specs:
+        try:
+            with open(os.path.join(tree, "e2e", sp)) as f:
+                texts[sp] = f.read()
+        except OSError:
+            texts[sp] = ""
+    common = max(3, len(specs) // 4)
+    hits = {t: sum(1 for sp in specs if t in texts[sp]) for t in toks}
+    score = {sp: sum(1 for t in toks if hits[t] <= common and t in texts[sp]) for sp in specs}
+    return sorted((sp for sp in specs if score[sp] >= min_score), key=lambda sp: -score[sp])
+
+
+# What the e2e server is built from. A change with nothing the server binary
+# compiles (Rust, Cargo files, build scripts, migrations, templates) is served
+# by the server already built from main, reading the change's dashboard from
+# disk (AMUX_DASHBOARD_DIR): serve-head.sh built a debug amux-server for every
+# land, minutes of the e2e leg's 185 s median (owner, 2026-12-12: "speed up
+# the cicd ... until its e2e less than 2 mins").
+SERVER_INPUT = re.compile(r"^(crates/(?!amux-dashboard/static/)[^/]+/.*|Cargo\.(toml|lock)|\.cargo/.*|rust-toolchain.*)$")
+PREBUILT_SERVER = os.path.expanduser(os.environ.get("AMUX_LAND_GATE_PREBUILT_SERVER", "~/.local/bin/amux-server-rs"))
+
+
+def e2e_server(tree, base):
+    """(env additions, how) for the e2e server of the composed tree."""
+    changed = [f for f in git(tree, "diff", "--name-only", base, "HEAD").splitlines() if f]
+    compiled = [f for f in changed if SERVER_INPUT.match(f) and not f.endswith(".md")]
+    if not compiled and os.access(PREBUILT_SERVER, os.X_OK):
+        return ({"AMUX_E2E_SERVER_BIN": PREBUILT_SERVER,
+                 "AMUX_DASHBOARD_DIR": os.path.join(tree, "crates", "amux-dashboard", "static")}, "prebuilt")
+    # Built once, in the composed tree with the Rust leg's target dir, so the
+    # library the Rust leg compiles is reused (same paths, same fingerprints).
+    target = os.path.expanduser(os.environ.get("AMUX_LAND_GATE_TARGET", "~/.amux/rust-build-target"))
+    cargo = [SAFE_CARGO] if os.path.isfile(SAFE_CARGO) else ["cargo"]
+    t0 = time.time()
+    try:
+        r = sh([*cargo, "build", "-p", "amux-server"], cwd=tree, env=dict(os.environ, CARGO_TARGET_DIR=target),
+               timeout=E2E_TIMEOUT_S)
+    except subprocess.TimeoutExpired:
+        return {}, "build_timeout"
+    binp = os.path.join(target, "debug", "amux-server")
+    if r.returncode != 0 or not os.access(binp, os.X_OK):
+        log("verdict=e2e_server_build_failed rc=%s" % r.returncode)
+        return {}, "build_failed"
+    log("verdict=e2e_server_built secs=%d" % (time.time() - t0))
+    return {"AMUX_E2E_SERVER_BIN": binp}, "built"
+
+
+def playwright(tree, specs, timeout=E2E_TIMEOUT_S, server_env=None):
     nm = os.path.join(tree, "node_modules")
     if not os.path.isdir(nm):
         return None, "no node_modules for the composed tree", 0
@@ -453,6 +777,16 @@ def playwright(tree, specs, timeout=E2E_TIMEOUT_S):
                AMUX_E2E_PORT_OFFSET=str(random.randrange(30, 90) * 10))
     for k in ("AMUX_SESSION", "AMUX_WORKER", "TMUX", "TMUX_PANE"):
         env.pop(k, None)
+    # A worker pane inherits AMUX_DASHBOARD_DIR from server.env and the shared
+    # tmux environment (the live or trial dashboard). e2e/serve-head.sh honours
+    # it, so the gate served THAT dashboard instead of the commit under test:
+    # a new spec failed on missing functions and a regression passed unseen
+    # (frustrations, 2026-11-23). The composed tree's own copy is the truth.
+    leaked = env.pop("AMUX_DASHBOARD_DIR", None)
+    if leaked:
+        log("verdict=e2e_dashboard_dir_dropped inherited=%s served=composed_tree" % leaked)
+    # The gate's own choice (e2e_server): the composed tree's dashboard, never an inherited one.
+    env.update(server_env or {})
     t0 = time.time()
     try:
         r = sh(["npx", "playwright", "test", "-c", "e2e/playwright.config.ts", "--project=desktop",
@@ -485,7 +819,14 @@ def playwright(tree, specs, timeout=E2E_TIMEOUT_S):
         walk(s, [])
     stats = data.get("stats", {})
     if not res["expected"] and not res["unexpected"] and not res["flaky"]:
-        return None, "playwright ran no tests: %s" % json.dumps(stats), time.time() - t0
+        # Say WHY: a run of zero tests is usually a web server that never came
+        # up or a config error, and the stats alone ("expected": 0) said
+        # neither (2026-10-28: 358 s, no tests, no reason).
+        errs = [((e.get("message") or "") + " " + (e.get("location", {}) or {}).get("file", "")).strip()
+                for e in data.get("errors", [])][:3]
+        tail = (r.stderr or r.stdout or "")[-800:]
+        return None, "playwright ran no tests: %s%s%s" % (json.dumps(stats), (" errors: " + " | ".join(errs)) if errs else "",
+                                                          (" output: " + tail) if not errs and tail.strip() else ""), time.time() - t0
     return res, stats, time.time() - t0
 
 
@@ -504,15 +845,31 @@ def e2e_leg(repo, tree, base, base_tree_fn):
     changed += [f[len("e2e/"):] for f in git(tree, "diff", "--name-only", base, "HEAD").splitlines()
                 if f.startswith("e2e/") and f.endswith(".spec.ts") and os.path.exists(os.path.join(tree, f))]
     changed = list(dict.fromkeys(changed))
+    # A full CI run still names the specs that touch the change (a route of the
+    # changed API module, a changed file); run the closest of those here
+    # rather than only the smoke set.
+    matched = [sp for sp, why in (e.get("selected") or {}).items() if why != "smoke"]
+    n_selected = len(specs) if specs else len(matched)
     if e.get("full") or not specs:
-        specs = list(dict.fromkeys(changed + SMOKE_FALLBACK))
-        note = "CI runs every spec for this change; this runs its changed specs and the smoke set"
+        ranked = rank_specs(tree, base, [sp for sp in matched if sp not in changed], min_score=1)
+        keep = max(MAX_LOCAL_SPECS, len(changed) + len(SMOKE_FALLBACK))
+        specs = list(dict.fromkeys(changed + SMOKE_FALLBACK + ranked))[:keep]
+        note = ("CI runs every spec for this change; this runs its changed specs, the smoke set "
+                "and the %d of %d matched specs that name the most of the change"
+                % (len([sp for sp in specs if sp in ranked]), len(ranked)))
     elif len(specs) > MAX_LOCAL_SPECS:
-        specs = (changed + [s for s in specs if s not in changed])[:max(MAX_LOCAL_SPECS, len(changed))]
-        note = "%d specs selected; the first %d run here (changed specs first), CI runs the rest" % (
-            len(e.get("specs")), MAX_LOCAL_SPECS)
-    res, stats, secs = playwright(tree, specs)
-    out = {"specs": specs, "secs": round(secs), "note": note}
+        ranked = rank_specs(tree, base, [sp for sp in specs if sp not in changed])
+        specs = (changed + ranked)[:max(MAX_LOCAL_SPECS, len(changed))]
+        note = "%d specs selected; the %d that name the most of the change run here (changed specs first), CI runs the rest" % (
+            n_selected, len(specs))
+    t_srv = time.time()
+    server_env, server_how = e2e_server(tree, base)
+    srv_secs = time.time() - t_srv
+    log("verdict=e2e_server how=%s secs=%d" % (server_how, srv_secs))
+    res, stats, secs = playwright(tree, specs, server_env=server_env)
+    secs += srv_secs
+    out = {"specs": specs, "secs": round(secs), "note": note, "server": server_how,
+           "n_selected": n_selected, "n_run": len(specs)}
     if res is None:
         return dict(out, verdict="e2e_unmeasured", detail=stats)
     out.update(passed=res["expected"], flaky=res["flaky"])
@@ -521,7 +878,11 @@ def e2e_leg(repo, tree, base, base_tree_fn):
     files = sorted({re.sub(r"^\[[^\]]+\] ", "", n).split(" > ")[0] for n in res["unexpected"]})
     btree = base_tree_fn()
     link_node_modules(repo, btree)
-    was, _, _ = playwright(btree, files)
+    base_env = {}
+    if server_how == "prebuilt":
+        # main's own dashboard, served by main's server.
+        base_env = dict(server_env, AMUX_DASHBOARD_DIR=os.path.join(btree, "crates", "amux-dashboard", "static"))
+    was, _, _ = playwright(btree, files, server_env=base_env)
     inherited = [n for n in res["unexpected"] if was is not None and n in was["unexpected"]]
     mine = [n for n in res["unexpected"] if n not in inherited]
     return dict(out, verdict="e2e_fail" if mine else "e2e_pass", failing=mine, inherited=inherited)
@@ -529,27 +890,138 @@ def e2e_leg(repo, tree, base, base_tree_fn):
 
 # ---------- machine pressure ----------
 
+# ---------- checks ----------
+# The repo-wide checks of checks.yml's catalogue that no changed path points
+# to, so select-checks-cells.sh cannot pick them (AF-1821). Each runs only when
+# the change touches what it guards. Two passed this gate and held main's
+# checks red for hours on 2026-12-11 and 12-12: a3e4dbcfa changed the header on
+# 445 site pages and not scripts/site-header.html, and 6679c1a66 added a
+# scripts/test-* file that nothing invoked.
+CHECKS_LEG = (
+    ("site header is the same on every page",
+     lambda f, added: f.startswith("site/") or f.startswith("scripts/site-header")),
+    ("no harness is written and then never invoked (AF-346)",
+     lambda f, added: f in added and f.startswith("scripts/") and os.path.basename(f).startswith("test")),
+    ("every test harness fails a cell that never ran (AF-561)",
+     lambda f, added: f in added and f.startswith("scripts/") and os.path.basename(f).startswith("test")),
+    ("the checks shards run the whole catalogue (scripts/ci-checks.py)",
+     lambda f, added: f.startswith(".github/workflows/") or f.startswith("scripts/ci-checks")),
+)
+CHECKS_STEP_TIMEOUT_S = 600
+
+
+def checks_selected(files, added):
+    """[(catalogue step name, the changed file that selected it)], in CHECKS_LEG order."""
+    out = []
+    for name, wants in CHECKS_LEG:
+        hit = next((f for f in files if wants(f, added)), None)
+        if hit:
+            out.append((name, hit))
+    return out
+
+
+def catalogue_runs(tree):
+    """{step name: run} from the tree's own checks.yml, or None when it cannot be read."""
+    import importlib.util
+    try:
+        spec = importlib.util.spec_from_file_location("ci_checks_leg", os.path.join(tree, "scripts", "ci-checks.py"))
+        cc = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cc)
+        return {c["name"]: c["run"] for c in cc.catalogue(os.path.join(tree, ".github", "workflows", "checks.yml"))}
+    except Exception as e:  # noqa: BLE001 - an unreadable catalogue is unmeasured, said below
+        log("verdict=checks_catalogue_unreadable tree=%s error=%s" % (tree, str(e)[:200]))
+        return None
+
+
+def run_check(tree, run):
+    """(passed, last lines) for one catalogue step, as GitHub runs a `run:` step."""
+    try:
+        r = sh(["bash", "-e", "-c", run], cwd=tree, timeout=CHECKS_STEP_TIMEOUT_S)
+    except subprocess.TimeoutExpired:
+        return False, "timed out after %ds" % CHECKS_STEP_TIMEOUT_S
+    return r.returncode == 0, ((r.stdout or "") + (r.stderr or ""))[-1200:]
+
+
+def checks_leg(tree, files, added, base_tree_fn):
+    picked = checks_selected(files, added)
+    if not picked:
+        return {"verdict": "checks_none", "measured": True, "n_considered": len(CHECKS_LEG), "ran": []}
+    runs = catalogue_runs(tree)
+    if runs is None:
+        return {"verdict": "checks_unmeasured", "measured": False, "why_unmeasured": "checks.yml catalogue unreadable"}
+    t0 = time.time()
+    ran, failing, inherited, details = [], [], [], {}
+    for name, why in picked:
+        run = runs.get(name)
+        if run is None:
+            # A renamed catalogue step: say so rather than skip it quietly.
+            failing.append(name)
+            details[name] = "no catalogue step named this in checks.yml (CHECKS_LEG in land_gate.py names it)"
+            continue
+        ok, tail = run_check(tree, run)
+        ran.append({"name": name, "selected_by": why, "pass": ok})
+        if ok:
+            continue
+        base = catalogue_runs(base_tree_fn()) or {}
+        base_ok = base.get(name) is not None and run_check(base_tree_fn(), base[name])[0]
+        if base.get(name) is not None and not base_ok:
+            inherited.append(name)
+        else:
+            failing.append(name)
+            details[name] = tail
+    verdict = "checks_fail" if failing else "checks_pass"
+    log("verdict=%s ran=%d failing=%d inherited=%d" % (verdict, len(ran), len(failing), len(inherited)))
+    return {"verdict": verdict, "measured": True, "n_considered": len(picked), "ran": ran,
+            "failing": failing, "inherited": inherited, "details": details, "secs": round(time.time() - t0)}
+
+
 def wait_for_load():
     """The same pressure the resources boundary refuses heavy commands on:
     wait (bounded, said out loud) while load per core is over the limit, then
     run anyway and record that it ran loaded, since a gate that never runs
     holds the lane forever."""
     limit = float(os.environ.get("AMUX_LAND_GATE_MAX_LOAD_PER_CORE", "2.0"))
-    budget = int(os.environ.get("AMUX_LAND_GATE_LOAD_WAIT_S", "1200"))
+    # 300 s, was 1200 (2026-12-13, docs/design/cicd-two-minutes.md): of 46 lands
+    # that waited past 5 minutes, 26 ran anyway after the full 1200 s (31380 s
+    # of waiting that bought nothing); the other 20 cleared at a median of ~700 s.
+    budget = int(os.environ.get("AMUX_LAND_GATE_LOAD_WAIT_S", "300"))
     cores = os.cpu_count() or 1
     t0 = time.time()
     told = False
     while True:
         per = os.getloadavg()[0] / cores
-        if per <= limit:
-            return {"verdict": "load_ok", "per_core": round(per, 2), "waited_s": round(time.time() - t0)}
+        # Memory too (GitHub #526): the runs that could not finish sat at
+        # 85-94% memory with swap nearly full while load per core stayed
+        # under the limit. The level is the one `amux resources` reports.
+        level = memory_level()
+        if per <= limit and level not in ("strained", "critical"):
+            return {"verdict": "load_ok", "per_core": round(per, 2), "pressure": level,
+                    "waited_s": round(time.time() - t0)}
         if time.time() - t0 >= budget:
-            log("verdict=land_gate_ran_loaded per_core=%.2f waited_s=%d lane=%s" % (per, budget, lane() or "human"))
-            return {"verdict": "load_ran_anyway", "per_core": round(per, 2), "waited_s": budget}
+            log("verdict=land_gate_ran_loaded per_core=%.2f pressure=%s waited_s=%d lane=%s" % (
+                per, level, budget, lane() or "human"))
+            return {"verdict": "load_ran_anyway", "per_core": round(per, 2), "pressure": level, "waited_s": budget}
         if not told:
-            print("land gate: load %.2f per core is over %.1f; waiting up to %ds before building" % (per, limit, budget))
+            print("land gate: load %.2f per core (limit %.1f), host pressure %s; waiting up to %ds before building"
+                  % (per, limit, level, budget))
+            log("verdict=land_gate_waits_for_host per_core=%.2f pressure=%s budget_s=%d" % (per, level, budget))
             told = True
         time.sleep(30)
+
+
+def memory_level():
+    """`amux resources --json` pressure.level (ok, strained, critical), or
+    "unmeasured" when the CLI is missing or does not answer; unmeasured never
+    holds the gate."""
+    try:
+        r = subprocess.run(["amux", "resources", "--json"], capture_output=True, text=True, timeout=30)
+        d = json.loads(r.stdout)
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return "unmeasured"
+    p = d.get("pressure") if isinstance(d, dict) else None
+    if not isinstance(p, dict) or not p.get("measured") or not isinstance(p.get("level"), str):
+        return "unmeasured"
+    return p["level"]
 
 
 # ---------- receipts ----------
@@ -613,19 +1085,27 @@ def gate(a):
     legs = {}
     legs["owner"] = owner_leg(repo, base, head, tiers)
     legs["revert"] = revert_leg(repo, base, head, tiers)
+    skip = revert_blocks_first(legs)
+    if skip:
+        a.no_rust = a.no_e2e = a.no_review = skip
+        log("verdict=land_gate_revert_first head=%s lane=%s: %s" % (head[:12], lane() or "human", skip))
     tree = gate_tree(lane())
     composed = compose(repo, tree, base, head, main)
     base_cache = {}
 
-    def base_tree():
-        if "t" not in base_cache:
-            bt = gate_tree(lane(), "-base")
-            checkout(repo, bt, main)
-            base_cache["t"] = bt
-        return base_cache["t"]
-
-    legs["load"] = wait_for_load()
     import threading
+    base_lock = threading.Lock()
+
+    def base_tree():
+        # The Rust leg and the e2e leg run at once and may both ask.
+        with base_lock:
+            if "t" not in base_cache:
+                bt = gate_tree(lane(), "-base")
+                checkout(repo, bt, main)
+                base_cache["t"] = bt
+            return base_cache["t"]
+
+    legs["load"] = {"verdict": "load_skipped", "why": skip} if skip else wait_for_load()
     review_out = {}
 
     def do_review():
@@ -641,12 +1121,35 @@ def gate(a):
             review_out["r"] = {"verdict": "review_unmeasured", "errors": [str(e)], "open": [], "blocking": []}
     th = threading.Thread(target=do_review)
     th.start()
+    # The e2e and checks legs run beside the Rust leg (owner, 2026-12-12:
+    # "speed up the cicd"): one after the other they added the e2e leg's
+    # median 185 s to every land that had both. Each leg's own secs stays in
+    # its receipt, and the gate's wall time is logged as legs_wall_s.
+    side = {}
+
+    def do_side():
+        try:
+            side["e2e"] = {"verdict": "e2e_skipped", "why": a.no_e2e} if a.no_e2e else e2e_leg(repo, tree, main, base_tree)
+            added = {f for f in git(repo, "diff", "--name-only", "--diff-filter=AR", base, head).splitlines() if f}
+            side["checks"] = {"verdict": "checks_skipped", "why": skip} if skip else checks_leg(tree, files, added, base_tree)
+        except Exception as e:  # a leg is never the gate's crash
+            side.setdefault("e2e", {"verdict": "e2e_unmeasured", "detail": str(e)})
+            side.setdefault("checks", {"verdict": "checks_unmeasured", "detail": str(e)})
+    t_legs = time.time()
+    ts = threading.Thread(target=do_side)
+    ts.start()
     legs["rust"] = {"verdict": "rust_skipped", "why": a.no_rust} if a.no_rust else rust_leg(repo, tree, files, base_tree)
-    legs["e2e"] = {"verdict": "e2e_skipped", "why": a.no_e2e} if a.no_e2e else e2e_leg(repo, tree, main, base_tree)
+    ts.join()
+    legs["e2e"] = side.get("e2e") or {"verdict": "e2e_unmeasured"}
+    legs["checks"] = side.get("checks") or {"verdict": "checks_unmeasured"}
     th.join()
+    log("verdict=land_gate_legs_wall legs_wall_s=%d rust_s=%s e2e_s=%s review_s=%s" % (
+        time.time() - t_legs, legs["rust"].get("secs", "-"), legs["e2e"].get("secs", "-"),
+        (review_out.get("r") or {}).get("secs", "-")))
     legs["review"] = review_out.get("r") or {"verdict": "review_unmeasured"}
     blocking = {"owner_pending", "owner_unmeasured", "revert_missing", "rust_fail", "rust_unmeasured",
-                "e2e_fail", "e2e_unmeasured", "review_blocking", "review_unmeasured"}
+                "e2e_fail", "e2e_unmeasured", "checks_fail", "checks_unmeasured",
+                "review_blocking", "review_unmeasured"}
     bad = [k for k, v in legs.items() if v.get("verdict") in blocking]
     rec = {"patch_id": whole, "commit_patch_ids": sorted(set(cpids.values())), "head": head, "base": base,
            "main": main, "composed": composed, "files": files, "tier": tier, "lane": lane(),
@@ -694,8 +1197,24 @@ def render(legs):
             out.append("  flaky     " + n + " (passed on rerun, does not block)")
         for n in v.get("inherited", []):
             out.append("  inherited " + n + " (also fails on origin/main, does not block)")
+        if v.get("rerun_unmeasured"):
+            out.append("  unclassified: the rerun on this change did not measure, so no failure could be judged flaky: "
+                       + v["rerun_unmeasured"][-300:])
+        if v.get("base_unmeasured"):
+            out.append("  unclassified: the run on origin/main did not measure, so no failure could be judged inherited: "
+                       + v["base_unmeasured"][-300:])
         if v.get("detail") and v["verdict"].endswith("unmeasured"):
             out.append("  " + str(v["detail"])[-1500:])
+    ck = legs.get("checks") or {}
+    if ck:
+        out.append("checks: %s %s" % (ck["verdict"], " ".join("%s=%s" % (x["name"], "pass" if x["pass"] else "FAIL")
+                                                          for x in ck.get("ran", []))))
+        for n in ck.get("failing", []):
+            out.append("  FAIL      %s\n%s" % (n, "\n".join("    " + l for l in str(ck["details"].get(n, "")).splitlines()[-12:])))
+        for n in ck.get("inherited", []):
+            out.append("  inherited %s (also fails on origin/main, does not block)" % n)
+        if ck.get("why_unmeasured"):
+            out.append("  unmeasured: " + ck["why_unmeasured"])
     rv = legs["review"]
     if "round" in rv:
         out.append(land_review.render(rv))

@@ -42,8 +42,9 @@ name: Deploy to cloud.amux.io
 # unreviewed, un-CI'd commit could deploy, and a hand-deployed gateway fix was at
 # risk of silent revert by the next unrelated push. This trigger fires only after
 # CI is GREEN on main, on the exact commit CI passed (`head_sha`, pinned in every
-# checkout + the image tag below), never on a PR (`branches: [main]`), never on a
-# red run (the guard job's `if`). "A deploy nobody chose" is now "a deploy CI
+# checkout + the image tag below), never on a PR and never on a red run (both
+# enforced by the guard job's `if`; `branches: [main]` alone does not keep a
+# fork PR out, because a fork PR opened from the fork's own `main` passes it). "A deploy nobody chose" is now "a deploy CI
 # chose", which is the gate the old shape lacked.
 #
 # Caveat, stated so it is not a surprise: a commit that does NOT trigger `rust`
@@ -64,8 +65,9 @@ on:
         type: choice
         options: ['no', 'yes']
   # Auto-deploy after CI passes on main. Fires on EVERY completion of `rust`
-  # (including failures and PR runs); the guard job's `if` keeps only
-  # success-on-main, and `branches` pre-filters PR branches out.
+  # (including failures and PR runs); the guard job's `if` keeps only a
+  # successful push run of this repository's main. `branches` only
+  # pre-filters: a fork PR from the fork's own `main` passes it.
   workflow_run:
     workflows: ['rust']
     types: [completed]
@@ -100,9 +102,19 @@ jobs:
     # this one `if` is the auto-deploy gate: run on a manual dispatch, or on a
     # `rust` CI run that SUCCEEDED. A failed or PR CI run leaves this skipped,
     # which skips build+deploy too (a skipped need does not satisfy `needs`).
+    # ONLY A PUSH TO THIS REPO'S main (security report, agentsink, 12-10):
+    # `branches: [main]` above filters on the head branch NAME, so a fork pull
+    # request whose head branch is called main, once its `rust` run succeeded,
+    # passed this gate, and build/deploy then checked out its head_sha: outsider
+    # code pushed to ghcr.io/mixpeek/amux and deployed to the gateway. The run
+    # must be a push, from this repository, on main.
     if: >-
       github.event_name == 'workflow_dispatch' ||
-      (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success')
+      (github.event_name == 'workflow_run' &&
+       github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.event == 'push' &&
+       github.event.workflow_run.head_repository.full_name == github.repository &&
+       github.event.workflow_run.head_branch == 'main')
     runs-on: ubuntu-latest
     steps:
       # Pin to the exact commit CI passed, not branch-latest: on a workflow_run
@@ -195,10 +207,10 @@ jobs:
         with:
           ref: ${{ github.event.workflow_run.head_sha || github.sha }}
 
-      - uses: docker/setup-buildx-action@v3
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
 
       - name: Log in to ghcr.io
-        uses: docker/login-action@v3
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -206,7 +218,7 @@ jobs:
 
       - name: Build and push
         id: push
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
         with:
           # Context is the REPO ROOT: the Dockerfile builds the cargo workspace
           # (Cargo.toml, Cargo.lock, crates/) and copies in the `amux` bash CLI.

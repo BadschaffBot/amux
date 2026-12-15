@@ -232,7 +232,7 @@ extension AppDelegate {
     /// so tabs behind others load one at a time instead of all at launch. A
     /// fallback timer keeps the queue moving if a page never finishes.
     func loadNextDeferred(after c: DashboardWindowController?) {
-        guard let next = controllers.first(where: { $0.deferredURL != nil }) else { return }
+        guard let next = controllers.first(where: { $0.deferredURL != nil && !$0.discarded }) else { return }
         deferredTimer?.invalidate()
         deferredTimer = Timer.scheduledTimer(withTimeInterval: envSeconds("AMUX_DESKTOP_DEFER_STEP_S", 4), repeats: false) { [weak self] _ in
             self?.loadNextDeferred(after: nil)
@@ -275,7 +275,9 @@ extension AppDelegate {
                 c = openWindow(url: nil, frame: frame, activate: false, load: false)
                 c.deferredURL = u
                 c.lastServerURL = u
-                if let t = s.title, !t.isEmpty { c.pageLabel = t; c.updateTitle() }
+                // Saved unnamed, it takes the name this page had last (TabNames).
+                if let t = s.title, !t.isEmpty { c.pageLabel = t }
+                c.updateTitle()
             } else {
                 c = openWindow(url: URL(string: s.url), frame: frame, activate: false)
                 if let t = s.title, !t.isEmpty { c.pageLabel = t; c.updateTitle() }
@@ -333,7 +335,7 @@ extension AppDelegate {
         if let front = placed.reversed().first(where: { $0.0.window?.isOnActiveSpace == true && $0.1.minimized != true && $0.1.selected != false })?.0 {
             front.window?.makeKeyAndOrderFront(nil)
         }
-        if controllers.contains(where: { $0.deferredURL != nil }) {
+        if controllers.contains(where: { $0.deferredURL != nil && !$0.discarded }) {
             // The queue also starts on its own if no shown page ever finishes.
             DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
                 if self?.deferredTimer == nil { self?.loadNextDeferred(after: nil) }
@@ -1073,8 +1075,23 @@ extension AppDelegate {
         case "/pointer": Pointer.testOverride = (NSPoint(x: num("x"), y: num("y")), q.contains { $0.name == "down" && $0.value == "1" })
         case "/pointer-clear": Pointer.testOverride = nil
         case "/recorder": recorderTestHook(q)
+        case "/screenrec": screenRecTestHook(q)
         // 🌐 pressed (?down=1) or let go (?down=0), as the keyboard does it;
         // ?tap=N taps it N times at once (two hook calls are too far apart).
+        // Pretend microphones come and go: ?add=Name, ?remove=Name, ?default=Name.
+        case "/mics":
+            let w = MicWatch.shared
+            for it in q {
+                guard let v = it.value else { continue }
+                switch it.name {
+                case "add": if !w.testExtra.contains(v) { w.testExtra.append(v) }
+                case "remove": w.testExtra.removeAll { $0 == v }
+                case "default": w.testDefault = v
+                default: break
+                }
+            }
+            w.changed()
+        case "/dictbar": GlobalDictation.shared.test(q.first { $0.name == "op" }?.value ?? "", q)
         case "/globe":
             if let n = Int(q.first { $0.name == "tap" }?.value ?? "") {
                 for _ in 0..<n { globeChanged(down: true); globeChanged(down: false) }
@@ -1203,14 +1220,25 @@ extension AppDelegate {
         // Through Window > Arrange > Snap to Grid While Dragging, as a person turns it off.
         case "/snap": if snapEnabled != (q.first { $0.name == "on" }?.value != "0") { toggleSnap(nil) }
         // Click a button in Settings by id, as a person does (desktop/test/update-e2e.py).
+        // One Settings action, as Settings > This Mac sends it (?action=toggle&name=menuBar&value=0).
+        case "/settings-action":
+            var m: [String: Any] = ["action": q.first { $0.name == "action" }?.value ?? "", "name": q.first { $0.name == "name" }?.value ?? ""]
+            if let v = q.first(where: { $0.name == "value" })?.value { m["value"] = v == "1" ? true : v == "0" ? false : v as Any }
+            settingsAction(m)
+        // in=page clicks it in the dashboard's Settings > This Mac instead.
         case "/settings-click":
-            showSettings(nil)
             let id = q.first { $0.name == "id" }?.value ?? ""
             // JSON-quoted for JavaScript (jsString also escapes for HTML attributes).
             let lit = String(data: (try? JSONSerialization.data(withJSONObject: [id])) ?? Data("[\"\"]".utf8), encoding: .utf8)?.dropFirst().dropLast() ?? "\"\""
+            let click = "(function(){const b=document.getElementById(\(lit));if(!b)return 'missing';if(b.disabled)return 'disabled';b.click();return 'clicked'})()"
+            // in=page: the server's Settings in the window; otherwise the app's own page.
+            let inPage = q.first(where: { $0.name == "in" })?.value == "page"
+            if settings == nil { settings = SettingsWindowController(app: self) }
+            settings?.builtIn = !inPage
+            showNativeSettings(nil)
             settings?.afterLoad.append { [weak self] in
-                self?.settings?.webView.evaluateJavaScript("(function(){const b=document.getElementById(\(lit));if(!b)return 'missing';if(b.disabled)return 'disabled';b.click();return 'clicked'})()") { r, e in
-                    dlog("verdict=test_settings_click id=\(id) result=\(r ?? "-") error=\(e.map { "\($0)" } ?? "-")")
+                self?.settings?.webView.evaluateJavaScript(click) { r, e in
+                    dlog("verdict=test_settings_click\(inPage ? " in=page" : "") id=\(id) result=\(r ?? "-") error=\(e.map { "\($0)" } ?? "-")")
                 }
             }
         // Name a tab, as Rename Tab does (empty clears it).
@@ -1240,6 +1268,48 @@ extension AppDelegate {
                 c.webView.evaluateJavaScript(code) { _, err in if let err = err { dlog("verdict=test_js_failed error=\(err.localizedDescription)") } }
             }
         // Choose a menu item by title (?title=Copy), as a click on it does.
+        // The amux menu bar item: ?title= chooses one of its items; ?needs=N
+        // stands in N waiting workers (test-w1…) for the needs-you section.
+        // Quick Ask: ?show=1 opens it; ?text=&worker= fill it; ?selection= stands
+        // in for selected text; ?window_self=1 attaches this copy's own window;
+        // ?attach_window=1 / ?attach_selection=1 tick the boxes; ?send=1 sends.
+        case "/quickask":
+            let qa = QuickAsk.shared
+            let val = { (k: String) in q.first { $0.name == k }?.value }
+            if val("show") == "1" { qa.show() }
+            if val("window_self") == "1" { qa.testWindowPID = getpid() }
+            if let t = val("text") { qa.field.stringValue = t }
+            if let s = val("selection") { qa.testSelection(s) }
+            if let w = val("worker") {
+                if qa.workers.itemTitles.contains(w) { qa.workers.selectItem(withTitle: w) } else { qa.workers.addItem(withTitle: w); qa.workers.selectItem(withTitle: w) }
+            }
+            if val("attach_window") == "1" { qa.attachWindow.state = .on }
+            if val("attach_selection") == "1" { qa.attachSelection.state = .on }
+            if val("send") == "1" { qa.send(nil) }
+        case "/status-menu":
+            if let n = Int(q.first { $0.name == "needs" }?.value ?? "") {
+                let items = (0..<n).map { ["worker": "test-w\($0 + 1)", "key": "k\($0)", "question": "Approve step \($0 + 1)?"] }
+                lastNeedsCount = n; lastNeedsItems = items
+                // Hold the fake list against the real 30 s poll for a minute
+                // (the poll replaced it mid-test with the live 243).
+                testMenuPinnedUntil = Date().addingTimeInterval(60)
+                menuBar?.setNeeds(count: n, items: items)
+            }
+            // calendar=N: N amux events (no link), the first in 30 minutes, then
+            // every 3 hours; calendar=0 empties it.
+            if let n = Int(q.first { $0.name == "calendar" }?.value ?? "") {
+                let now = Int(Date().timeIntervalSince1970)
+                let evs: [[String: Any]] = (0..<n).map { i in
+                    let st = now + 1800 + i * 3 * 3600
+                    return ["title": "Test meeting \(i + 1)", "start_ts": st, "end_ts": st + 1800, "all_day": false,
+                            "now": false, "link": "", "source": "amux", "calendar": "amux", "location": ""]
+                }
+                testMenuPinnedUntil = Date().addingTimeInterval(60)
+                menuBar?.setCalendar(["events": evs])
+            }
+            if let t = q.first(where: { $0.name == "title" })?.value {
+                dlog("verdict=test_status_menu_chosen title=\(t) found=\(menuBar?.choose(t) == true ? 1 : 0)")
+            }
         case "/menu":
             let title = q.first { $0.name == "title" }?.value ?? ""
             func pick(_ m: NSMenu) -> Bool {
@@ -1287,9 +1357,11 @@ extension AppDelegate {
             let i = Int(q.first { $0.name == "i" }?.value ?? "") ?? 0
             let host = controllers.first { $0.grid != nil && isShown($0) } ?? controllers.first { isShown($0) }
             let target = host?.grid.flatMap { g in i >= 0 && i < g.tree.leaves.count ? g.members[g.tree.leaves[i]] : nil } ?? host
-            if let code = q.first(where: { $0.name == "code" })?.value, let c = target,
+            // in=settings: the Settings window's page instead of a pane.
+            let web = q.first(where: { $0.name == "in" })?.value == "settings" ? settings?.webView : target?.webView
+            if let code = q.first(where: { $0.name == "code" })?.value, let w = web,
                let path = ProcessInfo.processInfo.environment["AMUX_DESKTOP_TEST_STATE"] {
-                c.webView.callAsyncJavaScript(code, arguments: [:], in: nil, in: .page) { r in
+                w.callAsyncJavaScript(code, arguments: [:], in: nil, in: .page) { r in
                     let out: String
                     switch r { case .success(let v): out = "\(v)"; case .failure(let e): out = "error: " + e.localizedDescription }
                     try? out.data(using: .utf8)?.write(to: URL(fileURLWithPath: path + ".js"), options: .atomic)
@@ -1304,20 +1376,43 @@ extension AppDelegate {
             case "all": toggleZoomAllWindows(nil)
             default: break
             }
+        // One tab's own zoom (?view=board&level=80), as its page's controls set
+        // it, without telling the app: tabs at different levels for a test.
+        case "/zoom-set":
+            let want = "#" + (q.first { $0.name == "view" }?.value ?? "")
+            let lv = Int(q.first { $0.name == "level" }?.value ?? "") ?? 100
+            for c in allPages where c.viewHash == want {
+                c.webView.evaluateJavaScript("typeof _applyZoom === 'function' ? (_zoomLevel = \(lv), _applyZoom(), 1) : 0")
+            }
         // Every page's zoom, in allPages order, to <state file>.zoom:
-        // {"all": on, "levels": [dashboard level, or pageZoom percent as a negative]}.
+        // {"all": on, "levels": [dashboard level, or pageZoom percent as a negative],
+        //  "windows": [the window each page is in, by its tab group's lowest window number],
+        //  "views": [each page's #view], "settings": the Settings window's level, 0 when closed}.
         case "/zoom-levels":
             guard let path = ProcessInfo.processInfo.environment["AMUX_DESKTOP_TEST_STATE"] else { break }
             let pages = allPages
-            var levels = [Int](repeating: 0, count: pages.count), left = pages.count
+            let windows = pages.map { c -> Int in
+                let w = c.paneHost?.window ?? c.webView.window ?? c.window
+                return (w?.tabbedWindows ?? w.map { [$0] } ?? []).map { $0.windowNumber }.min() ?? 0
+            }
+            let views = pages.map { $0.viewHash }
+            var settingsLevel = 0
+            var levels = [Int](repeating: 0, count: pages.count), left = pages.count + 1
+            func write() {
+                left -= 1
+                if left == 0, let data = try? JSONSerialization.data(withJSONObject: ["all": zoomAllWindows, "levels": levels, "windows": windows,
+                                                                                       "views": views, "settings": settingsLevel]) {
+                    try? data.write(to: URL(fileURLWithPath: path + ".zoom"), options: .atomic)
+                }
+            }
+            if let sw = settings?.webView, settings?.window?.isVisible == true {
+                sw.evaluateJavaScript("typeof _zoomLevel === 'number' ? _zoomLevel : 0") { r, _ in settingsLevel = (r as? NSNumber)?.intValue ?? 0; write() }
+            } else { write() }
             for (i, c) in pages.enumerated() {
-                c.webView.evaluateJavaScript("typeof _zoomLevel === 'number' ? _zoomLevel : 0") { [weak self] r, _ in
+                c.webView.evaluateJavaScript("typeof _zoomLevel === 'number' ? _zoomLevel : 0") { r, _ in
                     let n = (r as? NSNumber)?.intValue ?? 0
                     levels[i] = n > 0 ? n : -Int((c.webView.pageZoom * 100).rounded())
-                    left -= 1
-                    if left == 0, let data = try? JSONSerialization.data(withJSONObject: ["all": self?.zoomAllWindows ?? false, "levels": levels]) {
-                        try? data.write(to: URL(fileURLWithPath: path + ".zoom"), options: .atomic)
-                    }
+                    write()
                 }
             }
         // A click on the Split button of the focused pane (or the only page).
@@ -1345,7 +1440,9 @@ extension AppDelegate {
                                         "view": c.viewHash, "selected": (w.tabGroup?.selectedWindow ?? w) === w, "tooltip": w.tab.toolTip ?? "",
                                         "connection": w.tab.accessoryView?.toolTip ?? "",
                                         "server": c.serverOrigin?.absoluteString ?? "", "saved": c.savedURL() ?? "",
-                                        "subtitle": w.subtitle]
+                                        "subtitle": w.subtitle,
+                                        // The same window as the window server reports it (AgentWatch's outline source).
+                                        "cg_frame": NSStringFromRect(AgentWatch.shared.windowFrame(pid: Int(getpid()), windowID: w.windowNumber) ?? .zero)]
                 if let g = c.grid {
                     d["grid"] = g.readingOrder
                     d["panes"] = g.tree.leaves.compactMap { g.members[$0]?.pageTitle }
@@ -1390,10 +1487,22 @@ extension AppDelegate {
                                      "visible_frame": NSStringFromRect(arrangeTarget?.screen?.visibleFrame ?? NSScreen.main?.visibleFrame ?? .zero),
                                      "screen_frame": NSStringFromRect(arrangeTarget?.screen?.frame ?? NSScreen.main?.frame ?? .zero),
                                      "windows": ws,
+                                     "status_menu": menuBar?.snapshot() ?? NSNull(),
+                                     "agent_view": AgentWatch.shared.state,
+                                     "quick_ask": QuickAsk.made ? QuickAsk.shared.state : ["visible": false, "workers": [String](), "last_sent": [String: Any]()],
+                                     "permissions": MacPermissions.all(),
+                                     "settings_permission_rows": settingsHTML(self).components(separatedBy: "data-permission=").count - 1,
+                                     "mac_settings": macSettingsState(),
+                                     "settings_window": settings.map { s -> [String: Any] in
+                                         ["visible": s.window?.isVisible ?? false, "key": s.window?.isKeyWindow ?? false, "number": s.window?.windowNumber ?? 0, "title": s.window?.title ?? "",
+                                          "url": s.webView.url?.absoluteString ?? "", "server": s.server?.absoluteString ?? ""]
+                                     } ?? NSNull(),
                                      // Every page, shown or not: its web process and what it costs.
                                      "pages": controllers.map { c -> [String: Any] in
                                          let pid = webPID(c)
                                          return ["view": c.viewHash, "shown": isShown(c), "pid": pid ?? 0,
+                                                 "url": c.webView.url?.absoluteString ?? "", "saved": c.savedURL() ?? "", "discarded": c.discarded,
+                                                 "title": c.window?.title ?? "", "waiting": c.deferredURL != nil,
                                                  "mb": pid.flatMap { footprintMB($0) } ?? -1, "cpu_s": pid.flatMap { cpuSeconds($0) } ?? -1]
                                      },
                                      "app_mb": footprintMB(getpid()) ?? -1, "app_cpu_s": cpuSeconds(getpid()) ?? -1,

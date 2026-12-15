@@ -622,7 +622,7 @@ pub const WIP_CAP_KEY: &str = "AMUX_MAX_DOING_PER_SESSION";
 /// `doing` card was its own hour-long background job while todo cards waited
 /// (MSG-99658: "skipped wip-cap holding 1/1 in doing: TP-140").
 pub(crate) fn wip_cap_for(session: &str) -> i64 {
-    wip_cap_in(&crate::api::session_verbs::home(), session, std::env::var(WIP_CAP_KEY).ok().as_deref())
+    wip_cap_in(&crate::api::session_verbs::home(), session, crate::environment::process(WIP_CAP_KEY).as_deref())
 }
 
 pub(crate) fn wip_cap_in(home: &std::path::Path, session: &str, process_value: Option<&str>) -> i64 {
@@ -1019,7 +1019,7 @@ impl Fleet for LiveFleet {
         done_wip_cap_in(
             &crate::api::session_verbs::home(),
             lane,
-            std::env::var(DISPATCH_DONE_WIP_KEY).ok().as_deref(),
+            crate::environment::process(DISPATCH_DONE_WIP_KEY).as_deref(),
         )
     }
     fn turn_ended(&self, lane: &str) -> bool {
@@ -1782,7 +1782,7 @@ fn dispatchable_where() -> String {
          AND NOT EXISTS (SELECT 1 FROM issue_tags t WHERE t.issue_id=i.id \
                          AND lower(t.tag) LIKE 'needs:you%') \
          AND i.updated >= ?2 \
-         AND NOT EXISTS ({delivered}) \
+         AND i.id NOT IN ({delivered}) \
          AND i.id NOT IN ({claimed})",
         delivered = DELIVERED_MESSAGE_CARD_SQL,
         claimed = claimed_since_sql(3)
@@ -1798,12 +1798,24 @@ fn dispatchable_where() -> String {
 ///
 /// No force-adherence lookup is needed: under force-adherence the message is
 /// recorded `delivery='board'` and withheld, so this never matches and the
-/// card stays the delivery. Correlated on `i`, the dispatchable alias.
-const DELIVERED_MESSAGE_CARD_SQL: &str = "SELECT 1 FROM cmd_history h \
-     WHERE h.session=i.session AND h.card_id IS NOT NULL \
+/// card stays the delivery.
+///
+/// ONE SET PER QUERY, NOT ONE SCAN PER CARD (profile 2026-12-07, desktop). The
+/// correlated `NOT EXISTS` form re-read every cmd_history row of the lane
+/// (2,517 for mvs-infra, 49 of them carrying a card) and parsed their JSON
+/// once per todo card: 0.6 s warm and up to 3.5 s cold per count, and
+/// `eligible_todo_count` was the server's third-busiest active frame. This
+/// selects the lane's delivered card ids once (`?1` is the lane, as in
+/// `dispatchable_where`); same answers on the live board, 0.17-0.39 s. NULLs
+/// are excluded because one NULL in a `NOT IN` set hides every card.
+const DELIVERED_MESSAGE_CARD_SQL: &str = "SELECT h.card_id FROM cmd_history h \
+     WHERE h.session=?1 AND h.card_id IS NOT NULL \
        AND h.delivery IN ('direct','queued') AND h.delivered_at IS NOT NULL \
-       AND (h.card_id=i.id OR EXISTS (SELECT 1 FROM json_each(\
-            COALESCE(json_extract(h.intake_result,'$.task_ids'),'[]')) j WHERE j.value=i.id))";
+     UNION ALL SELECT j.value FROM cmd_history h, \
+       json_each(COALESCE(json_extract(h.intake_result,'$.task_ids'),'[]')) j \
+     WHERE h.session=?1 AND h.card_id IS NOT NULL \
+       AND h.delivery IN ('direct','queued') AND h.delivered_at IS NOT NULL \
+       AND j.value IS NOT NULL";
 
 /// py:14403 — the count over EXACTLY the rows pickup selects from, via
 /// [`DISPATCHABLE_WHERE`]. Per-card refusals (junk shells, structured deps) still
@@ -2364,7 +2376,7 @@ pub(crate) fn blocker_recovery_lane_interval_in(home: &std::path::Path, session:
 }
 
 fn blocker_recovery_lane_interval(session: &str) -> f64 {
-    let process_value = std::env::var(BLOCKER_RECOVERY_LANE_INTERVAL_KEY).ok();
+    let process_value = crate::environment::process(BLOCKER_RECOVERY_LANE_INTERVAL_KEY);
     blocker_recovery_lane_interval_in(&crate::api::session_verbs::home(), session, process_value.as_deref())
 }
 
@@ -2396,7 +2408,7 @@ pub(crate) fn blocker_recovery_lane_hold(conn: &Connection, lane: &str, interval
 }
 
 pub fn dispatch_backlog_when_idle(session: &str) -> bool {
-    let process_value = std::env::var(DISPATCH_BACKLOG_KEY).ok();
+    let process_value = crate::environment::process(DISPATCH_BACKLOG_KEY);
     dispatch_backlog_when_idle_in(
         &crate::api::session_verbs::home(),
         session,
@@ -2487,6 +2499,24 @@ fn drainable_backlog_rows(
             TriggerPark::None => {}
         }
         eligible.push(row);
+    }
+    // AF-1653: the drain hands out cards in the order the todo pickup would,
+    // so a severity tag, a pin or a card others wait on outranks age here too.
+    // It took them oldest-first: mixpeek-frustrations closed 13 S1 and 144 S3
+    // cards in the week to 12-07 with 63 S1/S2 cards waiting in its backlog.
+    if pickup_scoring_enabled() {
+        let mut scored: Vec<(i64, bs::IssueRow)> = eligible
+            .into_iter()
+            .map(|r| (pickup_score(&r, now, count_dependents(conn, &r.id), 0), r))
+            .collect();
+        scored.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.created.cmp(&b.1.created)).then(a.1.id.cmp(&b.1.id)));
+        if let Some((top, first)) = scored.first() {
+            if row_severity(first) > 0 {
+                tracing::info!(target: "amux::board_drive", card = %first.id, session, score = top, measured = true,
+                    n_considered = scored.len(), verdict = "backlog_drain_severity_first", "the backlog drain offers a severity-tagged card first");
+            }
+        }
+        return Ok(scored.into_iter().map(|(_, r)| r).collect());
     }
     Ok(eligible)
 }
@@ -3273,7 +3303,22 @@ fn epic_completion_candidates_at(
                     .map(|rows| rows.flatten().collect::<Vec<_>>())
                 })
                 .unwrap_or_default();
-            let root = bs::get_issue(conn, &epic).ok().flatten()?;
+            let mut root = bs::get_issue(conn, &epic).ok().flatten()?;
+            // An archived required outcome is retired the same way an archived
+            // `epic` child is (the query above already skips those): it can
+            // never finish, so it does not hold the root open (AF-1686).
+            let retired: Vec<String> = root
+                .depends_on
+                .iter()
+                .filter(|id| bs::get_issue(conn, id).ok().flatten().is_some_and(|c| c.archived != 0))
+                .cloned()
+                .collect();
+            if !retired.is_empty() {
+                tracing::debug!(epic = %root.id, retired = %retired.join(","), measured = true,
+                    n_considered = root.depends_on.len(), verdict = "archived_outcome_released",
+                    "epic completion skips archived required outcomes");
+                root.depends_on.retain(|id| !retired.contains(id));
+            }
             for id in &root.depends_on {
                 if !children.iter().any(|(child,_)|child==id) {
                     let status=bs::get_issue(conn,id).ok().flatten().map(|c|c.status).unwrap_or_else(||"missing".into());
@@ -3456,6 +3501,26 @@ mod epic_completion_unit_tests {
         conn.execute("UPDATE issues SET status='todo' WHERE id='C'", [])
             .unwrap();
         assert_eq!(epic_completion_candidates_at(&conn, home.path()).len(), 1);
+    }
+
+    /// AF-1686: a required outcome archived as obsolete does not hold the
+    /// root open, the way an archived `epic` child already does not.
+    #[test]
+    fn an_archived_required_outcome_does_not_hold_epic_completion() {
+        let home = tempfile::tempdir().unwrap();
+        let conn = crate::db::migrate::test_memdb();
+        conn.execute_batch(
+            "INSERT INTO issues(id,title,status,type,epic,depends_on,created,updated,owner_type) VALUES
+            ('E','brief','doing','epic',NULL,'[\"A\",\"X\"]',1,1,'agent'),
+            ('A','named task','verified','code','E','[]',1,1,'agent'),
+            ('X','invented task','backlog','code',NULL,'[]',1,1,'agent');",
+        )
+        .unwrap();
+        assert!(epic_completion_candidates_at(&conn, home.path()).is_empty());
+        conn.execute("UPDATE issues SET archived=1 WHERE id='X'", []).unwrap();
+        let candidates = epic_completion_candidates_at(&conn, home.path());
+        assert_eq!(candidates.len(), 1, "{candidates:?}");
+        assert_eq!(candidates[0].1, vec![("A".to_string(), "verified".to_string())]);
     }
 
     #[test]
@@ -3677,7 +3742,7 @@ fn card_needsyou_asked_at(conn: &Connection, card: &str) -> Option<f64> {
 /// engaged reviewer. Engagement is decidable from an id-reference plus a
 /// timestamp; approval is not decidable from prose.
 ///
-/// UNITS: `cmd_history.ts` and `interaction_log.ts` are both MILLISECONDS. They
+/// UNITS: `cmd_history.ts` and `_amux_ledger.ts` are both MILLISECONDS. They
 /// cancel when compared to each other, which is the only comparison the caller
 /// makes. Never compare either to wall-clock seconds unscaled.
 fn reviewer_msg_engagement(conn: &Connection, card_id: &str, reviewer: &str) -> i64 {
@@ -3723,64 +3788,59 @@ fn reviewer_msg_engagement(conn: &Connection, card_id: &str, reviewer: &str) -> 
 /// fires on every commit into whatever card the author holds, and a naive
 /// "who wrote last" test reads ~75 of those as the author replying.
 fn reviewer_has_responded(conn: &Connection, card: &str, reviewer: &str) -> Option<&'static str> {
-    const DELIB: &str = "('patch','status_update','gate_force')";
-    let rev_ts: i64 = conn
-        .query_row(
-            &format!(
-                "SELECT ts FROM interaction_log WHERE kind='board' AND target=?1 AND actor=?2 \
-                 AND action IN {DELIB} ORDER BY ts DESC LIMIT 1"
-            ),
-            rusqlite::params![card, reviewer],
-            |r| r.get(0),
+    // The deliberate board writes are the commands that edit the card or post
+    // a status update on it, as the ledger records them (`interactions::
+    // middleware` writes one `interaction` row per finished command, resource
+    // `board:<id>`, action `<METHOD> <path>`). A refused or failed write is
+    // not a review action. Commit attach is a different route, so it is out.
+    // The ledger's `ts` is MILLISECONDS, like `cmd_history.ts`.
+    let patch = format!("PATCH /api/board/{card}");
+    let status = format!("POST /api/board/{card}/status-update");
+    let worker = format!("worker:{reviewer}");
+    let newest = |mine: bool| -> i64 {
+        let who = "(actor = ?4 OR actor = ?5 OR COALESCE(claimed, '') = ?4)";
+        let sql = format!(
+            "SELECT MAX(ts) FROM _amux_ledger WHERE kind='interaction' AND resource = ?1 \
+             AND action IN (?2, ?3) AND decision = 'allowed' AND {}{who}",
+            if mine { "" } else { "NOT " }
+        );
+        conn.query_row(
+            &sql,
+            rusqlite::params![format!("board:{card}"), patch, status, worker, reviewer],
+            |r| r.get::<_, Option<i64>>(0),
         )
-        .optional()
         .ok()
         .flatten()
-        .unwrap_or(0);
-    let other_ts: i64 = conn
-        .query_row(
-            &format!(
-                "SELECT ts FROM interaction_log WHERE kind='board' AND target=?1 AND actor<>?2 \
-                 AND action IN {DELIB} ORDER BY ts DESC LIMIT 1"
-            ),
-            rusqlite::params![card, reviewer],
-            |r| r.get(0),
-        )
-        .optional()
-        .ok()
-        .flatten()
-        .unwrap_or(0);
+        .unwrap_or(0)
+    };
+    let rev_ts = newest(true);
+    let other_ts = newest(false);
     // AF-154: REFUSE RATHER THAN GUESS WHEN THE BOARD SIDE IS BLIND.
     //
-    // This function is a COMPARISON — did the reviewer's last deliberate board
-    // action outrank everyone else's — and the message timestamp was only ever
-    // a tiebreaker within it. Nothing in the Rust server has written a
-    // kind='board' interaction_log row since 2026-08-09 (792ce1f, the Python
-    // deletion): the sole INSERT is in this module's own #[cfg(test)] block,
-    // and the live table's only surviving kind is 'scope'. Measured in the
-    // live DB: 1136 board rows, every one dated 08-09.
+    // This function is a COMPARISON: did the reviewer's last deliberate board
+    // action outrank everyone else's? The message timestamp is only a
+    // tiebreaker within it. Until 2026-11-26 it read `interaction_log`, which
+    // nothing had written for board writes since 2026-08-09 (792ce1f), so
+    // both sides were 0 on every card and the comparison collapsed into "has
+    // the reviewer ever named this card in a message". It reads the ledger
+    // now, which records every finished board command.
     //
-    // So on every card created since, rev_ts and other_ts are BOTH 0, the
-    // comparison collapses, and `best > other_ts && best > 0` degenerates into
-    // "has the reviewer ever named this card in a message" — which ANY message
-    // satisfies, including the one ANNOUNCING the card. That is what told a
-    // lane its reviewer had responded when the card's own log said otherwise.
-    //
-    // Both-zero is knowable, so say it instead of guessing. The failure this
-    // trades toward is one extra nudge to a reviewer who answered only by
-    // message; the failure it removes is a review gate waiting on nothing,
-    // which is the one that makes the gate meaningless. When board writes come
-    // back (or this reads the board's own log instead), the branch stops
-    // firing on its own.
+    // Both-zero still happens (a card nobody has edited through the API, or
+    // `AMUX_LEDGER=off`), and it is knowable, so say it instead of guessing.
+    // The failure this trades toward is one extra nudge to a reviewer who
+    // answered only by message; the failure it removes is a review gate
+    // waiting on nothing.
     if rev_ts == 0 && other_ts == 0 {
         static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
         if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
             tracing::warn!(
-                "[board-drive] interaction_log kind='board' is EMPTY for review cards — \
-                 reviewer-response detection is running blind and now declines to infer a \
-                 response from messages alone (AF-154). Nothing has written that channel \
-                 since the Python server was deleted; a message naming a card is not a \
-                 review action."
+                verdict = "reviewer_response_no_board_evidence",
+                card,
+                measured = true,
+                n_considered = 0,
+                "[board-drive] the ledger holds no allowed board write on this review card, \
+                 so reviewer-response detection declines to infer a response from messages \
+                 alone (AF-154). A message naming a card is not a review action."
             );
         }
         return None;
@@ -4257,12 +4317,38 @@ fn tag_severity(tags: &[String]) -> i64 {
     let mut boost = 0;
     for t in tags {
         match t.to_ascii_lowercase().as_str() {
-            "p0" | "sev0" | "sev1" | "critical" | "urgent" => boost = boost.max(5_000),
-            "p1" | "sev2" | "high" => boost = boost.max(1_000),
+            // `s1` and `sev:s1` are the forms the frustration lanes write
+            // (FRUSTRATION blocks carry "severity: S1"), AF-1653.
+            "p0" | "sev0" | "sev1" | "s1" | "sev:s1" | "critical" | "urgent" => boost = boost.max(5_000),
+            "p1" | "sev2" | "s2" | "sev:s2" | "high" => boost = boost.max(1_000),
             _ => {}
         }
     }
     boost
+}
+
+/// A card's severity boost: its tags, or a `severity: S1`/`S2` field line in
+/// the top of its description. The frustration lanes write severity there, not
+/// as a tag: on 12-08 mixpeek-frustrations had 46 backlog cards reading
+/// "severity: S2" and none tagged, so the AF-1653 drain order did not reach
+/// them.
+fn row_severity(row: &bs::IssueRow) -> i64 {
+    tag_severity(&row.tags).max(desc_severity(&row.desc))
+}
+
+fn desc_severity(desc: &str) -> i64 {
+    let head: String = desc.chars().take(800).collect();
+    for line in head.lines() {
+        let l = line.trim().trim_start_matches(['-', '*', ' ']).to_ascii_lowercase();
+        if let Some(v) = l.strip_prefix("severity:") {
+            return match v.split_whitespace().next().unwrap_or("") {
+                "s1" | "s0" | "p0" | "critical" => 5_000,
+                "s2" | "p1" | "high" => 1_000,
+                _ => 0,
+            };
+        }
+    }
+    0
 }
 
 /// How many non-terminal cards depend on this one: this card is on their
@@ -4295,7 +4381,7 @@ fn count_dependents(conn: &Connection, id: &str) -> i64 {
 fn pickup_score(row: &bs::IssueRow, now: f64, dependents: i64, drag: i64) -> i64 {
     let age_hours = (((now as i64) - row.created).max(0)) / 3600;
     let pin = if row.pinned != 0 { 10_000 } else { 0 };
-    pin + age_hours + type_weight(&row.item_type) + tag_severity(&row.tags) + dependents * 5 + drag
+    pin + age_hours + type_weight(&row.item_type) + row_severity(row) + dependents * 5 + drag
 }
 
 /// A lane's dispatchable cards, best first: the one order dispatch and the goal
@@ -4369,7 +4455,7 @@ fn ranked_candidates(conn: &Connection, session: &str, now: f64, fresh_cut: i64,
 /// card `select_pickup` would claim when it would claim one, refusal guards
 /// and all; for a lane at its WIP cap, only an owner-ranked card.
 pub fn top_card(conn: &Connection, session: &str, now: f64) -> Option<(String, String, bool)> {
-    let ranked_row = |id: &str| bs::get_issue(conn, id).ok().flatten().map(|r| (r.pinned != 0 || tag_severity(&r.tags) > 0, r));
+    let ranked_row = |id: &str| bs::get_issue(conn, id).ok().flatten().map(|r| (r.pinned != 0 || row_severity(&r) > 0, r));
     if let Pickup::Claim { card, .. } = select_pickup(conn, session, now) {
         let (ranked, row) = ranked_row(&card)?;
         return Some((card, row.title, ranked));
@@ -4702,6 +4788,7 @@ pub fn select_pickup_with(
     // lane forever — 81 clean todos sat behind refusable heads when measured.
     let mut shells: Vec<(String, String)> = Vec::new();
     let mut skipped: Vec<String> = Vec::new();
+    let mut admission_refused: Vec<&'static str> = Vec::new();
     for id in &ids {
         let Ok(Some(row)) = bs::get_issue(conn, id) else {
             continue;
@@ -4761,6 +4848,26 @@ pub fn select_pickup_with(
             ));
             continue;
         }
+        // CW-2983c: version-bound failure admission. Candidates here are todo
+        // cards, i.e. Execution; review and recovery routes never reach this
+        // loop and `admit` admits them regardless. A card that failed twice at
+        // this exact version is refused; a revised card starts a fresh count.
+        // An unreadable history fails closed (`admit` holds on it).
+        let receipts = crate::db::attempts::receipts_for_card(conn, id).unwrap_or_else(|_| {
+            vec![super::pickup_admission::Receipt {
+                run_id: None,
+                version: None,
+                outcome: "failed".into(),
+            }]
+        });
+        let version = crate::db::attempts::card_version(conn, id).unwrap_or_default();
+        if let super::pickup_admission::Admission::Refuse { reason } =
+            super::pickup_admission::admit(&receipts, &version, super::pickup_admission::Route::Execution)
+        {
+            skipped.push(format!("{id} refused by pickup admission ({reason})"));
+            admission_refused.push(reason);
+            continue;
+        }
         let prompt = pickup_prompt(conn, session, &row);
         return Pickup::Claim {
             card: id.clone(),
@@ -4801,6 +4908,14 @@ pub fn select_pickup_with(
     if let Some(pickup) = backlog_drain_pickup(conn, session, now, skipped.len(), continuation_gate)
     {
         return pickup;
+    }
+    if let Some(reason) = admission_refused.first().copied() {
+        if admission_refused.len() == skipped.len() {
+            return Pickup::None {
+                reason,
+                detail: skipped.join("; "),
+            };
+        }
     }
     Pickup::None {
         reason: "all-candidates-refused",
@@ -14369,6 +14484,89 @@ mod tests {
         }
     }
 
+    // CW-2983c: admission wiring.
+    fn admission_card(conn: &Connection) {
+        conn.execute(
+            "INSERT INTO issues (id,title,desc,status,session,created,updated,owner_type,type) \
+             VALUES ('ADM-1','t','SCOPE: real work','todo','lane',1000000,1000000,'agent','code')",
+            [],
+        )
+        .unwrap();
+    }
+
+    fn add_attempt(conn: &Connection, n: i64, version: Option<&str>, outcome: &str) {
+        conn.execute(
+            "INSERT INTO task_attempts (card,attempt,worker,generation,started_at,ended_at,outcome,card_version) \
+             VALUES ('ADM-1',?1,'lane',1,1,2,?2,?3)",
+            rusqlite::params![n, outcome, version],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn admission_one_failure_still_claims_two_same_version_failures_refuse() {
+        let conn = board_db();
+        admission_card(&conn);
+        let v = crate::db::attempts::card_version(&conn, "ADM-1").unwrap();
+        add_attempt(&conn, 1, Some(&v), "abandoned");
+        assert_eq!(claimed(&select_pickup_with(&conn, "lane", 1_000_000.0, false)), Some("ADM-1"));
+        add_attempt(&conn, 2, Some(&v), "failed");
+        match select_pickup_with(&conn, "lane", 1_000_000.0, false) {
+            Pickup::None { reason, .. } => assert_eq!(reason, "failed-twice-same-version"),
+            other => panic!("expected refusal, got {:?}", claimed(&other)),
+        }
+    }
+
+    #[test]
+    fn admission_revised_card_starts_a_fresh_count() {
+        let conn = board_db();
+        admission_card(&conn);
+        let v = crate::db::attempts::card_version(&conn, "ADM-1").unwrap();
+        add_attempt(&conn, 1, Some(&v), "failed");
+        add_attempt(&conn, 2, Some(&v), "failed");
+        conn.execute("UPDATE issues SET desc='SCOPE: revised' WHERE id='ADM-1'", []).unwrap();
+        assert_eq!(claimed(&select_pickup_with(&conn, "lane", 1_000_000.0, false)), Some("ADM-1"));
+    }
+
+    #[test]
+    fn admission_progress_note_keeps_receipts_valid() {
+        let conn = board_db();
+        admission_card(&conn);
+        let v = crate::db::attempts::card_version(&conn, "ADM-1").unwrap();
+        add_attempt(&conn, 1, Some(&v), "failed");
+        conn.execute("UPDATE issues SET desc=desc||char(10)||'progress note' WHERE id='ADM-1'", []).unwrap();
+        crate::db::attempts::preserve_card_version(&conn, "ADM-1", &v).unwrap();
+        assert_eq!(crate::db::attempts::card_version(&conn, "ADM-1").as_deref(), Some(v.as_str()));
+        add_attempt(&conn, 2, Some(&v), "failed");
+        match select_pickup_with(&conn, "lane", 1_000_000.0, false) {
+            Pickup::None { reason, .. } => assert_eq!(reason, "failed-twice-same-version"),
+            other => panic!("expected refusal, got {:?}", claimed(&other)),
+        }
+    }
+
+    #[test]
+    fn admission_ready_outcomes_do_not_count_and_unversioned_failures_hold() {
+        let conn = board_db();
+        admission_card(&conn);
+        let v = crate::db::attempts::card_version(&conn, "ADM-1").unwrap();
+        add_attempt(&conn, 1, Some(&v), "review");
+        add_attempt(&conn, 2, Some(&v), "done");
+        assert_eq!(claimed(&select_pickup_with(&conn, "lane", 1_000_000.0, false)), Some("ADM-1"));
+        add_attempt(&conn, 3, None, "abandoned");
+        assert!(matches!(select_pickup_with(&conn, "lane", 1_000_000.0, false), Pickup::None { reason: "failure-history-uncertain", .. }));
+    }
+
+    #[test]
+    fn admission_review_and_recovery_routes_bypass_the_gate() {
+        use crate::runtime_jobs::pickup_admission::{admit, Admission, Receipt, Route};
+        let v = "a".repeat(64);
+        let rs: Vec<Receipt> = (0..3)
+            .map(|i| Receipt { run_id: Some(format!("r{i}")), version: Some(v.clone()), outcome: "failed".into() })
+            .collect();
+        assert_eq!(admit(&rs, &v, Route::Review), Admission::Admit);
+        assert_eq!(admit(&rs, &v, Route::Recovery), Admission::Admit);
+    }
+
     // prose_dependency was removed (KISS simplification): cards with prose
     // references to other cards are now picked up normally. Structured
     // depends_on is the only dependency mechanism.
@@ -16566,6 +16764,45 @@ mod tests {
     /// of `is_capture_shell` end to end, which the predicate-level cells in
     /// `board_store` cannot: they compare the two, and agreeing wrongly is a
     /// state they both pass.
+    /// AF-1653: the backlog drain offers cards in pickup order, so a newer
+    /// card tagged S1 comes before an older untagged one. It took them
+    /// oldest-first, and mixpeek-frustrations closed 13 S1 and 144 S3 cards
+    /// in a week with 63 S1/S2 cards waiting.
+    #[test]
+    fn the_backlog_drain_offers_a_severity_tagged_card_before_an_older_untagged_one() {
+        let conn = board_db();
+        add_card(&conn, "OLD-S3", "lane", "backlog", "an old S3 defect", "severity: S3");
+        add_card(&conn, "NEW-S1", "lane", "backlog", "a new S1 defect", "severity: S1");
+        conn.execute("UPDATE issues SET created = created - 7200 WHERE id='OLD-S3'", []).expect("age");
+        tag(&conn, "NEW-S1", "s1", now_f64());
+        let dealt: Vec<String> = drainable_backlog_rows(&conn, "lane", now_f64())
+            .expect("drainable")
+            .into_iter()
+            .map(|r| r.id)
+            .collect();
+        assert_eq!(dealt, vec!["NEW-S1", "OLD-S3"], "severity before age");
+        assert_eq!(tag_severity(&["sev:S2".to_string()]), 1_000, "the sev:S2 form counts");
+    }
+
+    /// The frustration lanes write severity as a description field and tag
+    /// nothing (12-08: 46 mixpeek-frustrations backlog cards read
+    /// "severity: S2", none tagged). The field alone must order the drain.
+    #[test]
+    fn the_backlog_drain_reads_severity_from_the_description_field() {
+        let conn = board_db();
+        add_card(&conn, "OLD-S3", "lane", "backlog", "an old S3 defect", "FRUSTRATION\nseverity: S3\nsymptom: x");
+        add_card(&conn, "NEW-S2", "lane", "backlog", "a new S2 defect", "FRUSTRATION\nseverity: S2\nsymptom: y");
+        conn.execute("UPDATE issues SET created = created - 7200 WHERE id='OLD-S3'", []).expect("age");
+        let dealt: Vec<String> = drainable_backlog_rows(&conn, "lane", now_f64())
+            .expect("drainable")
+            .into_iter()
+            .map(|r| r.id)
+            .collect();
+        assert_eq!(dealt, vec!["NEW-S2", "OLD-S3"], "an untagged S2 by its description field, before an older S3");
+        assert_eq!(desc_severity("- severity: S1 (prod down)"), 5_000);
+        assert_eq!(desc_severity("the severity: S1 rule is discussed here"), 0, "only a field line counts");
+    }
+
     #[test]
     fn a_captured_delegation_is_dispatchable_and_captured_chatter_is_not() {
         let conn = board_db();
@@ -17921,11 +18158,47 @@ mod tests {
         }
     }
 
+    /// One finished board command as `interactions::middleware` writes it to
+    /// the ledger: an unproven worker, so the lane is only `claimed`.
+    fn ledger_board_write(conn: &Connection, card: &str, lane: &str, action: &str, decision: &str) {
+        crate::api::ledger::append(conn, &crate::api::ledger::Event {
+            event_id: format!("int:test-{}", ulid::Ulid::new()),
+            ts_ms: chrono::Utc::now().timestamp_millis(),
+            kind: "interaction".into(),
+            action: Some(action.into()),
+            resource: Some(format!("board:{card}")),
+            decision: Some(decision.into()),
+            source_table: Some("_amux_interactions".into()),
+            ..Default::default()
+        }
+        .with_principal(&crate::api::ledger::Principal::anonymous(Some(format!("worker:{lane}")))));
+    }
+
+    /// The reviewer's board write is read from the ledger, and only a
+    /// deliberate, allowed write on THIS card counts.
+    #[test]
+    fn reviewer_response_is_read_from_the_ledger_and_only_allowed_writes_on_the_card_count() {
+        let conn = board_db();
+        add_card(&conn, "R-3", "lane", "review", "needs a peer", "SCOPE: x");
+        ledger_board_write(&conn, "R-3", "peer", "PATCH /api/board/R-3", "refused");
+        ledger_board_write(&conn, "R-30", "peer", "PATCH /api/board/R-30", "allowed");
+        ledger_board_write(&conn, "R-3", "peer", "POST /api/board/R-3/commits", "allowed");
+        assert_eq!(reviewer_has_responded(&conn, "R-3", "peer"), None,
+            "a refused write, another card's write and a non-deliberate route are not a response");
+        ledger_board_write(&conn, "R-3", "peer", "POST /api/board/R-3/status-update", "allowed");
+        assert_eq!(reviewer_has_responded(&conn, "R-3", "peer"), Some("board write"));
+        // The author answers after the reviewer: the reviewer no longer outranks.
+        std::thread::sleep(std::time::Duration::from_millis(3));
+        ledger_board_write(&conn, "R-3", "lane", "PATCH /api/board/R-3", "allowed");
+        assert_eq!(reviewer_has_responded(&conn, "R-3", "peer"), None,
+            "a later write by someone else outranks the reviewer's");
+    }
+
     /// AC-234: blocking a card IS a completed review action but leaves it in
     /// `review`, so without this the sweep re-nudges a reviewer whose analysis is
     /// already on the card — and AMUX-2498: the conclusion "the author owes the
     /// next move" must be ACTED on, not thrown away.
-    /// AF-154. The test ABOVE inserts the interaction_log row itself, so it
+    /// AF-154. The test ABOVE seeds the board write itself, so it
     /// manufactures the precondition production has lacked since 2026-08-09
     /// and is structurally blind to the empty table — it passed for two weeks
     /// while the function it covers was guessing. This is the cell it could
@@ -17966,11 +18239,7 @@ mod tests {
         // CONTROL, or the assertion above passes for a function that always
         // returns None: the SAME message plus a real board write by the
         // reviewer must still be detected.
-        conn.execute(
-            "INSERT INTO interaction_log (ts,kind,actor,target,action)              VALUES (?1,'board','peer','R-2','patch')",
-            rusqlite::params![chrono::Utc::now().timestamp_millis()],
-        )
-        .expect("ilog");
+        ledger_board_write(&conn, "R-2", "peer", "PATCH /api/board/R-2", "allowed");
         assert!(
             reviewer_has_responded(&conn, "R-2", "peer").is_some(),
             "a real board write by the reviewer must still count"
@@ -17983,12 +18252,7 @@ mod tests {
         add_card(&conn, "R-1", "lane", "review", "needs a peer", "SCOPE: x");
         conn.execute("UPDATE issues SET reviewer='peer' WHERE id='R-1'", [])
             .expect("rev");
-        conn.execute(
-            "INSERT INTO interaction_log (ts,kind,actor,target,action) \
-             VALUES (?1,'board','peer','R-1','patch')",
-            rusqlite::params![chrono::Utc::now().timestamp_millis()],
-        )
-        .expect("ilog");
+        ledger_board_write(&conn, "R-1", "peer", "PATCH /api/board/R-1", "allowed");
         match select_advance(&conn, "lane", &[], now_f64()) {
             Advance::Nudge {
                 target, kind, text, ..

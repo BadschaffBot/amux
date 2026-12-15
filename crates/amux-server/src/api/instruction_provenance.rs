@@ -32,6 +32,9 @@ pub struct Source {
     /// Set when the words came from outside amux: `email:<from> <message-id>`,
     /// `webhook:<platform>:<sender>`, or `web:<url>`.
     pub relayed_from: Option<String>,
+    /// The MCP client that drove the request (`mcp_lineage`), proven to have
+    /// come through this server's own MCP hop. Attribution only.
+    pub via: Option<String>,
 }
 
 /// Where one delivered message came from.
@@ -111,6 +114,9 @@ pub fn classify(ctype: &str, origin: &str, src: &Source) -> Provenance {
     if ctype == "schedule" || o.starts_with("[SCHED-") {
         return p("schedule", sched_ref(o).unwrap_or_else(|| if o.is_empty() { "scheduler".into() } else { o.to_string() }));
     }
+    if let Some(c) = o.strip_prefix("mcp:") {
+        return p("mcp", c.to_string());
+    }
     if let Some(e) = o.strip_prefix("member:").or_else(|| actor.strip_prefix("member:")) {
         return p("member", e.to_string());
     }
@@ -124,7 +130,7 @@ pub fn classify(ctype: &str, origin: &str, src: &Source) -> Provenance {
         return p("app", id.to_string());
     }
     if ctype == "session" && !o.is_empty() {
-        let name = o.strip_suffix("@chat").unwrap_or(o);
+        let name = super::chat_worker::lane_owner(o);
         // A name only the request claimed is recorded as such, not as proof.
         let proven = actor == format!("worker:{name}") || actor == "owner" || actor.starts_with("policy:");
         let reference = if proven || actor.is_empty() { name.to_string() } else { format!("{name} (unproven)") };
@@ -246,6 +252,7 @@ mod tests {
         Source {
             actor: (!actor.is_empty()).then(|| actor.to_string()),
             relayed_from: relayed.map(str::to_string),
+            via: None,
         }
     }
 

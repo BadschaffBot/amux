@@ -2,6 +2,7 @@
 // shared row builder, a bar of commands, and Delete acting on exactly the
 // selection. Real files in a temp dir; the Files tab drives it.
 import { test, expect } from './fixtures';
+import { autoAcceptAppDialogs } from './app-dialogs';
 import { cleanup } from './teardown';
 import { mkdtemp, writeFile, mkdir, readdir, rm } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -13,7 +14,7 @@ test('click, Cmd-click, Shift-click and Cmd+A select; Delete removes exactly the
   try {
     await mkdir(join(dir, 'sub'));
     for (const f of ['a', 'b', 'c', 'd', 'e']) await writeFile(join(dir, f + '.txt'), f);
-    page.on('dialog', d => d.accept());
+    await autoAcceptAppDialogs(page);
     await page.addInitScript(() => localStorage.setItem('amux_walkthrough_done', '1'));
     await page.goto('/');
     await page.waitForFunction(() => typeof (window as any)._fselClick === 'function');
@@ -32,6 +33,14 @@ test('click, Cmd-click, Shift-click and Cmd+A select; Delete removes exactly the
     await row('c.txt').click({ modifiers: [mod as any] });
     await expect(bar.locator('.fsel-count')).toHaveText('2 selected');
     await row('e.txt').click({ modifiers: ['Shift'] });
+    expect(await sel()).toEqual(['c.txt', 'd.txt', 'e.txt']);
+    // The click on a.txt showed it in the preview drawer (any file shows there
+    // since files-preview-text): Esc closes the preview first and keeps the
+    // selection, as over the full viewer (files-preview-drawer.spec.ts); the
+    // next Esc clears the selection.
+    await expect(page.locator('#fe-drawer')).toBeVisible();
+    await page.keyboard.press('Escape');
+    await expect(page.locator('#fe-drawer')).toBeHidden();
     expect(await sel()).toEqual(['c.txt', 'd.txt', 'e.txt']);
     await page.keyboard.press('Escape');
     expect(await sel()).toEqual([]);

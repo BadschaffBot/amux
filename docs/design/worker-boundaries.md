@@ -157,7 +157,7 @@ before this change needs `install.sh` rerun.
 
 Owner ask, 2026-10-27: before any lane scales, patches, restarts or load-tests
 a live tenant workload, it reads what scales it and records a gate. That day a
-worker scaled `deploy/api` in `ephemeral-r40255478404` to zero and paused its
+worker scaled `deploy/api` in an ephemeral tenant namespace to zero and paused its
 ScaledObject without reading the namespace; a second ScaledObject,
 `mvs-primary-scale-to-zero`, deactivates the mvs-primary shard when no
 `app=api` pods exist, so the shard died mid index rebuild. The same day a
@@ -170,7 +170,9 @@ ScaledObjects, HPAs, PDBs, Deployments and StatefulSets, prints what scales
 what (including `kubernetes-workload` triggers whose `podSelector` watches
 another workload, and paused annotations), and writes a receipt to
 `$AMUX_HOME/tenant-gates/<worker>/<context>__<namespace>.json` with the
-reason and a sha256 of the raw read. A failed or empty read writes none.
+reason and a sha256 of the raw read. A failed read writes none. An empty read
+(no Deployments, StatefulSets, ScaledObjects or HPAs) writes none unless the
+namespace exists in that context; then the receipt says nothing in it scales.
 Context `default` means kubectl's current context, and is what the guard uses
 for a command that names no `--context`.
 

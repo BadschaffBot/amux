@@ -126,7 +126,34 @@ if [[ -f "$SRC/scripts/hooks/boundary-guard.py" && -f "$SRC/boundaries.toml" ]];
   as_user install -m 644 "$SRC/boundaries.toml" "$HOME_DIR/.amux/hooks/boundaries.toml.new" \
     && as_user mv "$HOME_DIR/.amux/hooks/boundaries.toml.new" "$HOME_DIR/.amux/hooks/boundaries.toml"
   GUARD_ARGS=(--boundary-guard "$HOME_DIR/.amux/hooks/boundary-guard.py")
+  # The read-only gate the tenant-workload-gate refusal tells a worker to run, by this path.
+  # install.sh copied it and this script did not, so mixpeek-dev booted with the guard
+  # refusing toward a gate that was not there (2026-11-24 01:07Z).
+  GATE="$HOME_DIR/.amux/hooks/tenant-gate.sh"
+  if [[ -f "$SRC/scripts/tenant-gate.sh" ]] \
+      && as_user install -m 755 "$SRC/scripts/tenant-gate.sh" "$GATE.new" && as_user mv "$GATE.new" "$GATE"; then
+    say "verdict=tenant_gate_installed path=$GATE"
+  else
+    say "verdict=tenant_gate_missing path=$GATE source=$SRC/scripts/tenant-gate.sh: the guard names a gate that is not there"
+  fi
 fi
+# The other hooks scripts/install-hooks.sh installs, refreshed where a copy is already installed
+# (this never wires a new hook). mixpeek-dev's git-shared-guard.py was the Nov 1 copy on 11-29
+# while its checkout was at main, so the merge-queue push refusal (1a5f07905) never reached its
+# lanes, and mixpeek's own graft-push refusal binds only the worktrees that carry it.
+for pair in "scripts/git-hooks/git-shared-guard.py:git-shared-guard.py" \
+            "scripts/hooks/large-read-guard.py:large-read-guard.py" \
+            "scripts/git-hooks/post-push-verify.py:post-push-verify.py"; do
+  src="$SRC/${pair%%:*}"; dest="$HOME_DIR/.amux/hooks/${pair##*:}"
+  [[ -f "$dest" && -f "$src" ]] || continue
+  if cmp -s "$src" "$dest"; then
+    continue
+  elif as_user install -m 755 "$src" "$dest.new" && as_user mv "$dest.new" "$dest"; then
+    say "verdict=installed_hook_refreshed path=$dest source=${pair%%:*}"
+  else
+    say "verdict=installed_hook_refresh_failed path=$dest source=${pair%%:*}: it stays on its old copy"
+  fi
+done
 if [[ -f "$HOOKS" ]]; then
   if as_user python3 "$HOOKS" --provider claude --settings "$HOME_DIR/.claude/settings.json" \
       --script "$HOME_DIR/.amux/native-status.py" "${GUARD_ARGS[@]}" >/dev/null; then
@@ -162,6 +189,26 @@ if [[ -f $CF ]] && grep -q 'header_up Cookie "amux_member=' $CF && ! grep -q 'he
     say "caddy: amux now sees the public Host (team invite links)"
   else
     mv $CF.prev $CF; systemctl reload caddy; say "WARN caddy Host migration rejected; previous Caddyfile kept"
+  fi
+fi
+
+# The oldest Caddyfiles map the door's user to a member token in a static `map` block, so anyone
+# who joins later gets an empty member cookie and amux serves them as the owner. Move the map's
+# names into the door's members file and forward the door's X-Amux-Member instead, as
+# bootstrap.sh writes it (caddy_member_map_migrate.py). Validated, reverted if Caddy refuses it.
+MIGRATE="$SRC/cloud/desktop/caddy_member_map_migrate.py"
+DOOR_MEMBERS=/etc/amux-door/members
+if [[ -f $CF && -f "$MIGRATE" ]] && grep -q '^ *map {http.request.header.X-Door-User} {amux_member} {' $CF; then
+  cp -p $CF $CF.prev; had=$([[ -f $DOOR_MEMBERS ]] && echo 1 || echo 0)
+  [[ $had == 1 ]] && cp -p $DOOR_MEMBERS $DOOR_MEMBERS.prev
+  if out=$(python3 "$MIGRATE" $CF $DOOR_MEMBERS --write) \
+     && chown amux-door:amux-door $DOOR_MEMBERS && chmod 600 $DOOR_MEMBERS \
+     && runuser -u caddy -- caddy validate --config $CF --adapter caddyfile >/dev/null 2>&1 && systemctl reload caddy; then
+    say "$out"
+  else
+    mv $CF.prev $CF
+    if [[ $had == 1 ]]; then mv $DOOR_MEMBERS.prev $DOOR_MEMBERS; else rm -f $DOOR_MEMBERS; fi
+    systemctl reload caddy; say "WARN verdict=caddy_member_map_rejected ${out:-} previous Caddyfile kept; a teammate who joins is served as the owner until this is fixed"
   fi
 fi
 

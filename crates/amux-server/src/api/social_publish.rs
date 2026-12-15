@@ -39,7 +39,7 @@ pub const MAX_ATTEMPTS: i64 = 3;
 
 /// Every platform with a publisher, in the order `GET /api/social` lists them.
 /// The metrics windows are read for exactly these.
-pub const PUBLISHERS: &[&str] = &["youtube", "devto", "linkedin"];
+pub const PUBLISHERS: &[&str] = &["youtube", "devto", "linkedin", "x", "instagram"];
 
 /// What to post: the request, with the account already resolved.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -49,6 +49,9 @@ pub struct Draft {
     pub account: String,
     #[serde(default)]
     pub file: String,
+    /// More media for one post (an Instagram carousel, several X images).
+    #[serde(default)]
+    pub files: Vec<String>,
     #[serde(default)]
     pub caption: String,
     #[serde(default)]
@@ -142,10 +145,11 @@ pub fn publisher(platform: &str) -> Option<&'static dyn Publisher> {
     match platform {
         "youtube" => Some(&social::YouTube),
         "devto" => Some(&super::social_devto::DevTo),
-        "linkedin" => Some(&super::social_browser::LinkedIn),
-        // Not in PUBLISHERS yet: it reads no metrics, and the windows job would
-        // retry a read that cannot succeed on every pass.
-        "x" => Some(&super::social_browser::X),
+        // The native API when the connector credential is set, the amux
+        // browser otherwise (social_native::backend_for).
+        "linkedin" => Some(&super::social_native::LinkedInPublisher),
+        "x" => Some(&super::social_native::XPublisher),
+        "instagram" => Some(&super::social_native::Instagram),
         _ => None,
     }
 }
@@ -183,13 +187,138 @@ fn group_id() -> String {
     format!("sg-{}-{}", social::now(), b.iter().map(|x| format!("{x:02x}")).collect::<String>())
 }
 
+/// With worker posts no longer held, a post that was held before the switch
+/// goes to the queue at its own time, and its approval card closes saying so.
+/// 12-13: twelve Mixpeek posts sat `held` after the owner said they need no
+/// approval, one pair due that evening.
+/// Only a post whose time is still ahead is released. One whose time passed
+/// while it waited stays held for the owner: released now it would publish at
+/// once, days late (rows 16-21 were due 12-10 and 12-11).
+async fn release_held(state: &AppState, at: i64) {
+    let (ids, stale): (Vec<i64>, i64) = state.store.read().ok().and_then(|c| {
+        let mut st = c.prepare("SELECT id FROM social_queue WHERE status = 'held' AND scheduled_at >= ?1 ORDER BY id").ok()?;
+        let v: Vec<i64> = st.query_map([at], |r| r.get(0)).ok()?.flatten().collect();
+        let stale: i64 = c.query_row("SELECT COUNT(*) FROM social_queue WHERE status = 'held' AND scheduled_at < ?1", [at], |r| r.get(0)).ok()?;
+        Some((v, stale))
+    }).unwrap_or_default();
+    if stale > 0 && STALE_HELD_LOGGED.swap(stale, std::sync::atomic::Ordering::Relaxed) != stale {
+        tracing::warn!(job = "social-publish", stale, measured = true, n_considered = stale, verdict = "social_hold_stale_kept",
+            "held social posts whose time has passed stay held: released they would publish at once; the owner approves or cancels them");
+    }
+    if ids.is_empty() {
+        return;
+    }
+    let n = ids.len();
+    let w = ids.clone();
+    let released = state.store.write_async(move |conn| {
+        let mut n = 0;
+        for id in &w {
+            n += conn.execute(
+                "UPDATE social_queue SET status = 'queued', next_attempt_at = scheduled_at, updated_at = ?1 WHERE id = ?2 AND status = 'held'",
+                rusqlite::params![at, id],
+            )?;
+        }
+        Ok(crate::db::WriteOutcome { applied: n > 0, events: vec![] })
+    }).await;
+    if let Err(e) = released {
+        tracing::warn!(job = "social-publish", error = %e, verdict = "social_hold_release_failed", "could not release held posts");
+        return;
+    }
+    for id in &ids {
+        crate::api::approval_cards::resolved("social", &id.to_string(), "approved", "policy",
+            Some("worker posts are not held for approval (owner, 2026-12-13); queued for its scheduled time".into())).await;
+    }
+    tracing::info!(job = "social-publish", n, ids = ?ids, verdict = "social_hold_released", measured = true, n_considered = n,
+        "held social posts released to the queue: worker posts are not held (AMUX_SOCIAL_HOLD_WORKER_POSTS off)");
+}
+
 /// Queue drafts to publish at `when`. Every draft is checked first, so a bad
 /// one refuses the whole request and nothing is half-queued.
-pub async fn enqueue(state: &AppState, ctx: &SocialCtx, headers: &HeaderMap, drafts: Vec<Draft>, when: i64) -> Response {
-    let at = social::now();
-    if when < at - 60 {
-        return social::err(StatusCode::BAD_REQUEST, format!("scheduled_at {when} is in the past (now {at})"));
+/// A worker's post that would be public, while worker posts are held
+/// (`AMUX_SOCIAL_HOLD_WORKER_POSTS=1`): it waits for the owner. Off by
+/// default since the owner's 2026-12-13 decision (MSG-149283, MSG-149291:
+/// "social posts don't need explicit approval they go into schedule queue"),
+/// so a worker's post is queued and shows in the social scheduler. With
+/// AMUX_SOCIAL_PUBLIC off nothing goes public (a private upload or a draft),
+/// and the owner's own posts carry no worker header.
+pub fn needs_owner(ctx: &SocialCtx, headers: &HeaderMap, drafts: &[Draft]) -> bool {
+    hold_worker_posts(ctx) && worker_public(ctx, headers, drafts)
+}
+
+/// The last stale-held count logged, so the warning fires when it changes
+/// rather than every pass.
+static STALE_HELD_LOGGED: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+
+/// A worker's post that would be public. It always goes through the queue,
+/// so it shows in the social scheduler; it waits for the owner only while
+/// worker posts are held.
+pub fn worker_public(ctx: &SocialCtx, headers: &HeaderMap, drafts: &[Draft]) -> bool {
+    !social::caller(headers).trim().is_empty()
+        && social::env_val(ctx, "AMUX_SOCIAL_PUBLIC").as_deref() == Some("1")
+        && drafts.iter().any(|d| d.privacy.as_deref() != Some("private"))
+}
+
+/// Whether a worker's public post waits for the owner (default no).
+pub fn hold_worker_posts(ctx: &SocialCtx) -> bool {
+    matches!(social::env_val(ctx, "AMUX_SOCIAL_HOLD_WORKER_POSTS").as_deref().map(str::trim), Some("1" | "true" | "on" | "yes"))
+}
+
+/// When queued rows publish: one time for every draft, or each draft in its
+/// account's next free posting slot (api/social_slots.rs), read in the given
+/// zone or else the schedule's own.
+#[derive(Clone, Debug)]
+pub enum When {
+    At(i64),
+    NextSlot(Option<String>),
+}
+
+/// Copy every draft's media into `dir` and point the drafts at the copies, so
+/// a queued post owns its files. A file already in `dir` is kept as is, and
+/// one path used by several drafts of the group is copied once.
+fn keep_media(dir: &std::path::Path, mut drafts: Vec<Draft>) -> Result<Vec<Draft>, String> {
+    let mut kept: std::collections::HashMap<String, String> = Default::default();
+    let mut keep = |src: &str| -> Result<String, String> {
+        if src.is_empty() || std::path::Path::new(src).starts_with(dir) {
+            return Ok(src.to_string());
+        }
+        if let Some(k) = kept.get(src) {
+            return Ok(k.clone());
+        }
+        let from = std::path::Path::new(src);
+        let name = from.file_name().ok_or_else(|| format!("the media path {src} names no file"))?;
+        let mut to = dir.join(name);
+        // Two different files with one name in one group keep both.
+        if kept.values().any(|v| std::path::Path::new(v) == to) {
+            to = dir.join(format!("{}-{}", kept.len(), name.to_string_lossy()));
+        }
+        std::fs::create_dir_all(dir).map_err(|e| format!("could not make {}: {e}", dir.display()))?;
+        std::fs::copy(from, &to).map_err(|e| format!("could not keep the media {src}: {e}"))?;
+        let out = to.to_string_lossy().into_owned();
+        tracing::info!(from = %src, to = %out, measured = true, n_considered = 1, verdict = "social_media_kept",
+            "a queued post's media was copied into amux's social-media folder");
+        kept.insert(src.to_string(), out.clone());
+        Ok(out)
+    };
+    for d in &mut drafts {
+        d.file = keep(&d.file)?;
+        for f in &mut d.files {
+            *f = keep(f)?;
+        }
     }
+    Ok(drafts)
+}
+
+pub async fn enqueue(state: &AppState, ctx: &SocialCtx, headers: &HeaderMap, drafts: Vec<Draft>, when: When, reason: &str) -> Response {
+    let at = social::now();
+    if let When::At(w) = when {
+        if w < at - 60 {
+            return social::err(StatusCode::BAD_REQUEST, format!("scheduled_at {w} is in the past (now {at})"));
+        }
+    }
+    let slot_tz = match &when {
+        When::NextSlot(tz) => Some(tz.clone()),
+        When::At(_) => None,
+    };
     for d in &drafts {
         let Some(p) = publisher(&d.platform) else {
             return social::not_built(&d.platform);
@@ -199,22 +328,64 @@ pub async fn enqueue(state: &AppState, ctx: &SocialCtx, headers: &HeaderMap, dra
             return f.response();
         }
     }
+    // Refuse before anything is written when an account cannot take a slotted
+    // post. The pick itself is redone inside the write, where it is atomic.
+    if let Some(tz) = &slot_tz {
+        let conn = match state.store.read() {
+            Ok(c) => c,
+            Err(e) => return social::err(StatusCode::SERVICE_UNAVAILABLE, e.to_string()),
+        };
+        for d in &drafts {
+            if let Err(r) = super::social_slots::pick(&conn, &d.platform, &d.account, tz.as_deref(), at) {
+                let msg = r.message(&d.platform, &d.account);
+                tracing::warn!(platform = %d.platform, account = %d.account, measured = true, n_considered = 1, verdict = "social_slot_refused", "{msg}");
+                let code = if matches!(r, super::social_slots::Refusal::BadZone(_)) { StatusCode::BAD_REQUEST } else { StatusCode::CONFLICT };
+                return (code, Json(json!({"ok": false, "error": msg, "platform": d.platform, "account": d.account,
+                    "refusal": r.kind()}))).into_response();
+            }
+        }
+    }
     let group = group_id();
+    // The media goes into amux's own folder before the row is written: a held
+    // post can wait days for the owner, and the caller's file may be gone by
+    // then (12-04: two posts' video sat in a /var/folders temp dir that was
+    // cleared while they waited, and both failed with no file to upload).
+    let drafts = match keep_media(&crate::config::amux_home().join("social-media").join(&group), drafts) {
+        Ok(d) => d,
+        Err(e) => return social::err(StatusCode::BAD_REQUEST, e),
+    };
     let session = social::caller(headers);
+    let held = needs_owner(ctx, headers, &drafts);
     let rows: Vec<(String, String, String)> = drafts
         .iter()
         .map(|d| (d.platform.clone(), d.account.clone(), serde_json::to_string(d).unwrap_or_default()))
         .collect();
     let (g, s) = (group.clone(), session.clone());
+    let ids = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(i64, i64)>::new()));
+    let idw = ids.clone();
+    let fixed = match when {
+        When::At(w) => Some(w),
+        When::NextSlot(_) => None,
+    };
+    let tzw = slot_tz.clone().flatten();
     let written = state
         .store
         .write_async(move |conn| {
             for (platform, account, draft) in &rows {
+                // A slot is picked here, after the rows this request already
+                // wrote, so two drafts for one account take different slots.
+                let when = match fixed {
+                    Some(w) => w,
+                    None => super::social_slots::pick(conn, platform, account, tzw.as_deref(), at)
+                        .map(|(t, _, _)| t)
+                        .map_err(|r| rusqlite::Error::ToSqlConversionFailure(r.message(platform, account).into()))?,
+                };
                 conn.execute(
-                    "INSERT INTO social_queue (group_id, platform, account, draft, scheduled_at, next_attempt_at, session, created_at, updated_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?5, ?6, ?7, ?7)",
-                    rusqlite::params![g, platform, account, draft, when, s, at],
+                    "INSERT INTO social_queue (group_id, platform, account, draft, scheduled_at, next_attempt_at, session, created_at, updated_at, status)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?5, ?6, ?7, ?7, ?8)",
+                    rusqlite::params![g, platform, account, draft, when, s, at, if held { "held" } else { "queued" }],
                 )?;
+                idw.lock().unwrap_or_else(|e| e.into_inner()).push((conn.last_insert_rowid(), when));
             }
             Ok(crate::db::WriteOutcome { applied: true, events: vec![] })
         })
@@ -222,15 +393,100 @@ pub async fn enqueue(state: &AppState, ctx: &SocialCtx, headers: &HeaderMap, dra
     if let Err(e) = written {
         return social::err(StatusCode::INTERNAL_SERVER_ERROR, format!("queue write failed: {e}"));
     }
+    let placed = ids.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let when = placed.iter().map(|(_, t)| *t).min().unwrap_or(at);
+    let slots: Vec<Value> = if let Some(tz) = &slot_tz {
+        placed
+            .iter()
+            .zip(drafts.iter())
+            .map(|((id, t), d)| {
+                let zone_name = tz.clone().or_else(|| state.store.read().ok().and_then(|c| super::social_slots::load(&c, &d.platform, &d.account)).map(|(_, z)| z)).unwrap_or_default();
+                let local = super::social_slots::zone(&zone_name).map(|z| super::social_slots::local_text(*t, &z)).unwrap_or_default();
+                tracing::info!(id, platform = %d.platform, account = %d.account, scheduled_at = t, local = %local, measured = true, n_considered = 1,
+                    verdict = "social_slot_assigned", "social post put in the account's next free slot");
+                json!({"id": id, "platform": d.platform, "account": d.account, "scheduled_at": t, "local": local})
+            })
+            .collect()
+    } else {
+        vec![]
+    };
+    if held {
+        for ((id, _), d) in placed.iter().zip(drafts.iter()) {
+            let c = crate::api::outbound::context(&d.platform, "post", &d.account, "", "", d.title.as_deref().unwrap_or(""), &d.caption, &session,
+                &json!({"reason": reason, "notes": if d.file.is_empty() { String::new() } else { format!("attached file: {}", d.file) }}));
+            crate::api::approval_cards::file(crate::api::approval_cards::Ask {
+                kind: "social",
+                item_id: id.to_string(),
+                requester: session.clone(),
+                title: format!("{session}: {} post as {}: {}", d.platform, d.account, d.caption.chars().take(70).collect::<String>().replace('\n', " ")),
+                question: format!("Publish {session}'s {} post as {}?", d.platform, d.account),
+                unblocks: "The post is published at its scheduled time exactly as written. Rejecting cancels it; nothing is posted.".into(),
+                desc: crate::api::outbound::context_desc(&c),
+                ask_type: "customer_outbound",
+                expires_at: None,
+                meta: json!({"outbound": c, "group": group}),
+            })
+            .await;
+        }
+        tracing::info!(group = %group, n = drafts.len(), session = %session, measured = true, n_considered = drafts.len(),
+            verdict = "social_held", "social: a worker's public post waits for the owner's approval");
+    }
     let queued = match state.store.read() {
         Ok(conn) => queue_rows(&conn, &QueueQuery { group: Some(group.clone()), ..Default::default() }),
         Err(e) => return social::err(StatusCode::SERVICE_UNAVAILABLE, e.to_string()),
     };
     tracing::info!(group = %group, n = drafts.len(), scheduled_at = when, session = %session, verdict = "social_queued", "social post queued");
     (StatusCode::ACCEPTED, Json(json!({
-        "ok": true, "group_id": group, "scheduled_at": when, "queued": queued,
-        "published_by": "the social-publish job, within a minute of scheduled_at",
+        "ok": true, "group_id": group, "scheduled_at": when, "queued": queued, "held_for_owner": held,
+        "slots": if slot_tz.is_some() { json!(slots) } else { Value::Null },
+        "published_by": if held { "the social-publish job, once the owner approves it and scheduled_at has come" }
+            else { "the social-publish job, within a minute of scheduled_at" },
     }))).into_response()
+}
+
+/// The owner's decision on a held post: approve queues it for its time,
+/// reject cancels it. A worker never decides.
+pub async fn decide(state: &AppState, headers: &HeaderMap, id: i64, approve: bool, note: Option<String>) -> Response {
+    if let Some(w) = crate::api::capabilities::acting_worker(&crate::config::amux_home(), headers) {
+        return social::err(StatusCode::FORBIDDEN, format!("{w} is a worker; only a person decides a held post"));
+    }
+    if let Some(r) = crate::api::approval_cards::duties("social", &id.to_string(), headers) {
+        return r;
+    }
+    let by = match crate::api::human_proof::check(headers, "social_decide") {
+        crate::api::human_proof::Verdict::Refused => return crate::api::human_proof::refusal("social_decide"),
+        crate::api::human_proof::Verdict::Proven(p) => p.actor(),
+        crate::api::human_proof::Verdict::Unproven => "owner (unproven)".to_string(),
+    };
+    let resp = if approve {
+        transition(state, id,
+            "UPDATE social_queue SET status = 'queued', next_attempt_at = MAX(scheduled_at, ?2), updated_at = ?2 WHERE id = ?1 AND status = 'held'",
+            vec![id.into(), social::now().into()], "approve").await
+    } else {
+        transition(state, id, "UPDATE social_queue SET status = 'cancelled', updated_at = ?2 WHERE id = ?1 AND status = 'held'",
+            vec![id.into(), social::now().into()], "reject").await
+    };
+    if resp.status().is_success() {
+        let decision = if approve { "approved" } else { "rejected" };
+        crate::api::approval_cards::resolved("social", &id.to_string(), decision, &by, note).await;
+        tracing::info!(id, decision, by = %by, measured = true, n_considered = 1, verdict = "social_decided",
+            "social: the owner decided a held post");
+    }
+    resp
+}
+
+#[derive(Deserialize, Default)]
+pub struct DecideBody {
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+pub async fn approve_route(State(state): State<AppState>, headers: HeaderMap, Path(id): Path<i64>, b: Option<Json<DecideBody>>) -> Response {
+    decide(&state, &headers, id, true, b.and_then(|Json(b)| b.reason)).await
+}
+
+pub async fn reject_route(State(state): State<AppState>, headers: HeaderMap, Path(id): Path<i64>, b: Option<Json<DecideBody>>) -> Response {
+    decide(&state, &headers, id, false, b.and_then(|Json(b)| b.reason)).await
 }
 
 #[derive(Deserialize, Default)]
@@ -241,6 +497,10 @@ pub struct QueueQuery {
     pub group: Option<String>,
     #[serde(default)]
     pub limit: Option<i64>,
+    /// Only rows scheduled at or after this epoch second (the dashboard's
+    /// recent-and-upcoming window).
+    #[serde(default)]
+    pub since: Option<i64>,
 }
 
 const QUEUE_COLS: &str = "id, group_id, platform, account, draft, scheduled_at, status, attempts, next_attempt_at, error, post_row, post_id, url, session, created_at, updated_at, notes";
@@ -260,13 +520,13 @@ fn queue_json(r: &rusqlite::Row) -> rusqlite::Result<Value> {
 
 fn queue_rows(conn: &rusqlite::Connection, q: &QueueQuery) -> Vec<Value> {
     let sql = format!(
-        "SELECT {QUEUE_COLS} FROM social_queue WHERE (?1 IS NULL OR status = ?1) AND (?2 IS NULL OR group_id = ?2)
+        "SELECT {QUEUE_COLS} FROM social_queue WHERE (?1 IS NULL OR status = ?1) AND (?2 IS NULL OR group_id = ?2) AND (?4 IS NULL OR scheduled_at >= ?4)
          ORDER BY scheduled_at, id LIMIT ?3"
     );
     let limit = q.limit.unwrap_or(200).clamp(1, 2000);
     let status = q.status.clone().filter(|s| s != "all");
     conn.prepare(&sql)
-        .and_then(|mut st| Ok(st.query_map(rusqlite::params![status, q.group, limit], queue_json)?.flatten().collect()))
+        .and_then(|mut st| Ok(st.query_map(rusqlite::params![status, q.group, limit, q.since], queue_json)?.flatten().collect()))
         .unwrap_or_default()
 }
 
@@ -309,14 +569,19 @@ async fn transition(state: &AppState, id: i64, sql: &'static str, params: Vec<ru
 }
 
 pub async fn cancel(State(state): State<AppState>, Path(id): Path<i64>) -> Response {
-    transition(
+    let resp = transition(
         &state,
         id,
-        "UPDATE social_queue SET status = 'cancelled', updated_at = ?2 WHERE id = ?1 AND status IN ('queued', 'failed', 'uncertain')",
+        "UPDATE social_queue SET status = 'cancelled', updated_at = ?2 WHERE id = ?1 AND status IN ('queued', 'held', 'failed', 'uncertain')",
         vec![id.into(), social::now().into()],
         "cancel",
     )
-    .await
+    .await;
+    // A held post cancelled before the owner decided: its card closes with it.
+    if resp.status().is_success() {
+        crate::api::approval_cards::resolved("social", &id.to_string(), "rejected", "cancelled", Some("the post was cancelled".into())).await;
+    }
+    resp
 }
 
 #[derive(Deserialize)]
@@ -370,6 +635,9 @@ const PUBLISH_HUNG_S: i64 = 1800;
 /// as uncertain, then publish every due row. Returns a summary for the log.
 pub async fn publish_pass(ctx: &SocialCtx, state: &AppState) -> Value {
     let at = social::now();
+    if !hold_worker_posts(ctx) {
+        release_held(state, at).await;
+    }
     let me = boot_id().to_string();
     let orphaned = state
         .store
@@ -412,9 +680,9 @@ pub async fn publish_pass(ctx: &SocialCtx, state: &AppState) -> Value {
             "the kill switch is engaged; queued posts wait");
         return json!({"measured": true, "n_considered": 0, "held_by_kill_switch": true});
     }
-    let due: Vec<i64> = match state.store.read().map_err(|e| e.to_string()).and_then(|c| {
-        c.prepare("SELECT id FROM social_queue WHERE status = 'queued' AND next_attempt_at <= ?1 ORDER BY next_attempt_at, id LIMIT 20")
-            .and_then(|mut st| Ok(st.query_map([at], |r| r.get(0))?.flatten().collect()))
+    let due: Vec<(i64, String, String)> = match state.store.read().map_err(|e| e.to_string()).and_then(|c| {
+        c.prepare("SELECT id, platform, account FROM social_queue WHERE status = 'queued' AND next_attempt_at <= ?1 ORDER BY next_attempt_at, id LIMIT 20")
+            .and_then(|mut st| Ok(st.query_map([at], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?.flatten().collect()))
             .map_err(|e| e.to_string())
     }) {
         Ok(d) => d,
@@ -424,7 +692,33 @@ pub async fn publish_pass(ctx: &SocialCtx, state: &AppState) -> Value {
         }
     };
     let (mut posted, mut retried, mut failed, mut uncertain) = (0, 0, 0, 0);
-    for id in &due {
+    let mut paced = 0;
+    for (id, platform, account) in &due {
+        // Pacing (api/outbound_pace.rs): one account posts at most its day's
+        // share on a platform, spaced out, so a backlog does not go out in
+        // one pass. A held post moves to its slot; it is not an attempt.
+        if crate::api::outbound_pace::enabled() {
+            let held = state.store.read().ok().and_then(|c| {
+                let times = crate::api::outbound_pace::social_times(&c, platform, account, at, *id).ok()?;
+                let ch = crate::api::outbound_pace::channel_of(platform);
+                let p = crate::api::outbound_pace::judge(&times, crate::api::outbound_pace::rule(&ch, "post"), at, *id);
+                (!p.allowed).then_some((ch, p))
+            });
+            if let Some((ch, p)) = held {
+                paced += 1;
+                crate::api::outbound_pace::log_held("social_publish", &id.to_string(), &ch, "post", &p);
+                let (rid, next, note) = (*id, p.next_at, p.explain(&ch, "post"));
+                if let Err(e) = state.store.write_async(move |conn| {
+                    let n = conn.execute("UPDATE social_queue SET next_attempt_at = ?2, notes = ?3 WHERE id = ?1 AND status = 'queued'",
+                        rusqlite::params![rid, next, note])?;
+                    Ok(crate::db::WriteOutcome { applied: n > 0, events: vec![] })
+                }).await {
+                    tracing::warn!(job = "social-publish", id = rid, error = %e, measured = true, n_considered = 1, verdict = "social_pace_not_recorded",
+                        "a paced post's next slot was not saved; it is judged again next pass");
+                }
+                continue;
+            }
+        }
         let Some(c) = claim(state, *id, &me).await else { continue };
         // The job acts for the worker that queued the post: the worker's
         // connector scope applies, and the job's policy mark proves the call
@@ -479,9 +773,9 @@ pub async fn publish_pass(ctx: &SocialCtx, state: &AppState) -> Value {
         }
     }
     if !due.is_empty() {
-        tracing::info!(job = "social-publish", measured = true, n_considered = due.len(), posted, retried, failed, uncertain, "social queue pass");
+        tracing::info!(job = "social-publish", measured = true, n_considered = due.len(), posted, retried, failed, uncertain, paced, "social queue pass");
     }
-    json!({"measured": true, "n_considered": due.len(), "posted": posted, "retried": retried, "failed": failed, "uncertain": uncertain})
+    json!({"measured": true, "n_considered": due.len(), "posted": posted, "retried": retried, "failed": failed, "uncertain": uncertain, "paced": paced})
 }
 
 /// Take one due row for this process. A row another pass already took is skipped.
@@ -551,3 +845,72 @@ async fn record_posted(state: &AppState, c: &Claimed, p: Published) {
         Ok(crate::db::WriteOutcome { applied: true, events: vec![] })
     }).await;
 }
+
+#[cfg(test)]
+mod hold_tests {
+
+    #[test]
+    fn a_queued_post_keeps_its_own_copy_of_its_media() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("caller-temp");
+        std::fs::create_dir_all(&src).unwrap();
+        let (video, image) = (src.join("clip.mp4"), src.join("a.png"));
+        std::fs::write(&video, b"video").unwrap();
+        std::fs::write(&image, b"image").unwrap();
+        let dir = tmp.path().join("social-media").join("sg-1");
+        let v = video.to_string_lossy().to_string();
+        let drafts = vec![
+            Draft { platform: "linkedin".into(), file: v.clone(), ..Default::default() },
+            Draft { platform: "x".into(), file: v.clone(), files: vec![image.to_string_lossy().into()], ..Default::default() },
+            Draft { platform: "devto".into(), ..Default::default() },
+        ];
+        let out = keep_media(&dir, drafts).unwrap();
+        // The caller's folder is cleared, as a temp dir is while a post waits.
+        std::fs::remove_dir_all(&src).unwrap();
+        assert!(out[0].file.starts_with(dir.to_str().unwrap()), "{}", out[0].file);
+        assert_eq!(out[0].file, out[1].file, "one source is kept once for the group");
+        assert_eq!(std::fs::read(&out[0].file).unwrap(), b"video");
+        assert_eq!(std::fs::read(&out[1].files[0]).unwrap(), b"image");
+        assert_eq!(out[2].file, "", "a post with no media stays without");
+        // Already kept: queued again from its copy, nothing moves.
+        let again = keep_media(&dir, out.clone()).unwrap();
+        assert_eq!(again[0].file, out[0].file);
+        // A missing file is refused before anything is queued.
+        let gone = vec![Draft { platform: "x".into(), file: v, ..Default::default() }];
+        assert!(keep_media(&dir, gone).unwrap_err().contains("could not keep the media"));
+    }
+
+    use super::*;
+
+    fn ctx(pairs: &'static [(&'static str, &'static str)]) -> SocialCtx {
+        SocialCtx {
+            env: std::sync::Arc::new(move |k: &str| pairs.iter().find(|(n, _)| *n == k).map(|(_, v)| v.to_string())),
+            oauth_home: None,
+            ..SocialCtx::live()
+        }
+    }
+
+    fn draft(privacy: Option<&str>) -> Draft {
+        Draft { platform: "x".into(), account: "ethan".into(), caption: "hello".into(), privacy: privacy.map(String::from), ..Default::default() }
+    }
+
+    /// Owner, 2026-12-13: a worker's post is queued, not held. With holding
+    /// turned back on (AMUX_SOCIAL_HOLD_WORKER_POSTS=1), the 2026-11-25 rule
+    /// applies: a worker's public post waits; the owner's own post, a private
+    /// one, and anything while posting is private do not.
+    #[test]
+    fn only_a_workers_public_post_waits_for_the_owner() {
+        let mut worker0 = HeaderMap::new();
+        worker0.insert("x-amux-session", HeaderValue::from_static("gtm"));
+        assert!(!needs_owner(&ctx(&[("AMUX_SOCIAL_PUBLIC", "1")]), &worker0, &[draft(None)]), "by default a worker's post is not held");
+        let public = ctx(&[("AMUX_SOCIAL_PUBLIC", "1"), ("AMUX_SOCIAL_HOLD_WORKER_POSTS", "1")]);
+        let mut worker = HeaderMap::new();
+        worker.insert("x-amux-session", HeaderValue::from_static("gtm"));
+        assert!(needs_owner(&public, &worker, &[draft(None)]));
+        assert!(needs_owner(&public, &worker, &[draft(Some("private")), draft(Some("public"))]), "one public draft is enough");
+        assert!(!needs_owner(&public, &worker, &[draft(Some("private"))]));
+        assert!(!needs_owner(&public, &HeaderMap::new(), &[draft(None)]), "the owner's own post is not held");
+        assert!(!needs_owner(&ctx(&[("AMUX_SOCIAL_HOLD_WORKER_POSTS", "1")]), &worker, &[draft(None)]), "with posting private nothing goes public");
+    }
+}
+

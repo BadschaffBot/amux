@@ -350,3 +350,37 @@ test('a status 404 marks the receipt untracked and polling stops asking', async 
   assert.ok(verdicts.includes('interaction_status_untracked'));
   assert.ok(!verdicts.includes('interaction_status_poll_failed'));
 });
+test('an acknowledged unknown receipt is polled for ten minutes, then left alone', async () => {
+  let t=1_000_000;
+  const ledger=createInteractions({now:()=>t});
+  const r=ledger.accept({command:command(),request:{method:'PATCH'}});
+  await ledger.acknowledge(r.id,new Response('{"note":"no outcome field"}',{status:200,headers:{'content-type':'application/json'}}));
+  assert.equal(ledger.get(r.id).phase,'unknown');
+  let reads=0; const verdicts=[];
+  const poll=createInteractionPoller({interactions:ledger, now:()=>t,
+    read:async()=>{ reads++; return {phase:'unknown',measured:false}; },
+    reconcile:async()=>{}, diagnostic:d=>verdicts.push(d.verdict)});
+  await poll(); assert.equal(reads,1,'inside ten minutes it is still read');
+  t+=11*60*1000;
+  for (let i=0;i<5;i++) await poll();
+  assert.equal(reads,1,'past ten minutes it is not read again');
+  assert.equal(ledger.get(r.id).poll_abandoned,true);
+  assert.equal(ledger.get(r.id).phase,'unknown','the receipt keeps its own record');
+  assert.equal(verdicts.filter(v=>v==='interaction_poll_abandoned').length,1);
+});
+test('an unknown receipt with no acknowledgement (page reloaded mid-request) also stops being polled', async () => {
+  let t=1_000_000;
+  const storage={v:null,getItem(){return this.v;},setItem(k,v){this.v=v;}};
+  const first=createInteractions({storage, now:()=>t});
+  first.accept({command:command(),request:{method:'PATCH'}});
+  const ledger=createInteractions({storage, now:()=>t});
+  const r=ledger.recent(1)[0];
+  assert.equal(r.phase,'unknown','a reload turns an in-flight receipt unknown');
+  let reads=0;
+  const poll=createInteractionPoller({interactions:ledger, now:()=>t,
+    read:async()=>{ reads++; return {phase:'unknown',measured:false}; }, reconcile:async()=>{}, diagnostic:()=>{}});
+  await poll(); assert.equal(reads,1);
+  t+=11*60*1000;
+  for (let i=0;i<3;i++) await poll();
+  assert.equal(reads,1,'no acknowledgement is no reason to keep asking');
+});

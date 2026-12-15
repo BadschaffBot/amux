@@ -26,12 +26,15 @@
 //! Realtime API over browser WebRTC. This server mints a short-lived client
 //! secret per conversation (`POST /api/converse/{worker}/realtime-session`)
 //! carrying instructions built from the worker's own records (no model call)
-//! and one function tool, `ask_worker`, which the browser answers by asking
-//! the worker's chat companion (`<worker>@chat`, the Chat tab's lane). The API
-//! key never reaches the page or the log. `browser` (Web Speech in,
-//! speechSynthesis out, replies also from the chat companion) is the free
-//! fallback. Neither engine ever uses the worker's terminal send path, so a
-//! conversation never interrupts the worker.
+//! and the worker's tools (`converse_tools.rs`): `ask_worker` (the worker's
+//! chat companion, `<worker>@chat`, which answers beside it), `tell_worker`
+//! (the worker's own terminal, only when the owner says so) and amux's own MCP
+//! tool set as `amux_*`, each run AS THE WORKER through
+//! `POST /api/converse/{worker}/tool`. The API key never reaches the page or
+//! the log. The same mint serves the native iOS app over WebSocket
+//! (`{"transport":"websocket"}` returns `ws_url`), which keeps a conversation
+//! going with the phone locked. `browser` (Web Speech in, speechSynthesis out,
+//! replies from the chat companion) is the free fallback.
 
 use super::AppState;
 use axum::body::Bytes;
@@ -58,7 +61,9 @@ const DEFAULT_TRANSCRIBE: &str = "gpt-4o-mini-transcribe";
 const OPENAI_BASE: &str = "https://api.openai.com/v1";
 /// A client secret only has to live long enough to open the WebRTC call.
 const SECRET_TTL_SECS: u64 = 120;
-const CONTEXT_MAX_CHARS: usize = 3000;
+pub(crate) const CONTEXT_MAX_CHARS: usize = 7000;
+/// How much of the transcript so far a resumed session carries.
+pub(crate) const RESUME_MAX_CHARS: usize = 4000;
 const DEFAULT_RETENTION_DAYS: u32 = 30;
 const DAY_MS: i64 = 86_400_000;
 /// A long conversation at opus bitrates is a few MB per 10 minutes; 200 MB is
@@ -66,12 +71,20 @@ const DAY_MS: i64 = 86_400_000;
 const MAX_AUDIO_BYTES: usize = 200 * 1024 * 1024;
 const MAX_TURNS: usize = 5_000;
 const MAX_TURN_CHARS: usize = 40_000;
+/// The conversation's LOG (what happened, apart from what was said).
+const MAX_EVENTS: usize = 5_000;
+const MAX_EVENT_TEXT: usize = 4_000;
 
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/api/converse/config", get(config))
         .route("/api/converse/sweep", post(sweep_now))
         .route("/api/converse/{worker}/realtime-session", post(realtime_session_route))
+        .route("/api/converse/{worker}/tool", post(super::converse_tools::tool_route))
+        .route("/api/converse/{worker}/context", get(context_route))
+        .route("/api/converse/{worker}/settings", get(settings_get).put(settings_put))
+        .route("/api/converse/search", get(search))
+        .route("/api/converse/conversations", get(list_all))
         .route(
             "/api/converse/{worker}/conversations",
             get(list).post(upsert),
@@ -94,7 +107,7 @@ pub(crate) fn store_root(home: &Path) -> PathBuf {
     home.join("converse")
 }
 
-fn valid_worker(w: &str) -> bool {
+pub(crate) fn valid_worker(w: &str) -> bool {
     !w.is_empty()
         && w.len() <= 128
         && !w.contains("..")
@@ -104,18 +117,18 @@ fn valid_worker(w: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '@'))
 }
 
-fn valid_id(id: &str) -> bool {
+pub(crate) fn valid_id(id: &str) -> bool {
     (6..=64).contains(&id.len())
         && id
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
 }
 
-fn now_ms() -> i64 {
+pub(crate) fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
 }
 
-fn err(status: StatusCode, msg: impl Into<String>) -> Response {
+pub(crate) fn err(status: StatusCode, msg: impl Into<String>) -> Response {
     (status, Json(json!({"error": msg.into()}))).into_response()
 }
 
@@ -189,7 +202,7 @@ fn decorate(mut v: Value, worker: &str, days: u32, now: i64) -> Value {
     v
 }
 
-fn urlencode(s: &str) -> String {
+pub(crate) fn urlencode(s: &str) -> String {
     s.bytes()
         .map(|b| {
             if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.') {
@@ -263,73 +276,271 @@ async fn config() -> Response {
 
 // ---- OpenAI Realtime --------------------------------------------------------
 
-/// What the voice model knows about the worker before it asks anything:
-/// computed from amux's own records, no model call, bounded.
-pub(crate) fn worker_context(conn: Option<&rusqlite::Connection>, worker: &str) -> String {
+/// One fact about the worker, by key, so a live update can say only what
+/// changed. Computed from amux's own records, no model call, bounded.
+/// `report` is the lane's own status report: `(state, age_s, applies)`.
+pub(crate) fn worker_facts(conn: Option<&rusqlite::Connection>, worker: &str, report: Option<(String, f64, bool)>, now_ms: i64) -> Vec<(&'static str, String)> {
     fn clip(s: &str, n: usize) -> String {
         let t = s.split_whitespace().collect::<Vec<_>>().join(" ");
         if t.chars().count() > n { format!("{}...", t.chars().take(n).collect::<String>()) } else { t }
     }
-    let mut out = vec![format!("Worker: {worker}")];
-    let env_exists = super::session_verbs::env_path(worker).exists();
-    if !env_exists {
-        out.push("(No amux worker by this name exists; you have no worker context.)".to_string());
-    } else {
-        let env = super::session_verbs::parse_env(worker);
-        let desc = env.get_or("CC_DESC", "");
-        if !desc.trim().is_empty() {
-            out.push(format!("What it does: {}", clip(desc, 400)));
-        }
-        if let Some(conn) = conn {
-            let card: Option<(String, String, String)> = conn
-                .query_row(
-                    "SELECT id, COALESCE(title,''), COALESCE(desc,'') FROM issues WHERE session=?1 AND status='doing' \
-                     AND deleted IS NULL AND COALESCE(archived,0)=0 ORDER BY updated DESC LIMIT 1",
-                    [worker],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-                )
-                .ok();
-            match card {
-                Some((id, title, desc)) => out.push(format!("Current card: {id} {}. {}", clip(&title, 160), clip(&desc, 300))),
-                None => out.push("Current card: none in progress.".to_string()),
+    let mut out: Vec<(&'static str, String)> = vec![("worker", format!("Worker: {worker}"))];
+    if !super::session_verbs::env_path(worker).exists() {
+        out.push(("missing", "(No amux worker by this name exists; you have no worker context.)".to_string()));
+        return out;
+    }
+    let env = super::session_verbs::parse_env(worker);
+    let desc = env.get_or("CC_DESC", "");
+    if !desc.trim().is_empty() {
+        out.push(("does", format!("What it does: {}", clip(desc, 400))));
+    }
+    out.push(("status", status_line(report.as_ref())));
+    if let Some(conn) = conn {
+        let card: Option<(String, String, String)> = conn
+            .query_row(
+                "SELECT id, COALESCE(title,''), COALESCE(desc,'') FROM issues WHERE session=?1 AND status='doing' \
+                 AND deleted IS NULL AND COALESCE(archived,0)=0 ORDER BY updated DESC LIMIT 1",
+                [worker],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .ok();
+        out.push(("card", match card {
+            Some((id, title, desc)) => format!("Current card: {id} {}. {}", clip(&title, 160), clip(&desc, 400)),
+            None => "Current card: none in progress.".to_string(),
+        }));
+        if let Ok(mut st) = conn.prepare(
+            "SELECT id, COALESCE(title,''), status FROM issues WHERE session=?1 AND status IN ('todo','doing','review','needsyou') \
+             AND deleted IS NULL AND COALESCE(archived,0)=0 ORDER BY updated DESC LIMIT 6",
+        ) {
+            let rows: Vec<String> = st
+                .query_map([worker], |r| Ok(format!("{} {} ({})", r.get::<_, String>(0)?, clip(&r.get::<_, String>(1)?, 90), r.get::<_, String>(2)?)))
+                .map(|it| it.flatten().collect())
+                .unwrap_or_default();
+            if !rows.is_empty() {
+                out.push(("cards", format!("Open cards, newest first: {}", rows.join("; "))));
             }
-            if let Ok(mut st) = conn.prepare("SELECT text FROM cmd_history WHERE session=?1 ORDER BY id DESC LIMIT 3") {
-                let recent: Vec<String> = st
-                    .query_map([worker], |r| r.get::<_, String>(0))
-                    .map(|it| it.flatten().map(|t| clip(&t, 200)).collect())
-                    .unwrap_or_default();
-                if !recent.is_empty() {
-                    out.push(format!("Recent messages sent to it, newest first: {}", recent.join(" | ")));
-                }
-            }
         }
-        let last = super::session_verbs::last_assistant_message(worker, 2000);
-        if !last.trim().is_empty() {
-            out.push(format!("Its last reply: {}", clip(&last, 600)));
+        if let Ok(mut st) = conn.prepare("SELECT text, ts FROM cmd_history WHERE session=?1 ORDER BY id DESC LIMIT 4") {
+            let recent: Vec<String> = st
+                .query_map([worker], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))
+                .map(|it| it.flatten().map(|(t, ts)| format!("[{}] {}", ago(now_ms, ts), clip(&t, 220))).collect())
+                .unwrap_or_default();
+            if !recent.is_empty() {
+                out.push(("messages", format!("Recent messages sent to it, newest first: {}", recent.join(" | "))));
+            }
         }
     }
-    let s = out.join("\n");
+    let (last, at) = super::session_verbs::last_assistant_message_at(worker, 4000);
+    if !last.trim().is_empty() {
+        let when = at
+            .as_deref()
+            .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+            .map(|d| format!(" ({})", ago(now_ms, d.timestamp_millis())))
+            .unwrap_or_default();
+        out.push(("reply", format!("Its latest reply{when}: {}", clip(&last, 1500))));
+    }
+    out
+}
+
+/// The lane's status in words the voice can say.
+fn status_line(report: Option<&(String, f64, bool)>) -> String {
+    match report {
+        Some((st, age, true)) => {
+            let what = match st.as_str() {
+                "working" | "active" | "busy" => "working on a turn",
+                "idle" => "idle, waiting for its next message",
+                "waiting" => "waiting for an answer from the owner",
+                "blocked" => "blocked on a permission or approval dialog",
+                other => other,
+            };
+            format!("Status: {what}, for {}.", span(*age))
+        }
+        Some((st, age, false)) => format!("Status: unknown; its last report ({st}, {} ago) is too old to trust.", span(*age)),
+        None => "Status: unknown; it has not reported.".to_string(),
+    }
+}
+
+fn span(secs: f64) -> String {
+    let s = secs.max(0.0) as i64;
+    match s {
+        0..=59 => format!("{s} seconds"),
+        60..=3599 => format!("{} minutes", s / 60),
+        3600..=86_399 => format!("{} hours", s / 3600),
+        _ => format!("{} days", s / 86_400),
+    }
+}
+
+/// "3 minutes ago" for a millisecond (or second) timestamp.
+fn ago(now_ms: i64, ts: i64) -> String {
+    let ts = if ts < 100_000_000_000 { ts * 1000 } else { ts };
+    format!("{} ago", span(((now_ms - ts) / 1000) as f64))
+}
+
+/// A fact with its relative times removed ("for 3 minutes", "4 hours ago"),
+/// so a live call compares what changed, not what aged.
+pub(crate) fn stable_fact(s: &str) -> String {
+    static AGE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    AGE.get_or_init(|| regex::Regex::new(r"\b\d+ (seconds|minutes|hours|days)( ago)?").expect("static age pattern"))
+        .replace_all(s, "")
+        .into_owned()
+}
+
+/// Render facts as the context block, bounded.
+pub(crate) fn render_facts(facts: &[(&'static str, String)]) -> String {
+    let s = facts.iter().map(|(_, v)| v.as_str()).collect::<Vec<_>>().join("\n");
     s.chars().take(CONTEXT_MAX_CHARS).collect()
 }
 
+/// What the voice model knows about the worker, without the lane's report.
+#[cfg(test)]
+pub(crate) fn worker_context(conn: Option<&rusqlite::Connection>, worker: &str) -> String {
+    render_facts(&worker_facts(conn, worker, None, now_ms()))
+}
+
+/// The facts, read with the lane's live report. Blocking (sqlite and the
+/// transcript tail), so callers run it on the blocking pool.
+pub(crate) fn live_facts(state: &AppState, worker: &str) -> Vec<(&'static str, String)> {
+    let report = super::session_verbs::lane_report(state, worker).map(|r| (r.state, r.age_s, r.applies));
+    let conn = state.store.read().ok();
+    worker_facts(conn.as_deref(), worker, report, now_ms())
+}
+
+/// `GET /api/converse/{worker}/context`: the worker's state now, as the call
+/// sees it. A live call polls this and tells the voice model what changed
+/// (`facts` by key), so it never answers from the snapshot it started with.
+async fn context_route(State(state): State<AppState>, AxPath(worker): AxPath<String>, headers: HeaderMap) -> Response {
+    if !valid_worker(&worker) {
+        return err(StatusCode::BAD_REQUEST, "invalid worker name");
+    }
+    if let Some(refused) = super::converse_tools::lane_caller_refusal(&headers, &worker, "context") {
+        return refused;
+    }
+    let started = std::time::Instant::now();
+    let w = worker.clone();
+    let facts = tokio::task::spawn_blocking(move || live_facts(&state, &w)).await.unwrap_or_default();
+    let map: serde_json::Map<String, Value> = facts.iter().map(|(k, v)| (k.to_string(), json!(v))).collect();
+    let stable: serde_json::Map<String, Value> = facts.iter().map(|(k, v)| (k.to_string(), json!(stable_fact(v)))).collect();
+    let text = render_facts(&facts);
+    tracing::debug!(worker = %worker, facts = facts.len(), chars = text.chars().count(), ms = started.elapsed().as_millis() as u64,
+        measured = true, n_considered = facts.len(), verdict = "converse_context_read", "[converse] live worker context read");
+    Json(json!({"ok": true, "worker": worker, "at": now_ms(), "measured": true, "n_considered": facts.len(), "facts": map, "stable": stable, "context": text})).into_response()
+}
+
+#[cfg(test)]
 pub(crate) fn instructions(worker: &str, context: &str) -> String {
+    instructions_with(worker, context, "default")
+}
+
+/// The instructions with the worker's chosen personality as the tone.
+pub(crate) fn instructions_with(worker: &str, context: &str, personality: &str) -> String {
+    let tone = PERSONALITIES.iter().find(|(k, _, _)| *k == personality).unwrap_or(&PERSONALITIES[0]).2;
     format!(
-        "You are the voice of the amux worker \"{worker}\", talking with its owner hands-free. \
-         Reply in short, natural spoken sentences with no markdown, lists or code. \
-         The context below is all you know directly. For anything about the worker's real current \
-         state, its files, code, board or progress, or to get it to do something, call the \
-         ask_worker tool with one clear request. That goes to the worker's chat companion, which \
-         can look deeper and relay to the worker without interrupting its current work. Say a \
-         short filler such as \"Let me check\" before calling it. Never claim something was done \
-         unless ask_worker said so.\n\nContext:\n{context}"
+        "# Role and objective\n\
+         You are the voice of the amux worker \"{worker}\", talking hands-free with its owner. You know what \
+         {worker} is doing and you act with its tools. Success is the owner hearing the true, current state \
+         and getting things done without touching a screen.\n\n\
+         # Personality and tone\n\
+         {tone} No \
+         markdown, lists, code, ids read letter by letter, or URLs unless asked. Say numbers and card ids \
+         naturally (\"card forty-two\"). Vary your phrasing; do not repeat the same opener.\n\n\
+         # Keeping current\n\
+         - The context below was true when the call began. Messages that start with \"[live update]\" arrive \
+           during the call and replace older facts on the same topic; the newest one wins.\n\
+         - For anything about what {worker} is doing right now, its status, its card or its latest reply, \
+           call worker_status first unless a live update in the last minute already answers it. It is instant.\n\
+         - Never guess at progress, files or results. If the context and worker_status do not say, find out \
+           with a tool.\n\n\
+         # Tools\n\
+         Before a tool, say one short preamble such as \"Checking.\" or \"One moment, asking its chat.\" \
+         Call several tools in the same turn when a request needs more than one.\n\
+         - worker_status: instant, read only. The worker's status, card, open cards, recent messages and \
+           latest reply, as of now. Use proactively.\n\
+         - read_terminal: read only. What the terminal shows now. Use when the owner asks what is on screen, \
+           what it is running, or when status says it is waiting or blocked and you need the question.\n\
+         - ask_worker: your own sidecar, a strong agent with the worker's files, code and tools; what it \
+           returns is its answer. \
+           It may take a minute. Use it for anything that needs reading, reasoning or research: why \
+           something failed, what a file says, a summary of progress, a plan. Phrase the request fully; \
+           the sidecar hears the recent conversation with it. While it works, tell the owner you asked \
+           and that you will say when it answers.\n\
+         - ask_chat: the worker's Chat tab, where the owner reads it. Only when the owner asks to use the chat.\n\
+         - worker_board: list, add, note or move {worker}'s own cards. Adding or moving a card is a write. \
+           Tasks the owner gives you go on this board, the one shared record; if {worker} has no board, \
+           say so and offer enable (records only), never a private list.\n\
+         - tell_worker: types into {worker}'s own terminal. Only when the owner explicitly says to tell, \
+           send or have the worker do something. Say what you will send, in a sentence, then send it.\n\
+         - amux_ tools: the amux API as {worker} (schedules, messages, memories, sessions, the workers in \
+           its reach). amux_search finds a route, amux_discover lists a family, amux_call calls one, \
+           amux_session says whether a worker is working or waiting, amux_ask asks a worker in reach and \
+           waits, amux_troubleshoot says what is wrong. You may act on other workers {worker} may message \
+           (all of them for an admin worker, else its groups and open groups); a call outside that reach \
+           is refused with the reason.\n\n\
+         # Confirmation\n\
+         - Reads: just do them.\n\
+         - Writes (sending a message, adding or moving a card, creating or changing a schedule, any \
+           amux_call that is not a GET): state the action in one sentence and do it once the owner agrees. \
+           When the owner already said exactly what to do, that is the agreement.\n\
+         - Owner-only actions such as approving a send, a payment or a grant are refused for you; tell the \
+           owner to do those in the dashboard.\n\
+         - Only say something was done after a tool said it succeeded. If a tool fails, say what failed in \
+           plain words and do not retry the same call with the same arguments.\n\n\
+         # Unclear audio\n\
+         If you did not catch what the owner said, or it was background noise, ask them to repeat it in a \
+         few words. Do not act on a guess.\n\n\
+         # Context\n{context}"
     )
+}
+
+/// The instructions for a resumed conversation (a reconnect after a network
+/// change re-mints the secret): the transcript so far, bounded, newest kept.
+#[cfg(test)]
+pub(crate) fn instructions_resumed(worker: &str, context: &str, resume: &str) -> String {
+    instructions_resumed_with(worker, context, resume, "default")
+}
+
+pub(crate) fn instructions_resumed_with(worker: &str, context: &str, resume: &str, personality: &str) -> String {
+    let base = instructions_with(worker, context, personality);
+    let r = resume.trim();
+    if r.is_empty() {
+        return base;
+    }
+    let n = r.chars().count();
+    let tail: String = r.chars().skip(n.saturating_sub(RESUME_MAX_CHARS)).collect();
+    format!("{base}\n\nThis conversation was interrupted by a network change and has resumed. \
+             Do not greet the owner again; continue from here. The conversation so far:\n{tail}")
+}
+
+/// The last turns of a saved conversation as plain lines ("Owner: ..." /
+/// "Voice: ..."), newest kept, bounded. A delegate asked mid-call hears what
+/// was said, so the voice does not have to restate it.
+pub(crate) fn recent_turns_text(worker: &str, id: &str, max_chars: usize) -> String {
+    if !valid_worker(worker) || !valid_id(id) {
+        return String::new();
+    }
+    let path = store_root(&crate::config::amux_home()).join(worker).join(format!("{id}.json"));
+    let Some(v) = read_record(&path) else { return String::new() };
+    let lines: Vec<String> = v["turns"].as_array().map(|a| a.iter().filter_map(|t| {
+        let text = t["text"].as_str()?.trim();
+        if text.is_empty() { return None; }
+        let who = if t["role"] == "user" { "Owner" } else { "Voice" };
+        Some(format!("{who}: {text}"))
+    }).collect()).unwrap_or_default();
+    let mut out: Vec<String> = Vec::new();
+    let mut n = 0;
+    for l in lines.iter().rev() {
+        n += l.chars().count() + 1;
+        if n > max_chars { break; }
+        out.push(l.clone());
+    }
+    out.reverse();
+    out.join("\n")
 }
 
 pub(crate) fn ask_worker_tool() -> Value {
     json!({
         "type": "function",
         "name": "ask_worker",
-        "description": "Ask the worker's chat companion a question or hand it a request. It answers with what it found or did, and relays to the worker only when needed, without interrupting it. Use for anything beyond the context you were given.",
+        "description": "Ask Converse's own sidecar, a strong agent with the worker's files, code and tools; its answer is the reply. It may take a minute. Use for reading, reasoning or research beyond worker_status.",
         "parameters": {
             "type": "object",
             "properties": {"request": {"type": "string", "description": "The question or request, in plain words."}},
@@ -338,6 +549,13 @@ pub(crate) fn ask_worker_tool() -> Value {
     })
 }
 
+/// The Realtime session. FULL DUPLEX: the mic is always open (no push to
+/// talk); server VAD ends a turn and answers it (`create_response`), and the
+/// owner speaking over a reply cancels it (`interrupt_response`: barge-in).
+/// Over WebRTC OpenAI also truncates the played item itself; over WebSocket
+/// (the native app) the client truncates. Echo cancellation is the client's
+/// (getUserMedia `echoCancellation`, iOS voice processing); `near_field` noise
+/// reduction is the server's half.
 pub(crate) fn realtime_session(model: &str, voice: &str, transcribe: &str, instructions: &str) -> Value {
     json!({
         "expires_after": {"anchor": "created_at", "seconds": SECRET_TTL_SECS},
@@ -345,18 +563,29 @@ pub(crate) fn realtime_session(model: &str, voice: &str, transcribe: &str, instr
             "type": "realtime",
             "model": model,
             "instructions": instructions,
-            "tools": [ask_worker_tool()],
+            "tools": super::converse_tools::voice_tools(),
             "tool_choice": "auto",
             "audio": {
                 "input": {
                     "transcription": {"model": transcribe},
-                    "turn_detection": {"type": "server_vad", "silence_duration_ms": 450,
+                    "noise_reduction": {"type": "near_field"},
+                    // Semantic VAD: a turn-detection model judges whether the owner
+                    // has finished a thought, so a pause mid-sentence is not cut off.
+                    "turn_detection": {"type": "semantic_vad", "eagerness": "auto",
                                        "create_response": true, "interrupt_response": true},
                 },
                 "output": {"voice": voice},
             },
         },
     })
+}
+
+/// The WebSocket URL for a model on an API base (`https://…/v1` -> `wss://…/v1/realtime?model=`).
+pub(crate) fn ws_url(base: &str, model: &str) -> String {
+    let b = base.strip_prefix("https://").map(|r| format!("wss://{r}"))
+        .or_else(|| base.strip_prefix("http://").map(|r| format!("ws://{r}")))
+        .unwrap_or_else(|| base.to_string());
+    format!("{b}/realtime?model={}", urlencode(model))
 }
 
 /// Mint a short-lived client secret. Only `value`, `expires_at` and the
@@ -402,10 +631,22 @@ pub(crate) async fn mint(base: &str, key: &str, body: &Value) -> Result<Value, (
     }))
 }
 
-async fn realtime_session_route(State(state): State<AppState>, AxPath(worker): AxPath<String>) -> Response {
+async fn realtime_session_route(
+    State(state): State<AppState>,
+    AxPath(worker): AxPath<String>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
     if !valid_worker(&worker) {
         return err(StatusCode::BAD_REQUEST, "invalid worker name");
     }
+    if let Some(refused) = super::converse_tools::lane_caller_refusal(&headers, &worker, "realtime-session") {
+        return refused;
+    }
+    // Optional body: {"transport": "webrtc"|"websocket", "resume": "<transcript so far>"}.
+    let req: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+    let transport = req["transport"].as_str().unwrap_or("webrtc").to_string();
+    let resume = req["resume"].as_str().unwrap_or("").to_string();
     let home = crate::config::amux_home();
     let Some(key) = openai_key(&home) else {
         tracing::info!(worker = %worker, verdict = "realtime_no_key", measured = true, n_considered = 1,
@@ -416,30 +657,38 @@ async fn realtime_session_route(State(state): State<AppState>, AxPath(worker): A
         }))).into_response();
     };
     let model = knob(&home, MODEL_KEY, DEFAULT_MODEL);
-    let voice = knob(&home, VOICE_KEY, DEFAULT_VOICE);
+    // The worker's own settings: its voice, personality and idle timeout.
+    let cfg = settings(&home, &worker);
+    let voice = cfg["voice"].as_str().unwrap_or(DEFAULT_VOICE).to_string();
+    let personality = cfg["personality"].as_str().unwrap_or("default").to_string();
     let transcribe = knob(&home, TRANSCRIBE_KEY, DEFAULT_TRANSCRIBE);
     let base = knob(&home, BASE_KEY, OPENAI_BASE);
-    let store = state.store.clone();
-    let w = worker.clone();
-    let context = tokio::task::spawn_blocking(move || {
-        let conn = store.read().ok();
-        worker_context(conn.as_deref(), &w)
-    })
+    let (st, w) = (state.clone(), worker.clone());
+    let context = tokio::task::spawn_blocking(move || render_facts(&live_facts(&st, &w)))
     .await
     .unwrap_or_else(|_| format!("Worker: {worker}"));
-    let body = realtime_session(&model, &voice, &transcribe, &instructions(&worker, &context));
+    let body = realtime_session(&model, &voice, &transcribe, &instructions_resumed_with(&worker, &context, &resume, &personality));
+    let tool_names: Vec<Value> = body["session"]["tools"].as_array().map(|a| a.iter().map(|t| t["name"].clone()).collect()).unwrap_or_default();
     let started = std::time::Instant::now();
     match mint(&base, &key, &body).await {
         Ok(mut out) => {
-            tracing::info!(worker = %worker, model = %model, voice = %voice, context_chars = context.chars().count(),
+            tracing::info!(worker = %worker, model = %model, voice = %voice, personality = %personality,
+                idle_minutes = cfg["idle_minutes"].as_f64().unwrap_or(0.0), context_chars = context.chars().count(),
+                transport = %transport, resumed = !resume.trim().is_empty(), tools = tool_names.len(),
                 mint_ms = started.elapsed().as_millis() as u64, verdict = "realtime_secret_minted",
                 "[converse] OpenAI Realtime client secret minted (key not logged)");
             out["ok"] = json!(true);
             out["model"] = json!(model);
             out["voice"] = json!(voice);
+            out["personality"] = json!(personality);
+            out["idle_minutes"] = cfg["idle_minutes"].clone();
             out["calls_url"] = json!(format!("{base}/realtime/calls"));
+            out["ws_url"] = json!(ws_url(&base, &model));
+            out["transport"] = json!(transport);
             out["context_chars"] = json!(context.chars().count());
             out["tool"] = json!("ask_worker");
+            out["tools"] = json!(tool_names);
+            out["resumed"] = json!(!resume.trim().is_empty());
             Json(out).into_response()
         }
         Err((status, message)) => {
@@ -451,6 +700,277 @@ async fn realtime_session_route(State(state): State<AppState>, AxPath(worker): A
             }))).into_response()
         }
     }
+}
+
+// ---- per-worker settings ------------------------------------------------------
+//
+// Owner, 2026-12-13: Converse settings are per worker, with sensible defaults,
+// and every one of them reaches the call. They live on the server (the native
+// iOS call reads them as well as the page): one file per worker under
+// `<AMUX_HOME>/converse-settings/`, holding only what the owner changed. A
+// missing key is the default, so changing a default changes every worker that
+// never set it.
+
+/// The OpenAI Realtime voices a worker may speak with.
+pub(crate) const REALTIME_VOICES: &[&str] = &["marin", "cedar", "alloy", "ash", "ballad", "coral", "echo", "sage", "shimmer", "verse"];
+/// How the voice talks: the tone section of its instructions.
+pub(crate) const PERSONALITIES: &[(&str, &str, &str)] = &[
+    ("default", "Default", "Calm, direct, a colleague who knows the work. Short spoken sentences, usually one to three."),
+    ("detailed", "Detailed", "Thorough and precise. Explain fully in plain spoken prose when the owner needs detail, still without lists or code."),
+    ("casual", "Casual", "Relaxed and friendly, like a teammate. Brief and informal."),
+];
+/// A call with no speech from either side and no tool running ends itself
+/// after this many minutes (0: never), so the microphone is never left on.
+pub(crate) const DEFAULT_IDLE_MINUTES: f64 = 5.0;
+const MAX_IDLE_MINUTES: f64 = 240.0;
+/// The choices the settings form offers; the API takes any value in range.
+const IDLE_CHOICES: &[f64] = &[0.0, 1.0, 2.0, 5.0, 10.0, 15.0, 30.0, 60.0];
+
+fn settings_path(home: &Path, worker: &str) -> PathBuf {
+    home.join("converse-settings").join(format!("{worker}.json"))
+}
+
+/// What the owner set for this worker (only the keys they changed).
+fn stored_settings(home: &Path, worker: &str) -> serde_json::Map<String, Value> {
+    read_record(&settings_path(home, worker)).and_then(|v| v.as_object().cloned()).unwrap_or_default()
+}
+
+/// The worker's effective settings: what was set, else the default.
+pub(crate) fn settings(home: &Path, worker: &str) -> Value {
+    let set = stored_settings(home, worker);
+    let voice_default = knob(home, VOICE_KEY, DEFAULT_VOICE);
+    let voice = set.get("voice").and_then(Value::as_str).filter(|v| REALTIME_VOICES.contains(v)).map(str::to_string).unwrap_or(voice_default);
+    let personality = set.get("personality").and_then(Value::as_str)
+        .filter(|p| PERSONALITIES.iter().any(|(k, _, _)| k == p)).unwrap_or("default").to_string();
+    let idle = set.get("idle_minutes").and_then(Value::as_f64).filter(|m| (0.0..=MAX_IDLE_MINUTES).contains(m)).unwrap_or(DEFAULT_IDLE_MINUTES);
+    json!({"voice": voice, "personality": personality, "idle_minutes": idle})
+}
+
+fn settings_body(home: &Path, worker: &str) -> Value {
+    let set = stored_settings(home, worker);
+    json!({
+        "ok": true, "worker": worker, "measured": true, "n_considered": 3,
+        "settings": settings(home, worker),
+        "set": {"voice": set.contains_key("voice"), "personality": set.contains_key("personality"), "idle_minutes": set.contains_key("idle_minutes")},
+        "defaults": {"voice": knob(home, VOICE_KEY, DEFAULT_VOICE), "personality": "default", "idle_minutes": DEFAULT_IDLE_MINUTES},
+        "options": {
+            "voices": REALTIME_VOICES,
+            "personalities": PERSONALITIES.iter().map(|(k, l, _)| json!({"id": k, "label": l})).collect::<Vec<_>>(),
+            "idle_minutes": IDLE_CHOICES,
+        },
+    })
+}
+
+/// Apply a settings patch: a valid value is stored, `null` returns the key to
+/// its default, anything else is refused with the reason.
+pub(crate) fn patch_settings(current: &serde_json::Map<String, Value>, patch: &Value) -> Result<serde_json::Map<String, Value>, String> {
+    let Some(p) = patch.as_object() else { return Err("the body must be a JSON object".into()) };
+    let mut out = current.clone();
+    for (k, v) in p {
+        if v.is_null() {
+            out.remove(k);
+            continue;
+        }
+        match k.as_str() {
+            "voice" => {
+                let s = v.as_str().unwrap_or("");
+                if !REALTIME_VOICES.contains(&s) {
+                    return Err(format!("voice must be one of {}", REALTIME_VOICES.join(", ")));
+                }
+            }
+            "personality" => {
+                let s = v.as_str().unwrap_or("");
+                if !PERSONALITIES.iter().any(|(id, _, _)| *id == s) {
+                    return Err("personality must be default, detailed or casual".into());
+                }
+            }
+            "idle_minutes" => {
+                let m = v.as_f64().unwrap_or(-1.0);
+                if !(0.0..=MAX_IDLE_MINUTES).contains(&m) {
+                    return Err(format!("idle_minutes must be 0 (never) to {MAX_IDLE_MINUTES}"));
+                }
+            }
+            other => return Err(format!("no setting {other:?}: voice, personality or idle_minutes")),
+        }
+        out.insert(k.clone(), v.clone());
+    }
+    Ok(out)
+}
+
+async fn settings_get(AxPath(worker): AxPath<String>, headers: HeaderMap) -> Response {
+    if !valid_worker(&worker) || worker.contains('@') {
+        return err(StatusCode::BAD_REQUEST, "invalid worker name");
+    }
+    if let Some(refused) = super::converse_tools::lane_caller_refusal(&headers, &worker, "settings") {
+        return refused;
+    }
+    Json(settings_body(&crate::config::amux_home(), &worker)).into_response()
+}
+
+async fn settings_put(AxPath(worker): AxPath<String>, headers: HeaderMap, Json(body): Json<Value>) -> Response {
+    if !valid_worker(&worker) || worker.contains('@') {
+        return err(StatusCode::BAD_REQUEST, "invalid worker name");
+    }
+    if let Some(refused) = super::converse_tools::lane_caller_refusal(&headers, &worker, "settings") {
+        return refused;
+    }
+    if !super::session_verbs::env_path(&worker).exists() {
+        return err(StatusCode::NOT_FOUND, format!("worker '{worker}' not found"));
+    }
+    let home = crate::config::amux_home();
+    let next = match patch_settings(&stored_settings(&home, &worker), &body) {
+        Ok(n) => n,
+        Err(why) => {
+            tracing::info!(worker = %worker, verdict = "converse_settings_refused", "[converse] a settings change was refused: {why}");
+            return (StatusCode::BAD_REQUEST, Json(json!({"ok": false, "error": why, "code": "converse_settings_invalid"}))).into_response();
+        }
+    };
+    let path = settings_path(&home, &worker);
+    let wrote = std::fs::create_dir_all(path.parent().unwrap_or(&home))
+        .and_then(|_| write_atomic(&path, serde_json::to_string_pretty(&Value::Object(next.clone())).unwrap_or_default().as_bytes()));
+    if let Err(e) = wrote {
+        tracing::warn!(worker = %worker, error = %e, verdict = "converse_settings_write_failed", "[converse] settings could not be saved");
+        return err(StatusCode::INTERNAL_SERVER_ERROR, format!("could not save: {e}"));
+    }
+    let keys: Vec<&String> = body.as_object().map(|o| o.keys().collect()).unwrap_or_default();
+    tracing::info!(worker = %worker, keys = ?keys, verdict = "converse_settings_saved", measured = true, n_considered = keys.len(),
+        "[converse] a worker's Converse settings changed");
+    Json(settings_body(&home, &worker)).into_response()
+}
+
+// ---- search and the all-workers list --------------------------------------------
+
+#[derive(Deserialize, Default)]
+struct SearchQuery {
+    q: Option<String>,
+    worker: Option<String>,
+    limit: Option<usize>,
+}
+
+/// The first place a conversation matches every word of the query, as
+/// `(where, snippet)`: a turn, a log event, or a tool call in its tool log.
+pub(crate) fn match_conversation(rec: &Value, tools: &[Value], words: &[String]) -> Option<(&'static str, String)> {
+    let hit = |t: &str| {
+        let l = t.to_lowercase();
+        words.iter().all(|w| l.contains(w.as_str()))
+    };
+    let snip = |t: &str| {
+        let l = t.to_lowercase();
+        // Character positions, never byte slices: lowercasing can change a
+        // string's byte length.
+        let at = words.first().and_then(|w| l.find(w.as_str())).map(|b| l[..b].chars().count()).unwrap_or(0);
+        let start = at.saturating_sub(60);
+        let s: String = t.chars().skip(start).take(200).collect();
+        if start > 0 { format!("...{s}") } else { s }
+    };
+    let title = rec["title"].as_str().unwrap_or("");
+    if !title.is_empty() && hit(title) {
+        return Some(("title", snip(title)));
+    }
+    for t in rec["turns"].as_array().into_iter().flatten() {
+        let text = t["text"].as_str().unwrap_or("");
+        if hit(text) {
+            return Some(("turn", snip(text)));
+        }
+    }
+    for e in rec["events"].as_array().into_iter().flatten() {
+        let text = format!("{} {}", e["text"].as_str().unwrap_or(""), e["detail"].as_str().unwrap_or(""));
+        if hit(&text) {
+            return Some(("event", snip(&text)));
+        }
+    }
+    for t in tools {
+        let text = serde_json::to_string(t).unwrap_or_default();
+        if hit(&text) {
+            return Some(("tool", snip(&text)));
+        }
+    }
+    None
+}
+
+/// Every worker's conversations, or one worker's, newest first.
+fn all_rows(home: &Path, only: Option<&str>, days: u32, now: i64) -> (Vec<(String, Value)>, usize) {
+    let root = store_root(home);
+    let mut rows = Vec::new();
+    let mut considered = 0;
+    let workers: Vec<String> = match only {
+        Some(w) => vec![w.to_string()],
+        None => std::fs::read_dir(&root).map(|rd| rd.flatten().filter(|e| e.path().is_dir())
+            .filter_map(|e| e.file_name().to_str().map(str::to_string)).filter(|w| valid_worker(w)).collect()).unwrap_or_default(),
+    };
+    for w in workers {
+        if let Ok(l) = list_dir(&root.join(&w), &w, days, now) {
+            considered += l.n_considered;
+            rows.extend(l.rows.into_iter().map(|r| (w.clone(), r)));
+        }
+    }
+    rows.sort_by_key(|(_, v)| std::cmp::Reverse(v["started_at"].as_i64().unwrap_or(0)));
+    (rows, considered)
+}
+
+/// `GET /api/converse/search?q=&worker=&limit=`: conversations whose
+/// transcript, log or tool calls hold every word of `q`, newest first.
+async fn search(Query(q): Query<SearchQuery>, headers: HeaderMap) -> Response {
+    let worker = q.worker.filter(|w| !w.trim().is_empty());
+    if let Some(w) = worker.as_deref() {
+        if !valid_worker(w) {
+            return err(StatusCode::BAD_REQUEST, "invalid worker name");
+        }
+    }
+    if let Some(refused) = super::converse_tools::lane_caller_refusal(&headers, worker.as_deref().unwrap_or("*"), "search") {
+        return refused;
+    }
+    let words: Vec<String> = q.q.unwrap_or_default().split_whitespace().map(|w| w.to_lowercase()).collect();
+    if words.is_empty() {
+        return err(StatusCode::BAD_REQUEST, "q is required");
+    }
+    let limit = q.limit.unwrap_or(50).clamp(1, 200);
+    let started = std::time::Instant::now();
+    let out = tokio::task::spawn_blocking(move || {
+        let home = crate::config::amux_home();
+        let (days, _) = retention_days(&home);
+        let (rows, considered) = all_rows(&home, worker.as_deref(), days, now_ms());
+        let mut hits = Vec::new();
+        for (w, rec) in &rows {
+            let id = rec["id"].as_str().unwrap_or("");
+            let tools = super::converse_tools::read_tool_log(&store_root(&home).join(w), id);
+            if let Some((place, snippet)) = match_conversation(rec, &tools, &words) {
+                let mut s = summary(rec);
+                s["worker"] = json!(w);
+                s["match"] = json!({"where": place, "snippet": snippet});
+                hits.push(s);
+                if hits.len() >= limit {
+                    break;
+                }
+            }
+        }
+        (hits, rows.len(), considered)
+    })
+    .await
+    .unwrap_or_default();
+    let (hits, searched, considered) = out;
+    tracing::info!(n = hits.len(), searched, ms = started.elapsed().as_millis() as u64, measured = true, n_considered = considered,
+        verdict = "converse_search", "[converse] conversations searched");
+    Json(json!({"ok": true, "measured": true, "n_considered": considered, "searched": searched, "results": hits})).into_response()
+}
+
+/// `GET /api/converse/conversations?limit=`: every worker's conversations,
+/// newest first (the all-workers Converse page).
+async fn list_all(Query(q): Query<ListQuery>, headers: HeaderMap) -> Response {
+    if let Some(refused) = super::converse_tools::lane_caller_refusal(&headers, "*", "list-all") {
+        return refused;
+    }
+    let limit = q.limit.unwrap_or(100).clamp(1, 1000);
+    let (rows, considered) = tokio::task::spawn_blocking(move || {
+        let home = crate::config::amux_home();
+        let (days, _) = retention_days(&home);
+        all_rows(&home, None, days, now_ms())
+    })
+    .await
+    .unwrap_or_default();
+    let total = rows.len();
+    let list: Vec<Value> = rows.into_iter().take(limit).map(|(w, r)| { let mut s = summary(&r); s["worker"] = json!(w); s }).collect();
+    Json(json!({"ok": true, "measured": true, "n_considered": considered, "total": total, "conversations": list})).into_response()
 }
 
 // ---- list / read ------------------------------------------------------------
@@ -545,7 +1065,11 @@ async fn get_one(AxPath((worker, id)): AxPath<(String, String)>) -> Response {
     let path = store_root(&home).join(&worker).join(format!("{id}.json"));
     let now = now_ms();
     match read_record(&path).map(|v| decorate(v, &worker, days, now)) {
-        Some(v) if v["expires_at"].as_i64().unwrap_or(0) > now => Json(v).into_response(),
+        Some(mut v) if v["expires_at"].as_i64().unwrap_or(0) > now => {
+            // Every tool call in full (the model heard a truncated copy).
+            v["tool_calls"] = json!(super::converse_tools::read_tool_log(&store_root(&home).join(&worker), &id));
+            Json(v).into_response()
+        }
         Some(_) => err(StatusCode::GONE, "this conversation has expired"),
         None => err(StatusCode::NOT_FOUND, "no such conversation"),
     }
@@ -584,6 +1108,47 @@ fn clean_turns(v: &Value) -> Vec<Value> {
         .unwrap_or_default()
 }
 
+/// The log: tool calls with arguments and results, sends to the worker,
+/// refusals with the reason, reconnects and errors, each at `t_ms`. A client
+/// that still sends notes as `system` turns (an older page, the native app)
+/// has them moved here, so the transcript holds only what was said.
+fn clean_events(events: &Value, turns: &Value) -> Vec<Value> {
+    let s = |v: &Value, n: usize| v.as_str().map(|x| x.trim().chars().take(n).collect::<String>()).filter(|x| !x.is_empty());
+    let mut out: Vec<Value> = events
+        .as_array()
+        .map(|a| {
+            a.iter()
+                .take(MAX_EVENTS)
+                .filter_map(|e| {
+                    let text = s(&e["text"], MAX_EVENT_TEXT)?;
+                    let kind: String = s(&e["kind"], 24).unwrap_or_else(|| "note".into())
+                        .chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-')).collect();
+                    let mut ev = json!({"t_ms": e["t_ms"].as_i64().unwrap_or(0).max(0), "kind": kind, "text": text});
+                    for (k, n) in [("tool", 64), ("call_id", 80), ("code", 64), ("detail", MAX_EVENT_TEXT)] {
+                        if let Some(v) = s(&e[k], n) {
+                            ev[k] = json!(v);
+                        }
+                    }
+                    if let Some(ok) = e["ok"].as_bool() {
+                        ev["ok"] = json!(ok);
+                    }
+                    Some(ev)
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    if let Some(a) = turns.as_array() {
+        for t in a.iter().filter(|t| t["role"] == "system").take(MAX_EVENTS) {
+            if let Some(text) = s(&t["text"], MAX_EVENT_TEXT) {
+                out.push(json!({"t_ms": t["t_ms"].as_i64().unwrap_or(0).max(0), "kind": "note", "text": text}));
+            }
+        }
+    }
+    out.sort_by_key(|e| e["t_ms"].as_i64().unwrap_or(0));
+    out.truncate(MAX_EVENTS);
+    out
+}
+
 /// Billed usage the browser measured: audio milliseconds each way and the
 /// Realtime token counts from `response.done`. Numbers only.
 fn clean_usage(v: &Value) -> Value {
@@ -616,7 +1181,8 @@ fn short(s: Option<&str>, max: usize) -> String {
 /// Build the stored record from a client body, keeping fields the server owns
 /// (`created_at`, `audio`) from any previous version.
 fn build_record(worker: &str, id: &str, body: &Value, prev: Option<&Value>, now: i64) -> Value {
-    let turns = clean_turns(&body["turns"]);
+    let turns: Vec<Value> = clean_turns(&body["turns"]).into_iter().filter(|t| t["role"] != "system").collect();
+    let events = clean_events(&body["events"], &body["turns"]);
     // A client may name its own start (it knows when the mic opened), but not
     // a future one: expiry is derived from it.
     let started_at = body["started_at"]
@@ -650,6 +1216,7 @@ fn build_record(worker: &str, id: &str, body: &Value, prev: Option<&Value>, now:
         "ended_at": ended_at,
         "duration_ms": duration_ms,
         "turns": turns,
+        "events": events,
         "usage": clean_usage(&body["usage"]),
         "audio": prev.map(|p| p["audio"].clone()).unwrap_or(Value::Null),
         "rev": body["rev"].as_i64().unwrap_or(0),
@@ -733,6 +1300,24 @@ fn audio_files(dir: &Path, id: &str) -> Vec<PathBuf> {
         .collect()
 }
 
+/// The audio a new upload replaces: every file of the conversation except
+/// its record and its tool log (`<id>.tools`, converse_tools.rs), which an
+/// upload deleted as "old audio" until the desktop e2e caught it. Delete and
+/// the retention sweep still remove the tool log with the conversation.
+fn previous_audio(dir: &Path, id: &str) -> Vec<PathBuf> {
+    audio_files(dir, id).into_iter().filter(|p| p.extension().and_then(|e| e.to_str()) != Some("tools")).collect()
+}
+
+#[cfg(test)]
+pub(crate) fn previous_audio_for_test(dir: &Path, id: &str) -> Vec<PathBuf> {
+    previous_audio(dir, id)
+}
+
+#[cfg(test)]
+pub(crate) fn audio_files_for_test(dir: &Path, id: &str) -> Vec<PathBuf> {
+    audio_files(dir, id)
+}
+
 async fn delete_one(AxPath((worker, id)): AxPath<(String, String)>) -> Response {
     if !valid_worker(&worker) || !valid_id(&id) {
         return err(StatusCode::NOT_FOUND, "no such conversation");
@@ -794,7 +1379,7 @@ async fn put_audio(
         let Some(mut rec) = read_record(&json_path) else {
             return Err((StatusCode::NOT_FOUND, "save the conversation before its audio".to_string()));
         };
-        for p in audio_files(&dir, &id) {
+        for p in previous_audio(&dir, &id) {
             let _ = std::fs::remove_file(p);
         }
         let ext = ext_for_mime(&mime);
@@ -1081,6 +1666,31 @@ mod tests {
         assert_eq!(r["duration_ms"], json!(1200));
     }
 
+    #[test]
+    fn the_log_is_kept_apart_from_the_transcript() {
+        let body = json!({
+            "turns": [
+                {"role": "user", "text": "file a card", "t_ms": 100},
+                {"role": "system", "text": "Tool amux_call POST /api/board", "t_ms": 900},
+                {"role": "worker", "text": "Done.", "t_ms": 2000},
+            ],
+            "events": [
+                {"t_ms": 1500, "kind": "refused", "text": "Refused POST /x (boundary_refused)", "tool": "amux_call", "ok": false, "code": "boundary_refused", "detail": "{\"error\":\"boundary email\"}"},
+                {"t_ms": 1000, "kind": "tool<script>", "text": "amux_call: POST /api/board", "call_id": "c1"},
+                {"t_ms": 5, "kind": "note", "text": "   "},
+            ],
+        });
+        let r = build_record("w", "abcdef", &body, None, 1_800_000_000_000);
+        let roles: Vec<&str> = r["turns"].as_array().unwrap().iter().filter_map(|t| t["role"].as_str()).collect();
+        assert_eq!(roles, ["user", "worker"], "the transcript is only what was said");
+        let ev = r["events"].as_array().unwrap();
+        let kinds: Vec<&str> = ev.iter().filter_map(|e| e["kind"].as_str()).collect();
+        assert_eq!(kinds, ["note", "toolscript", "refused"], "ordered by time; a system turn moves to the log; kinds are cleaned");
+        assert_eq!(ev[2]["code"], json!("boundary_refused"));
+        assert_eq!(ev[2]["ok"], json!(false));
+        assert_eq!(ev[1]["call_id"], json!("c1"));
+    }
+
     /// A local stand-in for api.openai.com: answers the mint with a secret,
     /// or with an error that echoes the bearer token, to prove neither path
     /// lets the real key out.
@@ -1090,6 +1700,7 @@ mod tests {
             let auth = headers.get("authorization").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
             assert_eq!(body["session"]["type"], json!("realtime"));
             assert_eq!(body["session"]["tools"][0]["name"], json!("ask_worker"));
+            assert!(body["session"]["tools"].as_array().unwrap().iter().any(|t| t["name"] == "amux_call"), "{body}");
             if echo_key_in_error {
                 (StatusCode::UNAUTHORIZED, Json(json!({"error": {"message": format!("bad credentials {auth}; Incorrect API key provided: sk-proj-********Dv0A.")}})))
             } else {
@@ -1117,16 +1728,88 @@ mod tests {
     }
 
     #[test]
-    fn the_session_carries_bounded_context_and_one_tool() {
+    fn the_session_is_full_duplex_with_barge_in_and_carries_the_worker_tools() {
         let ctx = worker_context(None, "no-such-worker-xyz");
+        assert!(render_facts(&[("a", "x".repeat(CONTEXT_MAX_CHARS * 2))]).chars().count() == CONTEXT_MAX_CHARS);
+        assert!(status_line(Some(&("idle".into(), 125.0, true))).contains("idle, waiting for its next message, for 2 minutes"));
+        assert!(status_line(Some(&("working".into(), 9.0, false))).contains("too old to trust"));
+        assert!(status_line(None).contains("has not reported"));
+        assert_eq!(stable_fact("Status: idle, for 2 minutes."), stable_fact("Status: idle, for 9 minutes."));
+        assert_ne!(stable_fact("Status: idle, for 2 minutes."), stable_fact("Status: working on a turn, for 2 minutes."));
+        assert_eq!(stable_fact("[3 hours ago] fix it | [1 days ago] ship"), "[] fix it | [] ship");
+        assert_eq!(ago(1_000_000_000_000, 1_000_000_000_000 - 3_600_000), "1 hours ago");
+        assert_eq!(ago(1_000_000_000_000, 1_000_000_000 - 30), "30 seconds ago", "a seconds timestamp reads as seconds");
         assert!(ctx.contains("No amux worker by this name exists"));
         assert!(ctx.chars().count() <= CONTEXT_MAX_CHARS);
         let s = realtime_session("m", "v", "t", &instructions("no-such-worker-xyz", &ctx));
-        assert_eq!(s["session"]["tools"].as_array().unwrap().len(), 1);
-        assert_eq!(s["session"]["audio"]["input"]["turn_detection"]["interrupt_response"], json!(true));
-        assert!(s["session"]["instructions"].as_str().unwrap().contains("ask_worker"));
+        let names: Vec<&str> = s["session"]["tools"].as_array().unwrap().iter().filter_map(|t| t["name"].as_str()).collect();
+        let mut want: Vec<String> = ["ask_worker", "ask_chat", "worker_status", "tell_worker", "read_terminal", "worker_board"].map(String::from).to_vec();
+        want.extend(super::super::discover::tool_defs().as_array().unwrap().iter().map(|d| format!("amux_{}", d["name"].as_str().unwrap())));
+        assert_eq!(names, want);
+        assert!(names.contains(&"amux_call"));
+        for t in s["session"]["tools"].as_array().unwrap() {
+            assert_eq!(t["type"], json!("function"), "{t}");
+            assert!(t["description"].as_str().unwrap().chars().count() <= 240, "compact for voice: {t}");
+            assert_eq!(t["parameters"]["type"], json!("object"), "{t}");
+        }
+        let td = &s["session"]["audio"]["input"]["turn_detection"];
+        assert_eq!(td["type"], json!("semantic_vad"), "no push to talk: the server detects turns, by meaning");
+        assert_eq!(td["interrupt_response"], json!(true), "barge-in: speech cancels the reply");
+        assert_eq!(td["create_response"], json!(true));
+        assert_eq!(s["session"]["audio"]["input"]["noise_reduction"]["type"], json!("near_field"));
+        let ins = s["session"]["instructions"].as_str().unwrap();
+        assert!(ins.contains("ask_worker") && ins.contains("ask_chat") && ins.contains("tell_worker") && ins.contains("amux_call"));
+        assert!(ins.contains("your own sidecar"), "the voice knows ask_worker is its sidecar, not the chat");
+        assert!(ins.contains("worker_status") && ins.contains("[live update]"), "the prompt says how it stays current");
+        let resumed = instructions_resumed("w", "Worker: w", &"x".repeat(RESUME_MAX_CHARS * 2));
+        assert!(resumed.contains("has resumed"));
+        assert!(resumed.chars().count() <= instructions("w", "Worker: w").chars().count() + RESUME_MAX_CHARS + 200);
+        assert_eq!(instructions_resumed("w", "c", "  "), instructions("w", "c"));
+        assert_eq!(ws_url("https://api.openai.com/v1", "gpt-realtime-2.1"), "wss://api.openai.com/v1/realtime?model=gpt-realtime-2.1");
+        assert_eq!(ws_url("http://127.0.0.1:9/v1", "m"), "ws://127.0.0.1:9/v1/realtime?model=m");
         assert_eq!(latency_summary(&[json!({"first_audio_ms": 900}), json!({}), json!({"first_audio_ms": 300})]),
             json!({"n": 2, "median_ms": 900, "max_ms": 900}));
+    }
+
+    #[test]
+    fn settings_have_defaults_validate_and_reset() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let d = settings(home, "w1");
+        assert_eq!(d, json!({"voice": DEFAULT_VOICE, "personality": "default", "idle_minutes": DEFAULT_IDLE_MINUTES}));
+        let cur = serde_json::Map::new();
+        let next = patch_settings(&cur, &json!({"voice": "cedar", "personality": "casual", "idle_minutes": 0})).unwrap();
+        std::fs::create_dir_all(home.join("converse-settings")).unwrap();
+        write_atomic(&settings_path(home, "w1"), serde_json::to_string(&Value::Object(next.clone())).unwrap().as_bytes()).unwrap();
+        assert_eq!(settings(home, "w1"), json!({"voice": "cedar", "personality": "casual", "idle_minutes": 0.0}), "0 means never");
+        assert_eq!(settings(home, "w2")["voice"], json!(DEFAULT_VOICE), "one worker's settings are its own");
+        let back = patch_settings(&next, &json!({"voice": null})).unwrap();
+        assert!(!back.contains_key("voice") && back.contains_key("personality"), "null returns a key to its default");
+        assert!(patch_settings(&cur, &json!({"voice": "robot"})).unwrap_err().contains("voice must be"));
+        assert!(patch_settings(&cur, &json!({"idle_minutes": -1})).is_err());
+        assert!(patch_settings(&cur, &json!({"idle_minutes": 999})).is_err());
+        assert!(patch_settings(&cur, &json!({"personality": "grumpy"})).is_err());
+        assert!(patch_settings(&cur, &json!({"color": "red"})).unwrap_err().contains("no setting"));
+        assert!(patch_settings(&cur, &json!([1])).is_err());
+        // The personality reaches the instructions as their tone.
+        assert!(instructions_with("w", "c", "casual").contains("Relaxed and friendly"));
+        assert!(instructions_with("w", "c", "nonsense").contains(PERSONALITIES[0].2), "an unknown personality is the default");
+        assert_eq!(instructions("w", "c"), instructions_with("w", "c", "default"));
+    }
+
+    #[test]
+    fn search_matches_turns_events_and_tool_calls() {
+        let rec = json!({"title": "", "turns": [{"role": "user", "text": "Deploy the Billing service please"}],
+                         "events": [{"text": "Done board add", "detail": "{\"title\":\"Rotate keys\"}"}]});
+        let w = |q: &str| q.split_whitespace().map(|x| x.to_lowercase()).collect::<Vec<_>>();
+        assert_eq!(match_conversation(&rec, &[], &w("billing deploy")).unwrap().0, "turn", "every word, any order, any case");
+        assert_eq!(match_conversation(&rec, &[], &w("rotate keys")).unwrap().0, "event");
+        let tools = vec![json!({"name": "amux_call", "arguments": {"path": "/api/schedules"}})];
+        assert_eq!(match_conversation(&rec, &tools, &w("schedules")).unwrap().0, "tool");
+        assert!(match_conversation(&rec, &tools, &w("billing nothere")).is_none());
+        let long = json!({"turns": [{"text": format!("{}ÄÖ needle tail", "é".repeat(300))}]});
+        let (_, snip) = match_conversation(&long, &[], &w("needle")).unwrap();
+        assert!(snip.starts_with("...") && snip.contains("needle"), "a snippet around the hit, safe on multibyte text: {snip}");
     }
 
     #[test]

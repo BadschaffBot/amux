@@ -221,9 +221,12 @@ pub(crate) fn wake_enabled_in(home: &std::path::Path, lane: &str, process: Optio
 }
 
 fn wake_enabled(lane: &str) -> bool {
-    let process = std::env::var(WAKE_KEY).ok();
+    let process = crate::environment::process(WAKE_KEY);
     wake_enabled_in(&crate::api::session_verbs::home(), lane, process.as_deref())
 }
+
+/// The emitter of an event whose caller showed no identity and no owner bearer.
+const UNATTRIBUTED_EMITTER: &str = "unattributed";
 
 fn actor_of(headers: &HeaderMap) -> String {
     super::org::local_member_actor(headers)
@@ -545,7 +548,7 @@ async fn raise_in_store(
 // Signal subscriptions: event-driven worker coordination
 // ---------------------------------------------------------------------------
 
-fn ensure_subscription_tables(conn: &Connection) -> rusqlite::Result<()> {
+pub(crate) fn ensure_subscription_tables(conn: &Connection) -> rusqlite::Result<()> {
     conn.execute_batch(include_str!(
         "../../migrations/0130_signal_subscriptions.sql"
     ))?;
@@ -1074,6 +1077,7 @@ struct EmitBody {
 /// its next tick.
 async fn emit_custom_signal(
     State(state): State<AppState>,
+    axum::extract::OriginalUri(uri): axum::extract::OriginalUri,
     headers: HeaderMap,
     Json(body): Json<EmitBody>,
 ) -> Response {
@@ -1081,6 +1085,35 @@ async fn emit_custom_signal(
         return reply(StatusCode::BAD_REQUEST, json!({"error": "type is required"}));
     }
     let emitter = actor_of(&headers);
+    // Dropping the worker header does not make a caller the owner
+    // (amux-security, 2026-11-23): with no worker or member identity and no
+    // owner bearer it emits as UNATTRIBUTED_EMITTER, so the rules below keep it
+    // from naming a source or session and from firing anyone's subscriptions.
+    let emitter = if emitter.is_empty()
+        && state.auth_token.is_some()
+        && !super::auth::has_owner_token(&state, &headers, &uri)
+    {
+        UNATTRIBUTED_EMITTER.to_string()
+    } else {
+        emitter
+    };
+    // A worker or member emits as itself (amux-security, 2026-11-19): it may
+    // not name another source or session, so it cannot pass its text off as
+    // email.received, deploy.wake or another lane's event. The owner, with no
+    // worker header, keeps naming both freely.
+    if !emitter.is_empty() {
+        for (field, named) in [("source", &body.source), ("session", &body.session)] {
+            if !named.is_empty() && named != &emitter {
+                tracing::warn!(target: "amux::signals", emitter = %emitter, field, named = %named, event_type = %body.event_type,
+                    measured = true, n_considered = 1, verdict = "emit_impersonation_refused",
+                    "a worker tried to emit an event as someone else");
+                return reply(StatusCode::FORBIDDEN, json!({
+                    "error": format!("a worker emits as itself: {field} must be empty or {emitter}"),
+                    "code": "emit_as_self",
+                }));
+            }
+        }
+    }
     let source = if body.source.is_empty() {
         emitter.clone()
     } else {
@@ -1091,6 +1124,15 @@ async fn emit_custom_signal(
     } else {
         body.session.clone()
     };
+    // Who emitted it travels with the event, so dispatch can keep a worker's
+    // event to that worker's own subscriptions.
+    let mut data = body.data.clone();
+    if !emitter.is_empty() {
+        if !data.is_object() {
+            data = if data.is_null() { json!({}) } else { json!({ "value": data }) };
+        }
+        data[EMITTED_BY] = json!(emitter);
+    }
     static EMITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let idem = format!("emit:{}:{}:{}", std::process::id(), chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0),
         EMITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
@@ -1098,7 +1140,7 @@ async fn emit_custom_signal(
         &state.store,
         &session,
         &body.event_type,
-        Some(body.data.clone()),
+        Some(data),
         Some(idem.clone()),
         &source,
     )
@@ -1132,9 +1174,9 @@ struct CatalogQuery {
 /// Every event type a subscription can listen to (event_subs::catalog).
 async fn event_catalog(State(state): State<AppState>, Query(q): Query<CatalogQuery>) -> Response {
     let days = q.days.unwrap_or(7).clamp(1, 90);
-    match state.store.read_async(move |conn| Ok(super::event_subs::catalog(conn, days)?)).await {
+    match super::event_subs::catalog_served(&state, days).await {
         Ok(v) => reply(StatusCode::OK, v),
-        Err(e) => reply(StatusCode::INTERNAL_SERVER_ERROR, json!({"measured": false, "why_unmeasured": e.to_string()})),
+        Err(e) => reply(StatusCode::INTERNAL_SERVER_ERROR, json!({"measured": false, "why_unmeasured": e})),
     }
 }
 
@@ -1283,8 +1325,16 @@ pub(crate) fn load_live_subs(conn: &Connection) -> rusqlite::Result<Vec<LiveSub>
 pub(crate) fn sub_matches(sub: &LiveSub, event_type: &str, session: &str, source: &str, ev: &Value) -> bool {
     glob_matches(&sub.pattern, event_type)
         && (sub.source_filter.is_empty() || glob_matches(&sub.source_filter, source))
-        && (sub.session_filter.is_empty() || glob_matches(&sub.session_filter, session))
+        && session_filter_matches(&sub.session_filter, session)
         && super::event_subs::filter_matches(&sub.filter, ev)
+}
+
+/// A session filter is one glob or a comma-separated list of them (the
+/// schedule editor's `trigger_sessions` is written "backend, ts-gke"). Empty
+/// matches every session.
+pub(crate) fn session_filter_matches(filter: &str, session: &str) -> bool {
+    let mut globs = filter.split(',').map(str::trim).filter(|g| !g.is_empty()).peekable();
+    globs.peek().is_none() || globs.any(|g| glob_matches(g, session))
 }
 
 fn render_template(template: &str, event_type: &str, data: &Value) -> String {
@@ -1353,6 +1403,17 @@ fn default_text(sub: &LiveSub, event_type: &str, ev: &Value) -> String {
 /// One event through every live subscription. `subs` is the batch's list and
 /// is updated in place (last fire time, thread root), so a burst inside one
 /// batch dedupes the same as one spread over several.
+/// The data key naming the worker that emitted an event through
+/// POST /api/subscriptions/emit. Harness-emitted events never carry it.
+pub(crate) const EMITTED_BY: &str = "_emitted_by";
+
+/// Whether a worker-emitted event may fire `sub`: only a subscription that
+/// worker made, or one that sends to that worker. The owner's subscriptions
+/// and other lanes' never take a worker's event as theirs.
+pub(crate) fn worker_event_reaches(sub: &LiveSub, emitted_by: &str) -> bool {
+    sub.owner == emitted_by || (sub.action == "send" && sub.action_target == emitted_by)
+}
+
 pub(crate) async fn dispatch_one(
     state: &AppState,
     subs: &mut [LiveSub],
@@ -1365,8 +1426,15 @@ pub(crate) async fn dispatch_one(
     let ev = super::event_subs::event_view(event_type, session, source, data);
     let now = chrono::Utc::now().timestamp();
     let mut fired = Vec::new();
+    let emitted_by = data.get(EMITTED_BY).and_then(Value::as_str).unwrap_or("");
     for sub in subs.iter_mut() {
         if !sub_matches(sub, event_type, session, source, &ev) {
+            continue;
+        }
+        if !emitted_by.is_empty() && !worker_event_reaches(sub, emitted_by) {
+            tracing::info!(target: "amux::signals", subscription = %sub.name, emitted_by, event_type,
+                measured = true, n_considered = 1, verdict = "worker_event_held_to_emitter",
+                "a worker-emitted event did not fire a subscription that is not that worker's");
             continue;
         }
         let key = super::event_subs::fill(&sub.dedupe_key, &ev);
@@ -1434,7 +1502,7 @@ async fn act(state: &AppState, sub: &mut LiveSub, event_id: Option<i64>, event_t
     let outcome = match sub.action.as_str() {
         "send" => execute_send_action(state, sub.id, &sub.action_target, &send_sender(&sub.owner, &sub.action_target), &text).await,
         "board" => execute_board_action(state, &sub.action_target, event_type, &text).await,
-        "schedule" => execute_schedule_action(state, &sub.action_target).await,
+        "schedule" => execute_schedule_action(state, &sub.action_target, ev).await,
         "shell" => execute_shell_action(&sub.action_target, &text).await,
         "notify" => {
             let (outcome, root) = super::event_subs::notify(state, &sub.name, sub.notify_post, &text, ev).await;
@@ -1651,23 +1719,53 @@ async fn execute_board_action(
     }
 }
 
-async fn execute_schedule_action(state: &AppState, schedule_id: &str) -> String {
+/// The header the schedule action's run request carries, for attribution
+/// only. It decides nothing: any HTTP caller can send it.
+pub(crate) const DISPATCHER_SESSION: &str = "signal-dispatcher";
+
+/// Marks a run request as the event dispatcher's own. It is a request
+/// EXTENSION, set only on the in-process request below; no HTTP client can
+/// put one on a request, so `run_now` reads the body's `event` only when it
+/// is present.
+#[derive(Clone, Copy, Debug)]
+pub struct SignalDispatch;
+
+/// Run a schedule for one event. The event view travels in the body
+/// (`{"event": ...}`), so the run sees what fired it: a prompt schedule gets it
+/// appended to its prompt, a shell schedule as AMUX_EVENT. It used to POST an
+/// empty body, so a schedule fired by an event could not tell which one.
+async fn execute_schedule_action(state: &AppState, schedule_id: &str, ev: &Value) -> String {
     let url = format!("/api/schedules/{schedule_id}/run");
-    let req = axum::http::Request::builder()
+    let event_type = ev.get("type").and_then(Value::as_str).unwrap_or("").to_string();
+    let mut builder = axum::http::Request::builder()
         .method("POST")
         .uri(&url)
         .header("content-type", "application/json")
-        .header("x-amux-session", "signal-dispatcher")
-        .body(axum::body::Body::empty());
+        .header("x-amux-session", DISPATCHER_SESSION);
+    // The server calling itself presents its own owner token. Without it the
+    // auth middleware answered 401 on any server with a token set, so no
+    // schedule trigger ever ran in production (prod probe 2026-12-09:
+    // SCHED-3490 matched, outcome http_401); the tests run with no token.
+    if let Some(token) = &state.auth_token {
+        builder = builder.header("authorization", format!("Bearer {token}"));
+    }
+    let req = builder.body(axum::body::Body::from(json!({ "event": ev }).to_string()));
     match req {
-        Ok(r) => {
+        Ok(mut r) => {
+            r.extensions_mut().insert(SignalDispatch);
             let app = crate::api::router(state.clone());
             match tower::ServiceExt::oneshot(app, r).await {
                 Ok(resp) => {
                     let st = resp.status();
                     if st.is_success() {
+                        tracing::info!(target: "amux::signals", schedule = %schedule_id, event_type = %event_type,
+                            measured = true, n_considered = 1, verdict = "schedule_fired_by_event",
+                            "an event ran a schedule and handed it the event");
                         "triggered".to_string()
                     } else {
+                        tracing::warn!(target: "amux::signals", schedule = %schedule_id, event_type = %event_type,
+                            status = st.as_u16(), measured = true, n_considered = 1, verdict = "schedule_event_run_refused",
+                            "an event matched a schedule's trigger and the run was refused");
                         format!("http_{}", st.as_u16())
                     }
                 }

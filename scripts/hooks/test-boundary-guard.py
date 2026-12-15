@@ -146,13 +146,19 @@ def expect(label: str, ok: bool, detail: str = "") -> None:
 
 
 GATE = os.path.join(REPO, "scripts", "tenant-gate.sh")
-INCIDENT_NS = "ephemeral-r40255478404"
+INCIDENT_NS = "ephemeral-rxxxxxxxx"  # a placeholder: the real namespace is not recorded in this public repo
 FAKE_KUBECTL = r"""#!/usr/bin/env bash
 # A kubectl that answers `get` from fixture files and records its argv.
 echo "$*" >> "$FAKE_KUBE_DIR/argv.log"
 case " $* " in *" get "*) ;; *) echo "fake kubectl: refusing non-get: $*" >&2; exit 9 ;; esac
 [[ -n "${FAKE_KUBE_FAIL:-}" ]] && { echo "The connection to the server was refused" >&2; exit 1; }
-if [[ "$*" == *scaledobjects.keda.sh* ]]; then
+if [[ " $* " == *" get namespace "* ]]; then
+  case "${FAKE_KUBE_NS:-exists}" in
+    missing) echo 'Error from server (NotFound): namespaces "x" not found' >&2; exit 1 ;;
+    forbidden) echo 'Error from server (Forbidden): namespaces "x" is forbidden' >&2; exit 1 ;;
+    *) echo "namespace/x"; exit 0 ;;
+  esac
+elif [[ "$*" == *scaledobjects.keda.sh* ]]; then
   [[ -n "${FAKE_KUBE_NO_KEDA:-}" ]] && { echo 'error: the server doesn'"'"'t have a resource type "scaledobjects"' >&2; exit 1; }
   cat "$FAKE_KUBE_DIR/${FAKE_KUBE_SET:-incident}.so.json"
 else
@@ -162,7 +168,7 @@ fi
 
 
 def incident_fixture() -> tuple[dict, dict]:
-    """ephemeral-r40255478404 as it stood on 2026-10-27: deploy/api, the
+    """The incident namespace as it stood on 2026-10-27: deploy/api, the
     mvs-primary shard, api's own ScaledObject (paused), and the second
     ScaledObject that scales mvs-primary to zero when no app=api pods exist."""
     def workload(kind, name, labels, replicas):
@@ -225,7 +231,7 @@ def tenant_gate_cases(home: str, boundaries: list[dict]) -> None:
         ("1 pause its ScaledObject", f"kubectl -n {INCIDENT_NS} annotate scaledobject api autoscaling.keda.sh/paused=true --overwrite"),
         ("2 teardown deletes a booting pod", f"kubectl delete pod mvs-primary-0 -n {INCIDENT_NS} --grace-period=0"),
         ("3 mass rollout restart", f"for d in api worker mvs-primary; do kubectl -n {INCIDENT_NS} rollout restart deploy/$d; done"),
-        ("4 replay burst at the shard", f"hey -z 60s -c 200 -m POST http://api.{INCIDENT_NS}.svc.cluster.local/v1/retrievers/r/execute"),
+        ("4 replay burst at the shard", f"hey -z 60s -c 200 -m POST http://api.{INCIDENT_NS}.svc/v1/retrievers/r/execute"),
     ]
     for label, cmd in incidents:
         code, ev = run(cmd, home)
@@ -277,7 +283,7 @@ def tenant_gate_cases(home: str, boundaries: list[dict]) -> None:
         json.dump(rec, fh)
 
     # Another namespace, another session, another context.
-    code, ev = run(f"kubectl -n ephemeral-r999 scale deploy/api --replicas=0", home)
+    code, ev = run(f"kubectl -n ephemeral-rother scale deploy/api --replicas=0", home)
     expect("tenant gate: a receipt for another namespace does not cover this one",
            code == 2 and verdicts(ev)[0]["targets"][0]["cause"] == "no_receipt", f"exit {code} {ev}")
     code, ev = run(scale, home, {"AMUX_SESSION": "other-worker"})
@@ -289,7 +295,7 @@ def tenant_gate_cases(home: str, boundaries: list[dict]) -> None:
     expect("tenant gate: a receipt naming another worker, in this worker's directory, is refused",
            code == 2 and verdicts(ev)[0]["targets"][0]["cause"] == "receipt_other_session", f"exit {code} {ev}")
     with open(receipt, "w") as fh:
-        json.dump(dict(rec, namespace="ephemeral-r999"), fh)
+        json.dump(dict(rec, namespace="ephemeral-rother"), fh)
     code, ev = run(scale, home)
     expect("tenant gate: a receipt at this path whose fields name another namespace is refused",
            code == 2 and verdicts(ev)[0]["targets"][0]["cause"] == "receipt_other_target", f"exit {code} {ev}")
@@ -299,7 +305,7 @@ def tenant_gate_cases(home: str, boundaries: list[dict]) -> None:
     expect("tenant gate: an unreadable receipt is refused", code == 2 and verdicts(ev)[0]["targets"][0]["cause"] == "receipt_unreadable", f"exit {code} {ev}")
     with open(receipt, "w") as fh:
         json.dump(rec, fh)
-    ctx = "gke_mixpeek-inference-463103_us-central1_mixpeek-engine"
+    ctx = "gke_example-project_us-central1_example-cluster"
     code, ev = run(f"kubectl --context {ctx} -n {INCIDENT_NS} scale deploy/api --replicas=0", home)
     expect("tenant gate: a receipt for context `default` does not cover a named --context, and the refusal says so",
            code == 2 and verdicts(ev)[0]["targets"][0]["context"] == ctx and f"tenant-gate.sh {ctx} {INCIDENT_NS}" in last_stderr
@@ -316,10 +322,10 @@ def tenant_gate_cases(home: str, boundaries: list[dict]) -> None:
            p.returncode == 0 and code == 0, f"gate {p.returncode} {p.stderr} guard {code} {ev}")
 
     # Out of scope or read-only: no receipt needed, nothing logged.
-    for cmd in (f"kubectl -n ephemeral-r999 get pods -o wide", f"kubectl -n ephemeral-r999 describe scaledobject x",
-                f"kubectl -n ephemeral-r999 logs deploy/api", f"kubectl -n ephemeral-r999 top pods",
-                f"kubectl -n ephemeral-r999 get events", "kubectl auth can-i scale deploy -n ephemeral-r999",
-                f"kubectl -n ephemeral-r999 port-forward svc/api 8080:80",
+    for cmd in (f"kubectl -n ephemeral-rother get pods -o wide", f"kubectl -n ephemeral-rother describe scaledobject x",
+                f"kubectl -n ephemeral-rother logs deploy/api", f"kubectl -n ephemeral-rother top pods",
+                f"kubectl -n ephemeral-rother get events", "kubectl auth can-i scale deploy -n ephemeral-rother",
+                f"kubectl -n ephemeral-rother port-forward svc/api 8080:80",
                 "kubectl -n kube-system scale deploy/coredns --replicas=2", "kubectl -n default delete pod x",
                 "helm upgrade grafana charts/grafana -n monitoring"):
         previewed(cmd)
@@ -329,22 +335,39 @@ def tenant_gate_cases(home: str, boundaries: list[dict]) -> None:
     code, ev = run("kubectl delete pods --all -A", home)
     expect("tenant gate: a mutation across all namespaces is refused (no one receipt covers it)",
            code == 2 and verdicts(ev)[0]["targets"][0]["cause"] == "all_namespaces", f"exit {code} {ev}")
-    code, ev = run(f"echo starting && kubectl -n ephemeral-r999 scale deploy/api --replicas=0", home)
+    code, ev = run(f"echo starting && kubectl -n ephemeral-rother scale deploy/api --replicas=0", home)
     expect("tenant gate: an innocent first segment (echo) does not exempt the mutation after it", code == 2, f"exit {code} {ev}")
-    code, ev = run(f"kubectl -n {INCIDENT_NS} get pods && kubectl -n ephemeral-r999 rollout restart deploy/api", home)
+    code, ev = run(f"kubectl -n {INCIDENT_NS} get pods && kubectl -n ephemeral-rother rollout restart deploy/api", home)
     v = verdicts(ev)
     expect("tenant gate: each mutating segment needs its own namespace's receipt",
-           code == 2 and [t["namespace"] for t in v[0]["targets"]] == ["ephemeral-r999"], f"exit {code} {ev}")
-    code, ev = run(f"sh -c \"kubectl -n ephemeral-r999 delete pod api-0\"", home)
+           code == 2 and [t["namespace"] for t in v[0]["targets"]] == ["ephemeral-rother"], f"exit {code} {ev}")
+    code, ev = run(f"sh -c \"kubectl -n ephemeral-rother delete pod api-0\"", home)
     expect("tenant gate: a mutation inside sh -c is seen", code == 2, f"exit {code} {ev}")
 
     # The gate refuses to write a receipt for a failed or empty read.
     os.remove(receipt)
     p = gate("default", INCIDENT_NS, {"FAKE_KUBE_FAIL": "1"})
     expect("tenant gate script: a failed read exits nonzero and writes no receipt", p.returncode != 0 and not os.path.exists(receipt), f"exit {p.returncode}")
+    # An empty read is the wrong namespace or context unless the namespace
+    # exists there (2026-11-27: the retired mixpeek-acceptance plane's leftovers).
+    p = gate("default", INCIDENT_NS, {"FAKE_KUBE_SET": "empty", "FAKE_KUBE_NS": "missing"})
+    expect("tenant gate script: an empty read of a namespace that does not exist exits 2 and writes no receipt",
+           p.returncode == 2 and not os.path.exists(receipt) and "empty read" in p.stderr and "does not exist" in p.stderr
+           and "verdict=tenant_gate_empty_refused" in p.stderr, f"exit {p.returncode} {p.stderr}")
+    p = gate("default", INCIDENT_NS, {"FAKE_KUBE_SET": "empty", "FAKE_KUBE_NS": "forbidden"})
+    expect("tenant gate script: an empty read whose namespace cannot be read exits 2 and writes no receipt",
+           p.returncode == 2 and not os.path.exists(receipt) and "could not be read" in p.stderr, f"exit {p.returncode} {p.stderr}")
     p = gate("default", INCIDENT_NS, {"FAKE_KUBE_SET": "empty"})
-    expect("tenant gate script: an empty namespace exits nonzero and writes no receipt",
-           p.returncode != 0 and not os.path.exists(receipt) and "empty read" in p.stderr, f"exit {p.returncode} {p.stderr}")
+    erec = json.load(open(receipt)) if os.path.exists(receipt) else {}
+    expect("tenant gate script: an existing namespace with no workloads gets a receipt that says nothing in it scales",
+           p.returncode == 0 and (erec.get("summary") or {}).get("empty") is True
+           and f"Nothing in {INCIDENT_NS} scales" in p.stdout and "verdict=tenant_gate_empty_namespace" in erec.get("text", ""),
+           f"exit {p.returncode} {p.stdout} {p.stderr}")
+    p = gate("default", INCIDENT_NS)
+    expect("tenant gate script: a namespace with workloads is not marked empty",
+           p.returncode == 0 and (json.load(open(receipt)).get("summary") or {}).get("empty") is False and "Nothing in" not in p.stdout,
+           p.stdout)
+    os.remove(receipt)
     p = gate("default", INCIDENT_NS, {"AMUX_SESSION": None})
     expect("tenant gate script: no worker identity writes no receipt", p.returncode != 0 and not os.path.exists(receipt), f"exit {p.returncode}")
     p = gate("default", INCIDENT_NS, {"FAKE_KUBE_NO_KEDA": "1"})
@@ -783,8 +806,8 @@ def delete_gate_cases(home: str, boundaries: list[dict]) -> None:
 
     # Wrapped, chained and option-shifted deletes are still caught.
     for cmd in ("cd /tmp && kubectl delete ns scratch-r9",
-                "echo starting && gcloud --project mixpeek-inference-463103 container clusters delete c1 --region us-central1",
-                "gcloud container clusters delete c1 --project=mixpeek-inference-463103 --region=us-central1 -q",
+                "echo starting && gcloud --project example-project container clusters delete c1 --region us-central1",
+                "gcloud container clusters delete c1 --project=example-project --region=us-central1 -q",
                 "kubectl --context gke_x -n scratch-a delete pvc data-0",
                 "sh -c \"gsutil -m rm -r gs://mxp-bucket/ns_9\"",
                 "sudo -u ethan kubectl delete ns scratch-r9",

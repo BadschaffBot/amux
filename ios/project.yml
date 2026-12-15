@@ -28,6 +28,7 @@ targets:
         GENERATE_INFOPLIST_FILE: "NO"
         ASSETCATALOG_COMPILER_INCLUDE_ALL_APPICON_ASSETS: "YES"
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        ASSETCATALOG_COMPILER_GLOBAL_ACCENT_COLOR_NAME: AccentColor
       configs:
         Debug:
           CODE_SIGN_IDENTITY: "Apple Distribution"
@@ -37,6 +38,9 @@ targets:
           PROVISIONING_PROFILE_SPECIFIER: "match AppStore com.EthanSteininger.nextup"
     dependencies:
       - target: AmuxShare
+      # Screen recording (ScreenRecorderBridge.swift): embedded so the system
+      # broadcast picker can offer it.
+      - target: AmuxBroadcast
     sources:
       - path: AmuxApp/Sources
       - path: AmuxApp/Assets.xcassets
@@ -47,6 +51,9 @@ targets:
       - path: AmuxShare/Sources/ShareOutbox.swift
       # The native recorder's core, shared with the Mac app (RecorderBridge.swift).
       - path: ../desktop/amux-recorder-core.swift
+      # The app drains screen recordings the broadcast extension queued.
+      - path: AmuxBroadcast/Sources/ScreenRecordingQueue.swift
+      - path: AmuxBroadcast/Sources/ScreenRecordingUpload.swift
     info:
       path: AmuxApp/Info.plist
       properties:
@@ -95,6 +102,11 @@ targets:
           - location
           - audio
         ITSAppUsesNonExemptEncryption: false
+        # Downloads from the dashboard are saved in the app's Documents folder
+        # (Downloads.swift); these two make that folder show in the Files app
+        # as On My iPhone > amux, so a download is a local file on the phone.
+        UIFileSharingEnabled: true
+        LSSupportsOpeningDocumentsInPlace: true
         CFBundleIconName: AppIcon
     entitlements:
       # XcodeGen GENERATES this file and overwrites hand edits, exactly like
@@ -145,11 +157,17 @@ targets:
       - path: AmuxApp/Sources/AmuxStore.swift
       - path: AmuxApp/Sources/LocationHistory.swift
       - path: AmuxApp/Sources/DeepLink.swift
+      - path: AmuxApp/Sources/Downloads.swift
       - path: AmuxApp/Sources/DashboardPage.swift
       - path: AmuxApp/Sources/OfflineCopy.swift
       - path: AmuxApp/Sources/ServerPanes.swift
+      # The native Converse conversation's event logic (ConverseCoreTests).
+      - path: AmuxApp/Sources/ConverseCore.swift
       # The native recorder's shared core, tested on the iOS runtime (RecorderCoreTests).
       - path: ../desktop/amux-recorder-core.swift
+      # Screen recording queue, upload URL and audio mixing (ScreenRecordingTests).
+      - path: AmuxBroadcast/Sources/ScreenRecordingQueue.swift
+      - path: AmuxBroadcast/Sources/AudioTimeline.swift
 
   # UI tests that drive the SYSTEM SHARE SHEET from another app (AMUX-4990).
   #
@@ -233,6 +251,59 @@ targets:
       # The group MUST match the host app's, or the extension reads an empty
       # suite and reports "no amux server selected" forever.
       path: AmuxShare/AmuxShare.entitlements
+      properties:
+        com.apple.security.application-groups:
+          - group.com.EthanSteininger.nextup
+
+  # Screen recording (owner, 2026-12-10): a ReplayKit Broadcast Upload
+  # Extension. Started from the Record tab (the app shows the system broadcast
+  # picker) or from Control Center. It writes the screen, app audio and the mic
+  # to an .mp4 in the App Group container and uploads it to the owner's server;
+  # what it cannot upload the app uploads on its next launch.
+  #
+  # Signing needs its own App ID (com.EthanSteininger.nextup.Broadcast) with
+  # the App Groups capability and group.com.EthanSteininger.nextup assigned,
+  # and a match profile for it (Matchfile lists it; create_certs mints it).
+  AmuxBroadcast:
+    type: app-extension
+    platform: iOS
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.EthanSteininger.nextup.Broadcast
+        PRODUCT_NAME: AmuxBroadcast
+        GENERATE_INFOPLIST_FILE: "NO"
+        CODE_SIGN_STYLE: Manual
+        CODE_SIGN_IDENTITY: "Apple Distribution"
+        PROVISIONING_PROFILE_SPECIFIER: "match AppStore com.EthanSteininger.nextup.Broadcast"
+      configs:
+        Debug:
+          CODE_SIGN_IDENTITY: "Apple Distribution"
+          PROVISIONING_PROFILE_SPECIFIER: "match AppStore com.EthanSteininger.nextup.Broadcast"
+        Release:
+          CODE_SIGN_IDENTITY: "Apple Distribution"
+          PROVISIONING_PROFILE_SPECIFIER: "match AppStore com.EthanSteininger.nextup.Broadcast"
+    sources:
+      - path: AmuxBroadcast/Sources
+      - path: AmuxApp/Sources/AmuxStore.swift
+      - path: AmuxShare/Sources/AmuxClient.swift
+    dependencies:
+      - sdk: ReplayKit.framework
+    info:
+      # Generated from these properties, like AmuxShare's; keep NSExtension HERE.
+      path: AmuxBroadcast/Info.plist
+      properties:
+        CFBundleDisplayName: amux
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        CFBundlePackageType: XPC!
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.broadcast-services-upload
+          NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).SampleHandler
+          RPBroadcastProcessMode: RPBroadcastProcessModeSampleBuffer
+    entitlements:
+      # Same group as the app: the recording queue and the selected server
+      # live there.
+      path: AmuxBroadcast/AmuxBroadcast.entitlements
       properties:
         com.apple.security.application-groups:
           - group.com.EthanSteininger.nextup

@@ -12,17 +12,20 @@
   <meta property="og:title" content="Running AI Agents 24/7 — Overnight Automation Guide (2026)">
   <meta property="og:description" content="How to run an AI engineering team unattended overnight: usage-limit resume, stall alerts, Telegram notifications, and phone monitoring.">
   <meta property="og:url" content="https://amux.io/blog/running-ai-agents-24-7/">
-  <meta property="og:image" content="https://amux.io/og-image.png">
+  <meta property="og:image" content="https://amux.io/og/blog-running-ai-agents-24-7.jpg">
+  <meta property="og:image:alt" content="Running AI Agents 24/7">
+  <meta property="og:image:height" content="630">
+  <meta property="og:image:width" content="1200">
   <meta property="og:type" content="article">
   <meta name="twitter:card" content="summary_large_image">
   <meta name="twitter:title" content="Running AI Agents 24/7 — Overnight Automation Guide (2026)">
   <meta name="twitter:description" content="How to run an AI engineering team unattended overnight: usage-limit resume, stall alerts, Telegram, phone monitoring, context management.">
-  <meta name="twitter:image" content="https://amux.io/og-image.png">
+  <meta name="twitter:image" content="https://amux.io/og/blog-running-ai-agents-24-7.jpg">
   <link rel="alternate" type="application/rss+xml" title="amux Blog" href="https://amux.io/blog/rss.xml">
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600;700&family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
-  <link rel="stylesheet" href="/style.css">
+  <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600;700&family=IBM+Plex+Mono:wght@400;500;600&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="/style.css?v=20261212">
 
   <script type="application/ld+json">
   {
@@ -47,7 +50,7 @@
     "dateModified": "2026-09-02",
     "author": {"@type": "Organization", "name": "amux", "url": "https://amux.io"},
     "publisher": {"@type": "Organization", "name": "amux", "url": "https://amux.io"},
-    "image": "https://amux.io/og-image.png",
+    "image": "https://amux.io/og/blog-running-ai-agents-24-7.jpg",
     "keywords": ["run AI agents 24/7", "overnight AI coding", "unattended Claude Code", "AI agent recovery", "AI agent overnight automation"]
   }
   </script>
@@ -108,8 +111,9 @@
     ]
   }
   </script>
-  <link rel="stylesheet" href="/nav.css?v=20261108">
-  <script src="/site.js?v=20261108"></script>
+  <link rel="stylesheet" href="/nav.css?v=20261212">
+  <meta property="og:site_name" content="amux">
+  <script src="/site.js?v=20261212"></script>
 </head>
 <body>
   <header class="site-header">
@@ -124,11 +128,13 @@
           <a href="/solutions/healthcare-recruiting/" data-cta-loc="nav-solutions-healthcare-recruiting">Healthcare recruiting</a>
           <a href="/solutions/dental-practices/" data-cta-loc="nav-solutions-dental-practices">Dental practices</a>
           <a href="/solutions/merchant-cash-advance/" data-cta-loc="nav-solutions-merchant-cash-advance">Merchant cash advance</a>
+          <a href="/solutions/property-management/" data-cta-loc="nav-solutions-property-management">Property management</a>
+          <a href="/solutions/home-services/" data-cta-loc="nav-solutions-home-services">HVAC and home services</a>
           <a href="/solutions/" class="nd-all" data-cta-loc="nav-solutions-all">All solutions &rarr;</a>
-          <div class="nd-more" data-cta-loc="nav-menu"><a href="/demos/">demos</a><a href="/docs/">docs</a><a href="/pricing/">pricing</a></div>
+          <div class="nd-more" data-cta-loc="nav-menu"><a href="/features/">features</a><a href="/docs/">docs</a><a href="/pricing/">pricing</a></div>
         </div>
       </details>
-      <a href="/demos/" class="hide-mobile">demos</a>
+      <a href="/features/" class="hide-mobile">features</a>
       <a href="/docs/" class="hide-mobile">docs</a>
       <a href="/pricing/" class="hide-mobile">pricing</a>
       <div class="theme-pick">
@@ -139,8 +145,7 @@
           <button type="button" role="menuitemradio" aria-checked="false" data-theme-set="dark"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></svg>Dark</button>
         </div>
       </div>
-      <a href="/#get" class="nav-cta nav-cta-primary">Get started</a>
-      <a href="https://github.com/mixpeek/amux" target="_blank" rel="noopener" class="nav-cta nav-gh" aria-label="Star amux on GitHub"><span class="gh-label">GitHub</span> <span class="gh-stars" id="gh-stars">★</span></a>
+      <a href="https://github.com/mixpeek/amux" target="_blank" rel="noopener" class="nav-cta nav-gh" aria-label="Star amux on GitHub"><span class="gh-label">GitHub</span> <span class="gh-stars" id="gh-stars"></span></a>
     </nav>
   </header>
   <main>
@@ -313,7 +318,7 @@
       <p>amux is a self-hosted control plane for AI agent teams. Usage-limit resume, stall alerts, Telegram connector, mobile dashboard, kanban, and scheduler. Single Rust binary, zero external dependencies, MIT + Commons Clause.</p>
       <pre><code>curl -sSf https://amux.io/install.sh | sh
 amux serve  # → https://localhost:8824</code></pre>
-      <a class="btn btn-primary" href="https://github.com/mixpeek/amux" target="_blank" rel="noopener">View on GitHub ★ 380+</a>
+      <a class="btn btn-primary" href="https://github.com/mixpeek/amux" target="_blank" rel="noopener">View on GitHub <svg class="ic ic-star" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M11.525 2.295a.53.53 0 0 1 .95 0l2.31 4.679a2.123 2.123 0 0 0 1.595 1.16l5.166.756a.53.53 0 0 1 .294.904l-3.736 3.638a2.123 2.123 0 0 0-.611 1.878l.882 5.14a.53.53 0 0 1-.771.56l-4.618-2.428a2.122 2.122 0 0 0-1.973 0L6.396 21.01a.53.53 0 0 1-.77-.56l.881-5.139a2.122 2.122 0 0 0-.611-1.879L2.16 9.795a.53.53 0 0 1 .294-.906l5.165-.755a2.122 2.122 0 0 0 1.597-1.16z" /></svg> 380+</a>
       <a class="btn" href="/concierge/" style="margin-left:8px;">Managed setup</a>
     </div>
 
@@ -351,7 +356,7 @@ amux serve  # → https://localhost:8824</code></pre>
       .then(function(r){ return r.json() })
       .then(function(d){
         var el = document.getElementById('gh-stars');
-        if (el && d.stargazers_count) el.textContent = '★ ' + d.stargazers_count;
+        if (el && d.stargazers_count) el.textContent=d.stargazers_count;
       })
       .catch(function(){});
 

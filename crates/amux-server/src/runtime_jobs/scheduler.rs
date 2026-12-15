@@ -919,6 +919,18 @@ fn held_for_second_occurrence(first: i64, second: i64, last_run: i64, now: i64) 
 
 /// Format an instant the way Python stores `next_run`/`run_at`: local
 /// wall-clock, minute resolution.
+/// Minutes a schedule held through a critical host may wait before one fires.
+fn host_defer_floor_min() -> i64 {
+    std::env::var("AMUX_HOST_DEFER_FLOOR_MIN").ok().and_then(|v| v.trim().parse().ok()).unwrap_or(30).max(0)
+}
+
+/// How long ago `due_at` (a `fmt_minute` string) was, in whole minutes; None
+/// when it does not parse.
+fn minutes_overdue(due_at: &str, now: DateTime<Local>) -> Option<i64> {
+    let t = chrono::NaiveDateTime::parse_from_str(due_at, "%Y-%m-%dT%H:%M").ok()?;
+    Some((now.naive_local() - t).num_minutes())
+}
+
 pub fn fmt_minute(t: DateTime<Local>) -> String {
     t.format("%Y-%m-%dT%H:%M").to_string()
 }
@@ -1054,7 +1066,7 @@ impl RetryPolicy {
 /// The seven fields whose changes are audited into `schedule_audit`
 /// (mirrors Python's `_AUDIT_FIELDS` exactly, so both servers' trails agree
 /// on what counts as an auditable mutation).
-pub const AUDIT_FIELDS: [&str; 9] = [
+pub const AUDIT_FIELDS: [&str; 10] = [
     "enabled",
     "pass_check",
     "when_check",
@@ -1064,6 +1076,7 @@ pub const AUDIT_FIELDS: [&str; 9] = [
     "done_action",
     "trigger_on",
     "kind",
+    "critical",
 ];
 
 /// A row of the live `schedules` table. DB-backed with history and audit —
@@ -1264,7 +1277,7 @@ fn due_schedules(conn: &Connection, now_str: &str) -> rusqlite::Result<Vec<Durab
 /// is still written, and the only behavioural difference is that an unset
 /// defaulted column now gets its default instead of failing the insert.
 pub fn insert_schedule(conn: &Connection, s: &DurableSchedule) -> rusqlite::Result<()> {
-    const COLS: [&str; 41] = [
+    const COLS: [&str; 43] = [
         "id",
         "title",
         "session",
@@ -1310,6 +1323,12 @@ pub fn insert_schedule(conn: &Connection, s: &DurableSchedule) -> rusqlite::Resu
         // 0160 proven creator (schedule_authority.rs).
         "created_by",
         "created_by_verified",
+        // 0173 fires through a critical host (shell only).
+        "critical",
+        // 0181 the configuration key that keeps this row in step
+        // (goal_check.rs). Never in update_schedule: a PATCH cannot claim or
+        // drop it.
+        "managed_by",
     ];
     let present: Vec<&str> = COLS
         .iter()
@@ -1329,7 +1348,7 @@ pub fn insert_schedule(conn: &Connection, s: &DurableSchedule) -> rusqlite::Resu
 
 /// Full-row UPDATE with Python's PATCH column list.
 pub fn update_schedule(conn: &Connection, s: &DurableSchedule) -> rusqlite::Result<usize> {
-    const COLS: [&str; 32] = [
+    const COLS: [&str; 33] = [
         "title",
         "session",
         "command",
@@ -1367,11 +1386,13 @@ pub fn update_schedule(conn: &Connection, s: &DurableSchedule) -> rusqlite::Resu
         // it keeps its stored value (COALESCE below).
         "when_check",
         "when_once",
+        // 0173. Kept, like when_once, when a row is built without it.
+        "critical",
     ];
     let sets: Vec<String> = COLS
         .iter()
         .enumerate()
-        .map(|(i, c)| if *c == "when_once" { format!("{c}=COALESCE(?{}, {c})", i + 1) } else { format!("{c}=?{}", i + 1) })
+        .map(|(i, c)| if matches!(*c, "when_once" | "critical") { format!("{c}=COALESCE(?{}, {c})", i + 1) } else { format!("{c}=?{}", i + 1) })
         .collect();
     let sql = format!(
         "UPDATE schedules SET {} WHERE id=?{}",
@@ -1404,9 +1425,11 @@ pub fn resurrect_schedule(conn: &Connection, id: &str) -> rusqlite::Result<usize
     )
 }
 
-/// Audit a schedule mutation into `schedule_audit` (AMUX-1735/1812: every
-/// create/update/delete leaves a `by_who` trail; an unattributed write on
-/// this table is a forensics gap by definition).
+/// Audit a schedule mutation (AMUX-1735/1812: every create/update/delete
+/// leaves a `by_who` trail; an unattributed write on this table is a
+/// forensics gap by definition). A harness write: the ledger row's actor is
+/// `policy:scheduler`. API writes use [`insert_audit_as`] with the principal
+/// the server proved.
 pub fn insert_audit(
     conn: &Connection,
     schedule_id: &str,
@@ -1416,6 +1439,30 @@ pub fn insert_audit(
     source: &str,
     by_who: &str,
 ) -> rusqlite::Result<()> {
+    insert_audit_as(conn, schedule_id, field, old, new, source, by_who, None)
+}
+
+/// One schedule mutation, written twice in the same transaction (primitive
+/// integrity audit 2026-11-26, P2: schedule_audit folds into the ledger):
+///
+/// - `schedule_audit` keeps the redacted old and new VALUES, the working view
+///   the Schedules tab diffs. The ledger keeps hashes, never payloads, so the
+///   values cannot live there.
+/// - `_amux_ledger` keeps the RECORD: kind `schedule_audit`, resource
+///   `schedule:<id>`, action the field, the proven principal, SHA-256 of both
+///   redacted values, and `event_id = schedaudit:<schedule_audit.id>`, which
+///   is how readers join the two.
+#[allow(clippy::too_many_arguments)]
+pub fn insert_audit_as(
+    conn: &Connection,
+    schedule_id: &str,
+    field: &str,
+    old: &str,
+    new: &str,
+    source: &str,
+    by_who: &str,
+    principal: Option<&crate::api::ledger::Principal>,
+) -> rusqlite::Result<()> {
     // SEC-104: a schedule command that inlined a secret (e.g. CLERK_SECRET_KEY=sk_live_…)
     // left the raw key in old_value/new_value here. cmd_history is redacted at ingestion
     // but this audit table was NOT, so the value persisted in cleartext in a
@@ -1423,12 +1470,13 @@ pub fn insert_audit(
     // one choke point every schedule_audit write passes through.
     let (old_r, _) = crate::api::history::redact_secrets(old);
     let (new_r, _) = crate::api::history::redact_secrets(new);
+    let now = chrono::Utc::now();
     conn.execute(
         "INSERT INTO schedule_audit (schedule_id, ts, field, old_value, new_value, source, by_who)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
         rusqlite::params![
             schedule_id,
-            chrono::Utc::now().timestamp(),
+            now.timestamp(),
             field,
             old_r,
             new_r,
@@ -1436,8 +1484,57 @@ pub fn insert_audit(
             by_who
         ],
     )?;
+    let rowid = conn.last_insert_rowid();
+    crate::api::ledger::append(
+        conn,
+        &schedule_audit_event(rowid, now.timestamp_millis(), schedule_id, field, &old_r, &new_r, source, by_who, principal),
+    );
     Ok(())
 }
+
+/// The ledger row for one `schedule_audit` row. Pure, for tests.
+#[allow(clippy::too_many_arguments)]
+pub fn schedule_audit_event(
+    rowid: i64,
+    ts_ms: i64,
+    schedule_id: &str,
+    field: &str,
+    old_redacted: &str,
+    new_redacted: &str,
+    source: &str,
+    by_who: &str,
+    principal: Option<&crate::api::ledger::Principal>,
+) -> crate::api::ledger::Event {
+    use crate::api::ledger::{sha256_hex, Event};
+    let ev = Event {
+        event_id: format!("{SCHEDULE_AUDIT_EVENT_PREFIX}{rowid}"),
+        ts_ms,
+        kind: "schedule_audit".into(),
+        action: Some(field.to_string()),
+        resource: Some(format!("schedule:{schedule_id}")),
+        input_hash: Some(sha256_hex(old_redacted.as_bytes())),
+        output_hash: Some(sha256_hex(new_redacted.as_bytes())),
+        decision: Some("applied".into()),
+        outcome: Some(source.to_string()),
+        source_table: Some("schedule_audit".into()),
+        source_id: Some(rowid.to_string()),
+        ..Default::default()
+    };
+    let claimed = Some(by_who.trim()).filter(|s| !s.is_empty()).map(str::to_string);
+    match principal {
+        Some(p) => ev.with_principal(p),
+        None => Event {
+            actor: "policy:scheduler".into(),
+            authority: Some(format!("harness:{source}")),
+            claimed,
+            ..ev
+        },
+    }
+}
+
+/// `_amux_ledger.event_id` of a `schedule_audit` row is this prefix plus the
+/// row's id: the join key between the record and the working view.
+pub const SCHEDULE_AUDIT_EVENT_PREFIX: &str = "schedaudit:";
 
 /// Record a run into `schedule_runs` WITH its source (ethos rule 4: a
 /// manual tap and a cron fire must never be byte-identical rows) and its
@@ -1694,6 +1791,70 @@ fn days_in_month(y: i32, mo: u32) -> Option<u32> {
 /// `subprocess.run(..., timeout=600)`.
 pub const SHELL_TIMEOUT_S: u64 = 600;
 
+/// The longest a goal check may ask for. Four hours: GS-12's checker reads
+/// 51 rows in 25 minutes and over two hours under load (2026-11-27).
+pub const GOAL_CHECK_TIMEOUT_MAX_S: u64 = 4 * 3600;
+
+/// How long one run of this schedule may take. Every shell schedule gets
+/// [`SHELL_TIMEOUT_S`], except a goal check (`managed_by = goal-check`),
+/// which honours its lane's `AMUX_GOAL_CHECK_TIMEOUT_S` as the checker did
+/// before it became a schedule (75cd5d17f). Without that, GS-12's checks were
+/// killed at 600s and every all-rows verdict would read unknown.
+pub fn shell_timeout_for(managed_by: &str, session: &str) -> u64 {
+    let process = crate::environment::process("AMUX_GOAL_CHECK_TIMEOUT_S");
+    shell_timeout_in(&crate::config::amux_home(), managed_by, session, process.as_deref())
+}
+
+/// [`shell_timeout_for`] over an explicit home and process value.
+fn shell_timeout_in(home: &std::path::Path, managed_by: &str, session: &str, process_value: Option<&str>) -> u64 {
+    if managed_by != "goal-check" || session.trim().is_empty() {
+        return SHELL_TIMEOUT_S;
+    }
+    let raw = crate::environment::resolve_in(
+        home,
+        crate::environment::Scope::Lane(session),
+        "AMUX_GOAL_CHECK_TIMEOUT_S",
+        process_value,
+    )
+    .map(|r| r.value);
+    match raw.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
+        None => SHELL_TIMEOUT_S,
+        Some(v) => match v.parse::<f64>() {
+            Ok(n) if n.is_finite() && n >= 1.0 => (n.ceil() as u64).min(GOAL_CHECK_TIMEOUT_MAX_S),
+            _ => {
+                tracing::warn!(session = %session, value = %v, verdict = "goal_check_timeout_unparsed", measured = true, n_considered = 1,
+                    "AMUX_GOAL_CHECK_TIMEOUT_S is not a number of seconds; the goal check runs under the default shell timeout");
+                SHELL_TIMEOUT_S
+            }
+        },
+    }
+}
+
+/// The lane's own scope env (global, then its groups, then the worker file,
+/// later layers winning) for a goal-check run, so a checker reads the same
+/// settings its worker does (for example GS12_ROWS). Other shell schedules
+/// keep the server's environment.
+fn goal_check_lane_env(managed_by: &str, session: &str) -> Vec<(String, String)> {
+    goal_check_lane_env_in(&crate::config::amux_home(), managed_by, session)
+}
+
+fn goal_check_lane_env_in(home: &std::path::Path, managed_by: &str, session: &str) -> Vec<(String, String)> {
+    if managed_by != "goal-check" || session.trim().is_empty() {
+        return Vec::new();
+    }
+    let mut merged: Vec<(String, String)> = Vec::new();
+    for path in crate::environment::scope_env_layers(home, session) {
+        let f = crate::api::session_verbs::EnvFile::load(&path);
+        for k in f.keys() {
+            if let Some(v) = f.get(&k) {
+                merged.retain(|(have, _)| have != &k);
+                merged.push((k, v.to_string()));
+            }
+        }
+    }
+    merged
+}
+
 /// `/bin/bash -o pipefail -c <cmd>` in a process group of its own, so a run
 /// that times out can be stopped whole. `kill_on_drop` alone kills only this
 /// bash: SCHED-783's `bash "$R" | tail -60` kept running after its 600s
@@ -1900,13 +2061,41 @@ impl ShellRunLog {
 /// cannot stop the same user pressing Run Now in another tab, which produced
 /// four concurrent SCHED-173 signup ticks on 2026-09-03. A recent running row
 /// is the cross-tab/process lock and the visible progress record at once.
+/// A one-off run by hand is done, as a scheduled fire makes it (enabled=0 and
+/// a one-shot reason). mixpeek-meta-worker, 12-12: SCHED-4241 (the owner's
+/// 8:30 report) was run by hand at 13:32:47Z because it had not fired, stayed
+/// due, and fired again on its own at 13:35:32Z, so the report posted twice.
+/// True when it consumed the row; a recurring or already-done row is untouched.
+pub fn consume_once_on_manual_run(conn: &Connection, schedule_id: &str, now: i64) -> rusqlite::Result<bool> {
+    let n = conn.execute(
+        "UPDATE schedules SET enabled=0, updated=?1, disabled_reason=?3 \
+         WHERE id=?2 AND sched_type='once' AND COALESCE(enabled,1)=1",
+        rusqlite::params![now, schedule_id,
+            format!("one-shot: run by hand at {}", fmt_minute(Local::now()))],
+    )?;
+    if n > 0 {
+        tracing::info!(schedule = schedule_id, measured = true, n_considered = 1,
+            verdict = "once_consumed_by_manual_run", "a one-off run by hand is done; it will not fire again at its time");
+    }
+    Ok(n > 0)
+}
+
 pub fn claim_manual_shell_run(
     conn: &Connection,
     schedule_id: &str,
     source: &str,
 ) -> rusqlite::Result<ShellRunClaim> {
     let now = chrono::Utc::now().timestamp();
-    let stale_before = now - SHELL_TIMEOUT_S as i64 - 30;
+    // A goal check may run longer than the default (shell_timeout_for), and a
+    // Run now pressed during it must not mark that live run as dead.
+    let (managed_by, session): (String, String) = conn
+        .query_row(
+            "SELECT COALESCE(managed_by, ''), COALESCE(session, '') FROM schedules WHERE id=?1",
+            [schedule_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap_or_default();
+    let stale_before = now - shell_timeout_for(&managed_by, &session) as i64 - 30;
     conn.execute(
         "UPDATE schedule_runs
          SET status='error', note='server stopped or the shell timeout elapsed before a result was recorded',
@@ -1942,6 +2131,7 @@ pub fn claim_manual_shell_run(
          WHERE id=?2",
         rusqlite::params![now, schedule_id],
     )?;
+    consume_once_on_manual_run(conn, schedule_id, now)?;
     Ok(ShellRunClaim::Started {
         run_id,
         ran_at: now,
@@ -2148,13 +2338,31 @@ pub fn reconcile_shell_runs_at_startup(conn: &Connection) -> rusqlite::Result<Sh
             }
         }
     }
-    let keep: Vec<i64> = out.adopted.iter().map(|a| a.run_id).collect();
-    let swept = super::shell_detached::sweep_leftovers(&crate::config::amux_home().join("shell-runs"), &keep);
-    tracing::info!(adopted = out.adopted.len(), lost = out.lost.len(), watched = out.watched.len(), swept,
+    tracing::info!(adopted = out.adopted.len(), lost = out.lost.len(), watched = out.watched.len(),
         measured = true, n_considered = out.adopted.len() + out.lost.len() + out.watched.len(),
         verdict = "shell_runs_reconciled_at_startup",
         "startup: shell runs in flight at the restart were adopted, or recorded lost when their process was gone");
     Ok(out)
+}
+
+/// Remove the leftovers of shell runs nobody waits on, AFTER the startup
+/// reconcile's write has committed (disk and server RCA, 12-05). It used to run
+/// inside that write: a read of every run file under ~/.amux/shell-runs (802
+/// schedule dirs, ~14,000 entries) on a loaded disk held the store's one writer
+/// for 101 s after a restart, and every request that writes waited behind it,
+/// which the dashboard read as "the server is unreachable". The caller runs it
+/// before the scheduler's first tick, so no new run's files exist yet.
+pub fn sweep_after_reconcile(keep: &[i64]) -> usize {
+    let t0 = std::time::Instant::now();
+    let root = crate::config::amux_home().join("shell-runs");
+    // What the sweep looked at, so a sweep that removed nothing still reads as
+    // run (land review F1): the schedule folders under the root.
+    let considered = std::fs::read_dir(&root).map(|d| d.count()).unwrap_or(0);
+    let swept = super::shell_detached::sweep_leftovers(&root, keep);
+    tracing::info!(swept, elapsed_ms = t0.elapsed().as_millis() as u64, measured = true, n_considered = considered,
+        verdict = "shell_runs_swept_at_startup",
+        "startup: leftover shell-run files swept, outside the store's write");
+    swept
 }
 
 /// Record an adopted shell run's real result on its row, once. Guarded on
@@ -2287,6 +2495,14 @@ impl LiveDeliverer {
         // was most recently active: SCHED-550 (amux-helper's) sent 55 messages
         // stamped amux, canvas-app-use-cases, amux-app and gainz (2026-10-04).
         let owner = sched.str_field("session").trim().to_string();
+        let managed_by = sched.str_field("managed_by").trim().to_string();
+        let timeout_s = shell_timeout_for(&managed_by, &owner);
+        let lane_env = std::sync::Arc::new(goal_check_lane_env(&managed_by, &owner));
+        if timeout_s != SHELL_TIMEOUT_S || !lane_env.is_empty() {
+            tracing::info!(schedule = %sched_id, session = %owner, timeout_s, lane_env_keys = lane_env.len(),
+                verdict = "goal_check_run_scoped", measured = true, n_considered = 1,
+                "goal-check run uses its lane's timeout and environment");
+        }
         // The owner's vault secrets (AMUX-5375), resolved at every run so a
         // rotation applies to the next fire. They go into the child's
         // environment, never argv, and are masked out of every byte of output
@@ -2310,12 +2526,26 @@ impl LiveDeliverer {
                 }
             }
         });
+        // A run fired by an event gets it as AMUX_EVENT (the event view as
+        // JSON) and AMUX_EVENT_TYPE. A clock or manual fire sets neither.
+        let event_env: std::sync::Arc<Vec<(String, String)>> = std::sync::Arc::new(
+            crate::api::schedule_trigger::event_of(sched)
+                .map(|ev| {
+                    vec![
+                        ("AMUX_EVENT".to_string(), ev.to_string()),
+                        ("AMUX_EVENT_TYPE".to_string(), ev.get("type").and_then(Value::as_str).unwrap_or("").to_string()),
+                    ]
+                })
+                .unwrap_or_default(),
+        );
         let run_id = adopted.as_ref().and_then(|(_, m)| m.run_id).or_else(det::current_run_id);
         // One attempt: spawn it (or take over the adopted one) and watch it.
         let run_once = |cmd: String, attempt: u32, adopt: Option<(det::RunFiles, det::RunMeta)>| {
             let sid = sched_id.clone();
             let owner = owner.clone();
             let vault_vals = vault_vals.clone();
+            let lane_env = lane_env.clone();
+            let event_env = event_env.clone();
             async move {
                 let _in_flight = ShellRunInFlight::enter(&sid);
                 let _watched = det::Watched::enter(run_id);
@@ -2333,7 +2563,15 @@ impl LiveDeliverer {
                             .ok_or_else(|| format!("could not create {}", shell_runs_dir(&sid).display()))?;
                         let mut command = det::detached_command(&cmd, &files)
                             .map_err(|e| format!("could not prepare the run's output files: {e}"))?;
+                        // The lane's env first, so the owner's secrets and the
+                        // run identity set below win over a same-named key.
+                        for (k, v) in lane_env.iter() {
+                            command.env(k, v);
+                        }
                         for (k, v) in vault_vals.iter() {
+                            command.env(k, v);
+                        }
+                        for (k, v) in event_env.iter() {
                             command.env(k, v);
                         }
                         if owner.is_empty() {
@@ -2375,7 +2613,7 @@ impl LiveDeliverer {
                         (files, meta, det::Proc::Child(child), log)
                     }
                 };
-                let end = det::watch(&files, meta.started_ms, proc, vault_vals.clone(), &mut log, SHELL_TIMEOUT_S,
+                let end = det::watch(&files, meta.started_ms, proc, vault_vals.clone(), &mut log, timeout_s,
                     SHELL_COMBINED_KEEP, SHELL_OUTPUT_TAIL_BYTES).await;
                 if let Some(t) = &meta.token_path {
                     let _ = std::fs::remove_file(t);
@@ -2399,8 +2637,8 @@ impl LiveDeliverer {
                     det::WatchEnd::Exited(code, o, e, tail) => Ok::<_, String>((code, o, e, tail)),
                     det::WatchEnd::TimedOut => {
                         tracing::warn!(schedule = %sid, verdict = "shell_schedule_timed_out_group_killed", measured = true, n_considered = 1,
-                            "shell schedule timed out after {SHELL_TIMEOUT_S}s; killed its whole process group, so nothing it started keeps running");
-                        Err(format!("timed out after {SHELL_TIMEOUT_S}s"))
+                            "shell schedule timed out after {timeout_s}s; killed its whole process group, so nothing it started keeps running");
+                        Err(format!("timed out after {timeout_s}s"))
                     }
                     det::WatchEnd::Vanished => {
                         tracing::warn!(schedule = %sid, verdict = "shell_run_lost", measured = true, n_considered = 1,
@@ -2644,7 +2882,9 @@ pub fn delivered_text(command: &str, source: &str) -> String {
     if source.is_empty() || source == "cron" || source == "cron-rs" {
         return command.to_string();
     }
-    let why = if let Some(who) = source.strip_prefix("manual:") {
+    let why = if let Some(t) = source.strip_prefix("event:") {
+        format!("[amux] Fired by the event {t}, not the clock. The event is at the end of this message.")
+    } else if let Some(who) = source.strip_prefix("manual:") {
         format!(
             "[amux] Run-now, triggered by {} just now — NOT the scheduled fire. Treat this as an \
              active ask for a fresh look, not a duplicate to decline.",
@@ -2777,8 +3017,13 @@ impl Deliverer for LiveDeliverer {
             super::schedule_wake::brief_min_chars(),
         );
         let home = crate::api::session_verbs::home();
-        let (text, carried) =
-            super::receipts::attach(&home, &session, &delivered_text(&brief.text, source));
+        // A fire by an event carries the event, after the prompt (schedule_trigger.rs).
+        let base = super::schedule_wake::with_when_output(&brief.text, sched);
+        let base = match crate::api::schedule_trigger::event_of(sched) {
+            Some(ev) => format!("{base}\n\n{}", crate::api::schedule_trigger::prompt_block(ev)),
+            None => base,
+        };
+        let (text, carried) = super::receipts::attach(&home, &session, &delivered_text(&base, source));
         let d = crate::api::session_verbs::deliver_automated(
             &self.state,
             &session,
@@ -2871,12 +3116,33 @@ pub async fn scheduler_tick(
     scheduler_tick_inner(store, firing, policy, shadow_seen, deliverer, None).await
 }
 
+/// Runs of each kind (shell, prompt) the scheduler starts at once.
+const DISPATCH_SLOTS: usize = 4;
+/// Slots beyond DISPATCH_SLOTS that only a one-off (`once`) schedule may take.
+/// A one-off names a time, and a recurring run comes back on its next
+/// occurrence. mixpeek-meta-worker, 12-12: SCHED-4212 (once 10:05Z) and
+/// SCHED-4241 (the owner's 8:30 report, once 13:30Z) waited behind four
+/// recurring shell runs and ran only when started by hand.
+const ONE_OFF_RESERVE: usize = 2;
+/// A due schedule still waiting this many minutes past its time logs
+/// schedule_overdue once, so a missed one-off is a WARN, not a silence.
+const OVERDUE_WARN_MIN: i64 = 5;
+
 /// Production dispatch is bounded independently for shell and provider jobs.
 /// One slow shell must not consume the provider slots or stop future ticks.
 #[derive(Default)]
 struct FireDispatch {
     tasks: tokio::task::JoinSet<anyhow::Result<bool>>,
     active: HashMap<tokio::task::Id, (String, bool)>,
+    /// Runs admitted as critical. They pass the cap, so they do not count
+    /// against it either: twelve critical runs held "all 4 shell slots" on
+    /// 12-12 while only four ordinary ones could ever start.
+    critical: std::collections::HashSet<tokio::task::Id>,
+    /// Runs admitted as one-offs. They fill the ONE_OFF_RESERVE first, so they
+    /// take an ordinary slot only when the reserve is full (land review F1:
+    /// counting them in the ordinary pool held a recurring run back while an
+    /// ordinary slot stood free).
+    one_off: std::collections::HashSet<tokio::task::Id>,
 }
 
 impl FireDispatch {
@@ -2886,6 +3152,8 @@ impl FireDispatch {
                 Ok((id, result)) => (id, result.map(|fired| if fired { "finished" } else { "raced" })),
                 Err(e) => (e.id(), Err(anyhow::anyhow!(e))),
             };
+            self.critical.remove(&id);
+            self.one_off.remove(&id);
             let schedule = self.active.remove(&id).map(|(id, _)| id).unwrap_or_default();
             match verdict {
                 Ok(verdict) => tracing::info!(schedule, verdict, measured = true, n_considered = 1,
@@ -2896,9 +3164,50 @@ impl FireDispatch {
         }
     }
 
+    #[cfg(test)]
     fn admit(&self, id: &str, shell: bool) -> bool {
-        !self.active.values().any(|(active, _)| active == id)
-            && self.active.values().filter(|(_, kind)| *kind == shell).count() < 4
+        self.admit_why(id, shell, false, false).is_none()
+    }
+
+    /// None when `id` may start now; else why it waits. A `critical` shell
+    /// schedule passes the slot cap (it still never runs twice at once), and a
+    /// `one_off` may also take the ONE_OFF_RESERVE slots past it.
+    /// mixpeek-meta-worker, 12-10: SCHED-3727, `every 1m` shell, fired every
+    /// 3-5 minutes while four other shell runs held the slots, and the tick
+    /// only bumped a count, so nothing on the row or in the log named it.
+    fn admit_why(&self, id: &str, shell: bool, critical: bool, one_off: bool) -> Option<String> {
+        if self.active.values().any(|(active, _)| active == id) {
+            return Some("its previous run is still going".into());
+        }
+        let busy: Vec<&str> = self.active.iter()
+            .filter(|(task, (_, kind))| *kind == shell && !self.critical.contains(*task))
+            .map(|(_, (i, _))| i.as_str()).collect();
+        let one_offs = self.active.iter()
+            .filter(|(task, (_, kind))| *kind == shell && self.one_off.contains(*task) && !self.critical.contains(*task))
+            .count();
+        // Ordinary slots in use: recurring runs, plus one-offs past the reserve.
+        let ordinary = busy.len() - one_offs + one_offs.saturating_sub(ONE_OFF_RESERVE);
+        if shell && critical || ordinary < DISPATCH_SLOTS || (one_off && one_offs < ONE_OFF_RESERVE) {
+            return None;
+        }
+        let cap = DISPATCH_SLOTS + if one_off { ONE_OFF_RESERVE } else { 0 };
+        Some(format!("all {cap} {} slots{} are running: {}", if shell { "shell" } else { "prompt" },
+            if one_off { " (with the one-off reserve)" } else { "" }, busy.join(", ")))
+    }
+}
+
+/// What lets a schedule marked `critical` past a critical host: `"shell"` for
+/// a shell command, `"when"` for a prompt schedule whose wake condition runs
+/// first. `None` for an unmarked row, and for a prompt schedule with no check
+/// (a hand-edited row can hold the flag; it stays held like any other).
+fn critical_gate(sched: &DurableSchedule) -> Option<&'static str> {
+    if sched.raw.get("critical").and_then(Value::as_i64).unwrap_or(0) == 0 {
+        return None;
+    }
+    if sched.str_field("kind") == "shell" {
+        Some("shell")
+    } else {
+        super::schedule_wake::when_check_of(sched).map(|_| "when")
     }
 }
 
@@ -2935,6 +3244,8 @@ async fn scheduler_tick_inner(
         due: due.len(),
         ..Default::default()
     };
+    // One starved schedule per tick fires through a critical host (below).
+    let mut floor_used = false;
 
     for sched in due {
         let id = sched.id().to_string();
@@ -2985,15 +3296,103 @@ async fn scheduler_tick_inner(
         // later would record a refused run instead of deferring one. Here the
         // row simply stays due. A deferral long enough to cross another
         // occurrence is reported by the existing missed-run note, honestly.
-        if !crate::runtime_jobs::host_guard::admit_automation("schedules") {
+        //
+        // A STARVATION FLOOR: on a host that stays critical (mixpeek-dev, a CI
+        // box at about 13 load per core, 2026-11-23: 2,951 deferrals and 33 due
+        // fired 0 in 3.5 hours, the lane keeper and account rotation included)
+        // nothing would ever run again, and the busier the box the less it keeps
+        // itself running. A schedule held past AMUX_HOST_DEFER_FLOOR_MIN (default
+        // 30; 0 turns the floor off) fires anyway, ONE per tick, oldest first (the
+        // due list is in next_run order), so load still sheds the rest.
+        let floor = host_defer_floor_min();
+        let held_min = minutes_overdue(&due_at, now);
+        if !floor_used && floor > 0 && held_min.is_some_and(|m| m >= floor) && crate::runtime_jobs::host_guard::critical_now().is_some() {
+            floor_used = true;
+            tracing::warn!(schedule = %id, held_min = held_min.unwrap_or(0), floor_min = floor, measured = true, n_considered = 1,
+                verdict = "host_pressure_floor_fire", "host is critical, but this schedule has waited past the floor; it fires (one per tick)");
+        } else if let Some(gated_by) = critical_gate(&sched) {
+            // CRITICAL: an opt-in for a finish-path watcher or a rare-event
+            // trigger. A shell command has no model turn behind it; a prompt
+            // schedule qualifies only with a `when` check, which runs on time
+            // and lets the prompt through only when it passes (the API refuses
+            // the flag on a prompt schedule without one). On a critical host it
+            // fires on time and says so; on a calm one nothing is logged.
+            if let Some(why) = crate::runtime_jobs::host_guard::critical_now() {
+                tracing::warn!(schedule = %id, why = %why, gated_by, measured = true, n_considered = 1,
+                    verdict = "host_pressure_critical_fire", "host is critical; this schedule is marked critical and fires anyway");
+            }
+        } else if !crate::runtime_jobs::host_guard::admit_automation("schedules") {
             report.deferred += 1;
+            // A DEFERRAL IS STAMPED ON THE SCHEDULE (mxp-presales, 12-07:
+            // SCHED-3156, a once shell step due 15:55Z, read enabled with no
+            // run and no refusal at 16:00Z; the tick logged "deferred=103" with
+            // no ids). Once per due time, the row says why it waits and how it
+            // gets out, so the API shows it; a later fire's record_run
+            // overwrites the stamp.
+            let key = format!("defer:{id}");
+            if shadow_seen.get(&key) != Some(&due_at) {
+                shadow_seen.insert(key, due_at.clone());
+                let why = format!(
+                    "deferred: the host is critical ({}); a held schedule fires after {floor} min, one per tick, oldest first; set critical=1 on a shell schedule that must run on time",
+                    crate::runtime_jobs::host_guard::critical_now().unwrap_or_else(|| "automation paused".into())
+                );
+                let (wid, wwhy) = (id.clone(), why.clone());
+                if let Err(e) = store
+                    .write_async(move |c| {
+                        c.execute(
+                            "UPDATE schedules SET last_delivery='deferred', last_refusal_reason=?1 WHERE id=?2",
+                            rusqlite::params![wwhy, wid],
+                        )?;
+                        Ok(WriteOutcome { applied: true, events: vec![] })
+                    })
+                    .await
+                {
+                    tracing::warn!(schedule = %id, error = %e, verdict = "schedule_host_deferred_unrecorded",
+                        "a deferral reason could not be written to the schedule row");
+                }
+                tracing::info!(schedule = %id, due = %due_at, why = %why, measured = true, n_considered = 1,
+                    verdict = "schedule_host_deferred", "a due schedule waits for host load; its row says why");
+            }
             continue;
         }
 
         if let Some((queue, live)) = dispatch.as_mut() {
             let shell = sched.str_field("kind") == "shell";
-            if !queue.admit(&id, shell) {
+            let critical = critical_gate(&sched) == Some("shell");
+            let one_off = sched.str_field("sched_type") == "once";
+            if let Some(why) = queue.admit_why(&id, shell, critical, one_off) {
+                // A wait past OVERDUE_WARN_MIN is its own WARN, once per due time.
+                let late = minutes_overdue(&due_at, now).unwrap_or(0);
+                let okey = format!("overdue:{id}");
+                if late >= OVERDUE_WARN_MIN && shadow_seen.get(&okey) != Some(&due_at) {
+                    shadow_seen.insert(okey, due_at.clone());
+                    tracing::warn!(schedule = %id, due = %due_at, late_min = late, one_off, why = %why, measured = true,
+                        n_considered = 1, verdict = "schedule_overdue",
+                        "a due schedule is still waiting for a slot past its time");
+                }
                 report.deferred += 1;
+                // Once per due time: the row and the log say why it waits.
+                let key = format!("slot:{id}");
+                if shadow_seen.get(&key) != Some(&due_at) {
+                    shadow_seen.insert(key, due_at.clone());
+                    let reason = format!("waiting for a dispatch slot: {why}; set critical=1 on a shell schedule that must run on time");
+                    let (wid, wwhy) = (id.clone(), reason.clone());
+                    if let Err(e) = store
+                        .write_async(move |c| {
+                            c.execute(
+                                "UPDATE schedules SET last_delivery='deferred', last_refusal_reason=?1 WHERE id=?2",
+                                rusqlite::params![wwhy, wid],
+                            )?;
+                            Ok(WriteOutcome { applied: true, events: vec![] })
+                        })
+                        .await
+                    {
+                        tracing::warn!(schedule = %id, error = %e, verdict = "schedule_slot_wait_unrecorded",
+                            "a slot wait could not be written to the schedule row");
+                    }
+                    tracing::warn!(schedule = %id, due = %due_at, why = %why, measured = true, n_considered = 1,
+                        verdict = "schedule_waiting_for_slot", "a due schedule waits for a dispatch slot; its row says why");
+                }
                 continue;
             }
             let owned_store = store.clone();
@@ -3002,6 +3401,11 @@ async fn scheduler_tick_inner(
             let task = queue.tasks.spawn(async move {
                 fire_recorded(&owned_store, owned_deliverer.as_ref(), &owned_id, now, policy).await
             });
+            if shell && critical {
+                queue.critical.insert(task.id());
+            } else if one_off {
+                queue.one_off.insert(task.id());
+            }
             queue.active.insert(task.id(), (id.clone(), shell));
             report.dispatched += 1;
             tracing::info!(schedule = %id, shell, verdict = "schedule_dispatched",
@@ -3127,7 +3531,7 @@ struct Claim {
 /// missing — a fire that is unrecorded rather than one that fires twice. A
 /// missing row is visible (the run history has a hole against `run_count`); a
 /// double delivery is not undoable.
-async fn fire_one(
+pub(crate) async fn fire_one(
     store: &SharedStore,
     deliverer: &dyn Deliverer,
     id: &str,
@@ -3398,10 +3802,19 @@ async fn fire_one(
     // check skips the fire; it is not a delivery attempt, so it spends no
     // max_runs and wakes nobody. Run now never reaches here, so it skips it.
     let when_check = super::schedule_wake::when_check_of(&claim.sched);
-    let when_skip: Option<String> = match &when_check {
-        Some(c) => super::schedule_wake::when_gate(&claim.sched, c).await.err(),
-        None => None,
+    let (when_skip, when_output): (Option<String>, String) = match &when_check {
+        Some(c) => match super::schedule_wake::when_gate(&claim.sched, c).await {
+            Ok(out) => (None, out),
+            Err(reason) => (Some(reason), String::new()),
+        },
+        None => (None, String::new()),
     };
+    // The passing check's output rides on this fire's copy of the row, and the
+    // tmux delivery appends it after the brief (schedule_wake::with_when_output).
+    let mut fire_sched = claim.sched.clone();
+    if !when_output.trim().is_empty() {
+        fire_sched.set(super::schedule_wake::WHEN_OUTPUT_KEY, Value::from(when_output));
+    }
     let mut outcomes: Vec<RunOutcome> = Vec::with_capacity(claim.notes.len());
     for i in 0..claim.notes.len() {
         outcomes.push(match (&when_skip, claim.run_ids.get(i)) {
@@ -3410,10 +3823,10 @@ async fn fire_one(
             // name the row a restarted server finishes (shell_detached.rs).
             (None, Some(id)) => {
                 super::shell_detached::SHELL_RUN_ID
-                    .scope(*id, deliverer.deliver(&claim.sched, "cron-rs"))
+                    .scope(*id, deliverer.deliver(&fire_sched, "cron-rs"))
                     .await
             }
-            (None, None) => deliverer.deliver(&claim.sched, "cron-rs").await,
+            (None, None) => deliverer.deliver(&fire_sched, "cron-rs").await,
         });
     }
     let when_skipped_all = when_skip.is_some();
@@ -3601,9 +4014,14 @@ async fn fire_one(
     // An empty outcome set still warns — nothing was delivered because nothing
     // was attempted, which is the same silence from a reader's side.
     // A wake-condition skip is a deliberate no-op: no "nothing was delivered"
-    // warning (it would fire every check interval), no failure notice and no
-    // pass-check scheduling. `schedule_when_skipped` already logged it.
+    // warning (it would fire every check interval) and no pass-check
+    // scheduling. `schedule_when_skipped` already logged it. The failure
+    // router still hears it once: a check that answered "not yet" passes, and
+    // a broken one counts toward its notice (schedule_failure::WHEN_BROKEN_AFTER).
     if when_skipped_all {
+        if let Some(o) = for_notice.first() {
+            super::schedule_failure::on_run_outcome(store, &claim.sched, o, "cron-rs").await;
+        }
         return Ok(true);
     }
     if all_lost {
@@ -3692,6 +4110,15 @@ pub async fn run_scheduler(
         }
         Err(e) => tracing::error!(error = %e, "scheduler could not reconcile orphaned runs"),
         _ => {}
+    }
+    // The sweep runs here, after the write and before the first tick, off the
+    // async runtime: it reads every run file on disk.
+    {
+        let keep: Vec<i64> = adoptions.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|a| a.run_id).collect();
+        if let Err(e) = tokio::task::spawn_blocking(move || sweep_after_reconcile(&keep)).await {
+            tracing::warn!(error = %e, verdict = "shell_runs_sweep_failed",
+                "startup: the leftover shell-run sweep did not finish; the next restart sweeps again");
+        }
     }
     for a in std::mem::take(&mut *adoptions.lock().unwrap_or_else(|e| e.into_inner())) {
         tokio::spawn(complete_adopted_shell_run(store.clone(), deliverer.clone(), a));
@@ -3862,6 +4289,61 @@ mod shell_output_tests {
 
 #[cfg(test)]
 mod tests {
+    /// The schedule_audit fold (primitive integrity audit 2026-11-26, P2):
+    /// every audited change has a ledger record keyed by its row id, a harness
+    /// change is the scheduler's, an API change is the proven principal's, and
+    /// the ledger holds hashes of the REDACTED values, never the values.
+    #[test]
+    fn every_schedule_audit_row_has_a_ledger_record_with_hashes_not_values() {
+        use crate::api::ledger::{sha256_hex, Principal};
+        let conn = crate::db::migrate::test_memdb();
+        super::insert_audit(&conn, "SCHED-7", "enabled", "1", "0", "wake-condition-rs", "").unwrap();
+        let owner = Principal { actor: "owner".into(), claimed: None, on_behalf_of: None, authority: "owner_credential".into() };
+        // Assembled at runtime so the source holds no key-shaped literal.
+        let secret = format!("export CLERK_SECRET_KEY={}{}", "sk_li", "ve_abcdefghijklmnop1234567890");
+        super::insert_audit_as(&conn, "SCHED-7", "command", "old cmd", &secret, "api-patch", "ethan", Some(&owner)).unwrap();
+
+        let rows: Vec<(i64, String, String)> = conn
+            .prepare("SELECT id, field, COALESCE(new_value,'') FROM schedule_audit WHERE schedule_id='SCHED-7' ORDER BY id")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(rows.len(), 2, "the working view keeps both values");
+        for (id, field, new_redacted) in &rows {
+            let (kind, actor, authority, claimed, resource, action, out_hash, src): (String, String, String, Option<String>, String, String, String, String) = conn
+                .query_row(
+                    "SELECT kind, actor, authority, claimed, resource, action, output_hash, source_id FROM _amux_ledger WHERE event_id = ?1",
+                    [format!("{}{id}", super::SCHEDULE_AUDIT_EVENT_PREFIX)],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?)),
+                )
+                .unwrap_or_else(|e| panic!("schedule_audit row {id} has no ledger record: {e}"));
+            assert_eq!(kind, "schedule_audit");
+            assert_eq!(resource, "schedule:SCHED-7");
+            assert_eq!(&action, field);
+            assert_eq!(src, id.to_string());
+            assert_eq!(out_hash, sha256_hex(new_redacted.as_bytes()), "the hash is of the redacted value");
+            if field == "enabled" {
+                assert_eq!(actor, "policy:scheduler");
+                assert_eq!(authority, "harness:wake-condition-rs");
+                assert_eq!(claimed, None);
+            } else {
+                assert_eq!(actor, "owner", "an API change is the proven principal's");
+                assert_eq!(authority, "owner_credential");
+            }
+        }
+        let leaked: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM _amux_ledger WHERE (COALESCE(action,'')||COALESCE(outcome,'')||COALESCE(decision,'')||COALESCE(resource,'')) GLOB '*old cmd*'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(leaked, 0, "no value reaches the ledger, only its hash");
+        assert!(!rows[1].2.contains("sk_live_abcdefghijklmnop"), "premise: the working view is redacted too");
+    }
+
     /// AF-1082: the startup reconcile's three status='running' statements run
     /// inside the single writer; on the migrated schema they use the partial
     /// index instead of scanning every run (149,741 rows, held up to 42 s).
@@ -4045,7 +4527,7 @@ mod tests {
         let due = fmt_minute(now - ChronoDuration::minutes(1));
         let mut row = make_row("WHEN", "lane", Some("every 2m"), &due);
         row.set("max_runs", Value::from(1));
-        row.set("when_check", Value::from("echo not yet; exit 3"));
+        row.set("when_check", Value::from("echo not yet; exit 1"));
         put_row(&store, row);
         let ok = StubDeliverer::confirmed();
         for _ in 0..2 {
@@ -4060,9 +4542,25 @@ mod tests {
         let s = get_schedule(&store.read().unwrap(), "WHEN").unwrap().unwrap();
         assert_eq!(s.str_field("last_delivery"), "skipped");
         let reason = s.str_field("last_refusal_reason").to_string();
-        assert!(reason.starts_with(super::super::schedule_wake::WHEN_PREFIX) && reason.contains("exited 3"), "{reason}");
+        assert!(reason.starts_with(super::super::schedule_wake::WHEN_PREFIX) && reason.contains("exited 1"), "{reason}");
         let streak = s.i64_field("failure_streak", 0);
         assert_eq!(streak, 0, "a skip is not a failure");
+
+        // A check that crashes (exit 2) is skipped the same way, and counted.
+        for _ in 0..2 {
+            exec(&store, format!("UPDATE schedules SET next_run='{due}', when_check='echo 404 >&2; exit 2' WHERE id='WHEN'"));
+            assert!(fire_one(&store, &ok, "WHEN", now, MissedRunPolicy::Skip).await.unwrap());
+        }
+        assert_eq!(ok.calls(), 0);
+        let s = get_schedule(&store.read().unwrap(), "WHEN").unwrap().unwrap();
+        assert!(s.str_field("last_refusal_reason").starts_with(super::super::schedule_wake::WHEN_BROKEN_PREFIX));
+        assert_eq!(s.i64_field("failure_streak", 0), 2, "a broken check counts toward its notice");
+        assert_eq!(run_statuses(&store, "WHEN").last().map(String::as_str), Some("skipped"));
+        exec(&store, "UPDATE schedules SET when_check='echo not yet; exit 1' WHERE id='WHEN'".to_string());
+        exec(&store, format!("UPDATE schedules SET next_run='{due}' WHERE id='WHEN'"));
+        assert!(fire_one(&store, &ok, "WHEN", now, MissedRunPolicy::Skip).await.unwrap());
+        let s = get_schedule(&store.read().unwrap(), "WHEN").unwrap().unwrap();
+        assert_eq!(s.i64_field("failure_streak", 0), 0, "a check that answers again ends the streak");
 
         // The condition comes true: one delivery, then the row ends.
         exec(&store, format!("UPDATE schedules SET next_run='{due}', when_check='true' WHERE id='WHEN'"));
@@ -4593,6 +5091,62 @@ mod tests {
         assert!(!get_schedule(&conn,"PANIC-CLAIM").unwrap().unwrap().enabled(), "uncertain one-off work is not replayed");
     }
 
+    // mixpeek-meta-worker, 12-10 (SCHED-3727): a full shell slot set used to
+    // skip a due schedule silently. Now the wait names the runs holding the
+    // slots, and a critical shell schedule passes the cap.
+    #[tokio::test]
+    async fn a_full_slot_set_says_who_holds_it_and_a_critical_shell_passes() {
+        let mut queue = FireDispatch::default();
+        for i in 0..DISPATCH_SLOTS {
+            let h = queue.tasks.spawn(async { tokio::time::sleep(std::time::Duration::from_secs(30)).await; Ok(true) });
+            queue.active.insert(h.id(), (format!("LONG-{i}"), true));
+        }
+        let why = queue.admit_why("EVERY-1M", true, false, false).expect("four running shells fill the slots");
+        assert!(why.contains("all 4 shell slots") && why.contains("LONG-0") && why.contains("LONG-3"), "{why}");
+        assert_eq!(queue.admit_why("EVERY-1M", true, true, false), None, "a critical shell schedule passes the cap");
+        assert_eq!(queue.admit_why("PROMPT-1", false, false, false), None, "prompt slots are counted apart");
+        assert!(queue.admit_why("LONG-1", true, true, false).is_some(), "never twice at once, critical or not");
+        queue.tasks.abort_all();
+    }
+
+    // mixpeek-meta-worker, 12-12: two one-offs (SCHED-4212, SCHED-4241, the
+    // owner's 8:30 report) waited behind four recurring shell runs, and the
+    // "4 slots" message listed twelve runs because critical ones counted too.
+    #[tokio::test]
+    async fn a_one_off_takes_the_reserve_and_critical_runs_do_not_fill_the_slots() {
+        let mut queue = FireDispatch::default();
+        let long = || async { tokio::time::sleep(std::time::Duration::from_secs(30)).await; Ok(true) };
+        for i in 0..2 {
+            let h = queue.tasks.spawn(long());
+            queue.critical.insert(h.id());
+            queue.active.insert(h.id(), (format!("CRIT-{i}"), true));
+        }
+        for i in 0..DISPATCH_SLOTS - 1 {
+            let h = queue.tasks.spawn(long());
+            queue.active.insert(h.id(), (format!("EVERY-{i}"), true));
+        }
+        assert_eq!(queue.admit_why("EVERY-9", true, false, false), None, "critical runs do not take an ordinary slot");
+        let h = queue.tasks.spawn(long());
+        queue.active.insert(h.id(), ("EVERY-3".into(), true));
+        let why = queue.admit_why("EVERY-9", true, false, false).expect("four ordinary runs fill the slots");
+        assert!(!why.contains("CRIT-"), "the wait names only what holds the slots: {why}");
+        assert_eq!(queue.admit_why("ONCE-1", true, false, true), None, "a one-off takes the reserve");
+        for i in 0..ONE_OFF_RESERVE {
+            let h = queue.tasks.spawn(long());
+            queue.one_off.insert(h.id());
+            queue.active.insert(h.id(), (format!("ONCE-{i}"), true));
+        }
+        let why = queue.admit_why("ONCE-9", true, false, true).expect("a full reserve and full slots wait too");
+        assert!(why.contains("one-off reserve"), "{why}");
+        // Land review F1: one-offs in the reserve leave the ordinary slots to
+        // recurring runs. Free one ordinary slot: a recurring run takes it.
+        let gone = queue.active.iter().find(|(_, (i, _))| i == "EVERY-3").map(|(t, _)| *t).unwrap();
+        queue.active.remove(&gone);
+        assert_eq!(queue.admit_why("EVERY-9", true, false, false), None,
+            "three ordinary runs and two one-offs in the reserve leave an ordinary slot");
+        queue.tasks.abort_all();
+    }
+
     #[tokio::test]
     async fn dispatched_shell_capacity_does_not_consume_provider_slots_or_duplicate_claims() {
         struct Held {
@@ -4609,8 +5163,10 @@ mod tests {
         }
         let (store, _dir) = store();
         store.write(|conn| {
+            // Recurring rows: a one-off may take the reserve past the cap
+            // (ONE_OFF_RESERVE), which is the last part of this test.
             for n in 0..6 {
-                let mut row = make_row(&format!("DISPATCH-{n}"), "alpha", None, "2020-01-01T00:00");
+                let mut row = make_row(&format!("DISPATCH-{n}"), "alpha", Some("*/5 * * * *"), "2020-01-01T00:00");
                 row.raw.insert("kind".into(), Value::from(if n < 5 { "shell" } else { "tmux" }));
                 insert_schedule(conn, &row)?;
             }
@@ -4634,12 +5190,16 @@ mod tests {
         let provider: i64 = conn.query_row("SELECT count(*) FROM schedule_runs WHERE schedule_id='DISPATCH-5'", [], |r| r.get(0)).unwrap();
         assert_eq!(provider, 1, "provider made progress while all shell slots were occupied");
         drop(conn);
-        held.release.notify_waiters();
-        tokio::time::timeout(std::time::Duration::from_secs(2), async {
-            while !queue.tasks.is_empty() { queue.reap(); tokio::task::yield_now().await; }
-        }).await.unwrap();
+        // A one-off due now starts though the four ordinary slots are full
+        // (mixpeek-meta-worker 12-12: the owner's 8:30 report waited).
+        store.write(|conn| {
+            let mut row = make_row("DISPATCH-ONCE", "alpha", None, "2020-01-01T00:00");
+            row.raw.insert("kind".into(), Value::from("shell"));
+            insert_schedule(conn, &row)?;
+            Ok(WriteOutcome { applied: true, events: vec![] })
+        }).unwrap();
         let third = scheduler_tick_inner(&store, true, MissedRunPolicy::Skip, &mut seen, held.as_ref(), Some((&mut queue, held.clone()))).await.unwrap();
-        assert_eq!(third.dispatched, 1, "the deferred shell recovers when capacity returns");
+        assert_eq!(third.dispatched, 1, "the one-off takes the reserve while the recurring fifth still waits");
         tokio::time::timeout(std::time::Duration::from_secs(2), async {
             while held.calls.load(std::sync::atomic::Ordering::SeqCst) < 6 { tokio::task::yield_now().await; }
         }).await.unwrap();
@@ -4647,9 +5207,18 @@ mod tests {
         tokio::time::timeout(std::time::Duration::from_secs(2), async {
             while !queue.tasks.is_empty() { queue.reap(); tokio::task::yield_now().await; }
         }).await.unwrap();
+        let third = scheduler_tick_inner(&store, true, MissedRunPolicy::Skip, &mut seen, held.as_ref(), Some((&mut queue, held.clone()))).await.unwrap();
+        assert_eq!(third.dispatched, 1, "the deferred shell recovers when capacity returns");
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while held.calls.load(std::sync::atomic::Ordering::SeqCst) < 7 { tokio::task::yield_now().await; }
+        }).await.unwrap();
+        held.release.notify_waiters();
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            while !queue.tasks.is_empty() { queue.reap(); tokio::task::yield_now().await; }
+        }).await.unwrap();
         let conn = store.read().unwrap();
         let completed: i64 = conn.query_row("SELECT count(*) FROM schedule_runs WHERE status='delivered'", [], |r| r.get(0)).unwrap();
-        assert_eq!(completed, 6);
+        assert_eq!(completed, 7, "six recurring runs and the one-off");
     }
 
     /// A deliverer that returns whatever verdict a test needs, and COUNTS its
@@ -5334,6 +5903,7 @@ mod tests {
             Ok(WriteOutcome { applied: true, events: vec![] })
         }).unwrap();
         let r = slot.lock().unwrap().take().unwrap();
+        sweep_after_reconcile(&r.adopted.iter().map(|a| a.run_id).collect::<Vec<_>>());
         r
     }
 
@@ -5470,6 +6040,37 @@ mod tests {
             assert_eq!(status, "interrupted", "{sid}: {note}");
         }
         assert!(!files.meta().exists(), "a lost run's leftovers are swept");
+    }
+
+    /// mixpeek-meta-worker, 12-12: SCHED-4241 run by hand stayed due and
+    /// fired again three minutes later, posting the owner's report twice.
+    #[tokio::test]
+    async fn a_one_off_run_by_hand_is_done_and_a_recurring_one_is_not() {
+        let (store, _dir) = store();
+        store
+            .write_async(|conn| {
+                let mut once = make_row("SCHED-ONCE", "lane", None, "2026-12-12T08:30");
+                once.raw.insert("kind".into(), Value::from("shell"));
+                once.raw.insert("sched_type".into(), Value::from("once"));
+                insert_schedule(conn, &once)?;
+                let mut every = make_row("SCHED-EVERY", "lane", Some("*/5 * * * *"), "2026-12-12T08:30");
+                every.raw.insert("kind".into(), Value::from("shell"));
+                insert_schedule(conn, &every)?;
+                claim_manual_shell_run(conn, "SCHED-ONCE", "manual")?;
+                claim_manual_shell_run(conn, "SCHED-EVERY", "manual")?;
+                Ok(WriteOutcome { applied: true, events: vec![] })
+            })
+            .await
+            .unwrap();
+        let read = |id: &'static str| {
+            let conn = store.read().unwrap();
+            conn.query_row("SELECT COALESCE(enabled,1), COALESCE(disabled_reason,'') FROM schedules WHERE id=?1", [id],
+                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))).unwrap()
+        };
+        let (on, why) = read("SCHED-ONCE");
+        assert_eq!(on, 0, "a one-off run by hand does not fire again at its time");
+        assert!(why.starts_with("one-shot: run by hand"), "{why}");
+        assert_eq!(read("SCHED-EVERY").0, 1, "a recurring schedule run by hand keeps its schedule");
     }
 
     #[tokio::test]
@@ -6138,9 +6739,12 @@ mod tests {
     #[tokio::test]
     async fn a_critical_host_defers_a_fire_without_recording_or_advancing_it() {
         let (store, _dir) = store();
+        // Just due: under the starvation floor, so it is held.
+        let due = fmt_minute(Local::now() - chrono::Duration::minutes(1));
+        let due_w = due.clone();
         store
-            .write_async(|conn| {
-                insert_schedule(conn, &make_row("SCHED-1", "alpha", Some("every 10m"), "2020-01-01T00:00"))?;
+            .write_async(move |conn| {
+                insert_schedule(conn, &make_row("SCHED-1", "alpha", Some("every 10m"), &due_w))?;
                 Ok(WriteOutcome { applied: true, events: vec![] })
             })
             .await
@@ -6154,12 +6758,118 @@ mod tests {
             let runs: i64 = conn.query_row("SELECT COUNT(*) FROM schedule_runs", [], |r| r.get(0)).unwrap();
             let next: String = conn.query_row("SELECT next_run FROM schedules WHERE id='SCHED-1'", [], |r| r.get(0)).unwrap();
             assert_eq!(runs, 0, "a deferral must not be recorded as a run");
-            assert_eq!(next, "2020-01-01T00:00", "a deferral must leave the schedule due");
+            assert_eq!(next, due, "a deferral must leave the schedule due");
+            // AF-1660: the row says why it waits and how to get out.
+            let (ld, why): (Option<String>, Option<String>) = conn
+                .query_row("SELECT last_delivery, last_refusal_reason FROM schedules WHERE id='SCHED-1'", [], |r| Ok((r.get(0)?, r.get(1)?)))
+                .unwrap();
+            assert_eq!(ld.as_deref(), Some("deferred"));
+            let why = why.unwrap_or_default();
+            assert!(why.starts_with("deferred: the host is critical") && why.contains("critical=1"), "{why}");
         }
         // Strained is not critical: it fires.
         crate::runtime_jobs::host_guard::set_level_for_test(Some(crate::runtime_jobs::host_guard::Level::Strained));
         let r = scheduler_tick(&store, true, MissedRunPolicy::Skip, &mut seen, &StubDeliverer::confirmed()).await.unwrap();
         assert_eq!((r.fired, r.deferred), (1, 0));
+        let ld: Option<String> = store.read().unwrap()
+            .query_row("SELECT last_delivery FROM schedules WHERE id='SCHED-1'", [], |r| r.get(0)).unwrap();
+        assert_ne!(ld.as_deref(), Some("deferred"), "the fire replaces the deferral stamp");
+        crate::runtime_jobs::host_guard::set_level_for_test(None);
+    }
+
+    /// mixpeek-dev, 2026-11-25: finish-path watchers held 25+ minutes behind
+    /// a critical host. A shell schedule marked critical fires on time; an
+    /// unmarked shell schedule, and a prompt schedule carrying the flag (the
+    /// API refuses it, a hand-edited row can still hold it), stay held.
+    #[tokio::test]
+    async fn a_critical_shell_schedule_fires_through_a_critical_host() {
+        let (store, _dir) = store();
+        let due = fmt_minute(Local::now() - chrono::Duration::minutes(1));
+        let due_w = due.clone();
+        store
+            .write_async(move |conn| {
+                for (id, kind, critical) in [("SCHED-1", "shell", 1), ("SCHED-2", "shell", 0), ("SCHED-3", "tmux", 1)] {
+                    let mut row = make_row(id, "alpha", Some("every 10m"), &due_w);
+                    row.set("kind", Value::from(kind));
+                    row.set("command", Value::from("true"));
+                    row.set("critical", Value::from(critical));
+                    insert_schedule(conn, &row)?;
+                }
+                Ok(WriteOutcome { applied: true, events: vec![] })
+            })
+            .await
+            .unwrap();
+        let mut seen = HashMap::new();
+        crate::runtime_jobs::host_guard::set_level_for_test(Some(crate::runtime_jobs::host_guard::Level::Critical));
+        let r = scheduler_tick(&store, true, MissedRunPolicy::Skip, &mut seen, &StubDeliverer::confirmed()).await.unwrap();
+        crate::runtime_jobs::host_guard::set_level_for_test(None);
+        assert_eq!((r.due, r.fired, r.deferred), (3, 1, 2), "{r:?}");
+        let conn = store.read().unwrap();
+        let ran: Vec<String> = conn.prepare("SELECT schedule_id FROM schedule_runs").unwrap()
+            .query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect();
+        assert_eq!(ran, vec!["SCHED-1".to_string()], "only the critical shell schedule fires");
+        let held: String = conn.query_row("SELECT next_run FROM schedules WHERE id='SCHED-3'", [], |r| r.get(0)).unwrap();
+        assert_eq!(held, due, "a prompt schedule with the flag stays due");
+    }
+
+    /// mixpeek-meta-worker, 2026-11-25: rare-event triggers are prompt
+    /// schedules with a cheap `when` check, and on a box critical most of the
+    /// day they never looked (SCHED-2887 ran 0 times in 18 minutes). Marked
+    /// critical, the check runs on time: a passing one delivers, a failing one
+    /// is a skip that wakes nobody, and an unmarked twin stays held.
+    #[tokio::test]
+    async fn a_critical_prompt_schedule_with_a_when_check_looks_through_a_critical_host() {
+        let (store, _dir) = store();
+        let due = fmt_minute(Local::now() - chrono::Duration::minutes(1));
+        let due_w = due.clone();
+        store
+            .write_async(move |conn| {
+                for (id, check, critical) in [("SCHED-1", "true", 1), ("SCHED-2", "exit 3", 1), ("SCHED-3", "true", 0)] {
+                    let mut row = make_row(id, "alpha", Some("every 10m"), &due_w);
+                    row.set("when_check", Value::from(check));
+                    row.set("critical", Value::from(critical));
+                    insert_schedule(conn, &row)?;
+                }
+                Ok(WriteOutcome { applied: true, events: vec![] })
+            })
+            .await
+            .unwrap();
+        let mut seen = HashMap::new();
+        let ok = StubDeliverer::confirmed();
+        crate::runtime_jobs::host_guard::set_level_for_test(Some(crate::runtime_jobs::host_guard::Level::Critical));
+        let r = scheduler_tick(&store, true, MissedRunPolicy::Skip, &mut seen, &ok).await.unwrap();
+        crate::runtime_jobs::host_guard::set_level_for_test(None);
+        assert_eq!((r.due, r.deferred), (3, 1), "{r:?}");
+        assert_eq!(ok.calls(), 1, "only the passing check delivers its prompt");
+        assert_eq!(run_statuses(&store, "SCHED-1"), vec!["delivered"]);
+        assert_eq!(run_statuses(&store, "SCHED-2"), vec!["skipped"], "the failing check looked on time and woke nobody");
+        assert!(run_statuses(&store, "SCHED-3").is_empty(), "an unmarked prompt schedule stays held");
+        let held: String = store.read().unwrap().query_row("SELECT next_run FROM schedules WHERE id='SCHED-3'", [], |r| r.get(0)).unwrap();
+        assert_eq!(held, due);
+    }
+
+    /// mixpeek-dev, 2026-11-23: a host critical for hours starved every
+    /// schedule. Past the floor, ONE fires per tick, oldest first; the rest wait.
+    #[tokio::test]
+    async fn a_host_critical_for_long_still_fires_one_starved_schedule_per_tick() {
+        let (store, _dir) = store();
+        store
+            .write_async(|conn| {
+                insert_schedule(conn, &make_row("SCHED-1", "alpha", Some("every 10m"), "2020-01-01T00:00"))?;
+                insert_schedule(conn, &make_row("SCHED-2", "beta", Some("every 10m"), "2020-01-01T00:05"))?;
+                Ok(WriteOutcome { applied: true, events: vec![] })
+            })
+            .await
+            .unwrap();
+        let mut seen = HashMap::new();
+        crate::runtime_jobs::host_guard::set_level_for_test(Some(crate::runtime_jobs::host_guard::Level::Critical));
+        let r = scheduler_tick(&store, true, MissedRunPolicy::Skip, &mut seen, &StubDeliverer::confirmed()).await.unwrap();
+        assert_eq!((r.due, r.fired, r.deferred), (2, 1, 1), "one starved schedule fires, the other waits");
+        let ran: String = store.read().unwrap()
+            .query_row("SELECT schedule_id FROM schedule_runs", [], |r| r.get(0)).unwrap();
+        assert_eq!(ran, "SCHED-1", "the oldest due fires first");
+        let r = scheduler_tick(&store, true, MissedRunPolicy::Skip, &mut seen, &StubDeliverer::confirmed()).await.unwrap();
+        assert_eq!((r.fired, r.deferred), (1, 0), "the next tick gives the other its turn");
         crate::runtime_jobs::host_guard::set_level_for_test(None);
     }
 
@@ -6995,5 +7705,45 @@ mod sun_schedule_tests {
 
     fn chrono_tz_ny() -> chrono::FixedOffset {
         chrono::FixedOffset::west_opt(4 * 3600).unwrap()
+    }
+}
+
+#[cfg(test)]
+mod goal_check_run_scope_tests {
+    use super::{goal_check_lane_env_in, shell_timeout_in, GOAL_CHECK_TIMEOUT_MAX_S, SHELL_TIMEOUT_S};
+
+    fn home_with(worker_env: &str) -> tempfile::TempDir {
+        let d = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(d.path().join("sessions")).unwrap();
+        std::fs::write(d.path().join("amux.env"), "GS12_ROWS=1-51\nSHARED=global\n").unwrap();
+        std::fs::write(d.path().join("sessions").join("gs-lane.env"), worker_env).unwrap();
+        d
+    }
+
+    /// A goal check honours its lane's AMUX_GOAL_CHECK_TIMEOUT_S, clamped to
+    /// four hours; every other shell schedule keeps the 600s default.
+    #[test]
+    fn a_goal_check_runs_under_its_lanes_timeout_and_others_keep_the_default() {
+        let d = home_with("AMUX_GOAL_CHECK_TIMEOUT_S=2400\n");
+        assert_eq!(shell_timeout_in(d.path(), "goal-check", "gs-lane", None), 2400);
+        assert_eq!(shell_timeout_in(d.path(), "", "gs-lane", None), SHELL_TIMEOUT_S, "an ordinary schedule");
+        assert_eq!(shell_timeout_in(d.path(), "goal-check", "other-lane", None), SHELL_TIMEOUT_S, "no key set");
+        let big = home_with("AMUX_GOAL_CHECK_TIMEOUT_S=999999\n");
+        assert_eq!(shell_timeout_in(big.path(), "goal-check", "gs-lane", None), GOAL_CHECK_TIMEOUT_MAX_S);
+        let junk = home_with("AMUX_GOAL_CHECK_TIMEOUT_S=soon\n");
+        assert_eq!(shell_timeout_in(junk.path(), "goal-check", "gs-lane", None), SHELL_TIMEOUT_S);
+    }
+
+    /// The run gets the lane's scope env with the worker file winning, and an
+    /// ordinary schedule gets none of it.
+    #[test]
+    fn a_goal_check_gets_its_lanes_env_with_the_worker_layer_winning() {
+        let d = home_with("GS12_ROWS=59\nCC_DIR=/tmp\n");
+        let env = goal_check_lane_env_in(d.path(), "goal-check", "gs-lane");
+        let get = |k: &str| env.iter().find(|(have, _)| have == k).map(|(_, v)| v.as_str());
+        assert_eq!(get("GS12_ROWS"), Some("59"), "the worker's own value wins over the global one");
+        assert_eq!(get("SHARED"), Some("global"));
+        assert_eq!(env.iter().filter(|(k, _)| k == "GS12_ROWS").count(), 1, "one value per key");
+        assert!(goal_check_lane_env_in(d.path(), "", "gs-lane").is_empty(), "an ordinary schedule gets none");
     }
 }

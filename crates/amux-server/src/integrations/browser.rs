@@ -3055,6 +3055,63 @@ pub struct CdpClient {
         tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
     >,
     next_id: u64,
+    /// Iframe sessions attached so far, (sessionId, url). Chrome reports a
+    /// frame's attachedToTarget once, on the first Target.setAutoAttach, so a
+    /// second attach_frames on the same connection saw nothing and amux
+    /// order's submit step found no payment frame after the fill (AF-1617).
+    frames: Vec<(String, String)>,
+    /// The URL this client connected to, so a caller can open a fresh
+    /// connection to the same page (`reopen`).
+    ws_url: String,
+}
+
+/// Fold this attach's events into the frames already attached on the
+/// connection and return all of them: new iframes are added, detached ones
+/// dropped, so a later caller sees every live frame (AF-1617).
+fn merge_attached_frames(known: &mut Vec<(String, String)>, events: &[Value]) -> Vec<(String, String)> {
+    for e in events {
+        match e["method"].as_str() {
+            Some("Target.attachedToTarget")
+                if e.pointer("/params/targetInfo/type").and_then(Value::as_str) == Some("iframe") =>
+            {
+                if let Some(sid) = e.pointer("/params/sessionId").and_then(Value::as_str) {
+                    let url = e.pointer("/params/targetInfo/url").and_then(Value::as_str).unwrap_or("").to_string();
+                    known.retain(|(k, _)| k != sid);
+                    known.push((sid.to_string(), url));
+                }
+            }
+            Some("Target.detachedFromTarget") => {
+                if let Some(sid) = e.pointer("/params/sessionId").and_then(Value::as_str) {
+                    known.retain(|(k, _)| k != sid);
+                }
+            }
+            _ => {}
+        }
+    }
+    known.clone()
+}
+
+#[cfg(test)]
+mod attached_frames_tests {
+    use super::*;
+
+    /// AF-1617: the second attach on one connection gets no attachedToTarget
+    /// for frames attached by the first, and must still return them.
+    #[test]
+    fn a_second_attach_still_returns_the_frames_the_first_attached() {
+        let mut known = Vec::new();
+        let first = vec![
+            json!({"method": "Target.attachedToTarget", "params": {"sessionId": "S1",
+                "targetInfo": {"type": "iframe", "url": "https://js.stripe.com/v3/elements-inner"}}}),
+            json!({"method": "Target.attachedToTarget", "params": {"sessionId": "P1",
+                "targetInfo": {"type": "page", "url": "https://x"}}}),
+        ];
+        assert_eq!(merge_attached_frames(&mut known, &first).len(), 1);
+        let again = merge_attached_frames(&mut known, &[]);
+        assert_eq!(again, vec![("S1".to_string(), "https://js.stripe.com/v3/elements-inner".to_string())]);
+        let gone = vec![json!({"method": "Target.detachedFromTarget", "params": {"sessionId": "S1"}})];
+        assert!(merge_attached_frames(&mut known, &gone).is_empty(), "a detached frame is dropped");
+    }
 }
 
 /// What to do with a CDP frame that will not parse (AMUX-4824).
@@ -3075,6 +3132,14 @@ impl CdpClient {
     /// endpoints — the Chrome this process spawned advertises exactly those —
     /// and refuses anything else, so no code path can quietly grow a remote
     /// browser dependency.
+    /// A new connection to the same page. Its first Target.setAutoAttach
+    /// reports every iframe as it is NOW, including one the page rebuilt after
+    /// this client attached (Stripe re-mounts its card frame when the billing
+    /// country is set; amux order's submit then saw no Subscribe, AF-1617).
+    pub async fn reopen(&self) -> anyhow::Result<Self> {
+        Self::connect(&self.ws_url).await
+    }
+
     pub async fn connect(ws_url: &str) -> anyhow::Result<Self> {
         let host_ok = ws_url
             .strip_prefix("ws://")
@@ -3093,7 +3158,7 @@ impl CdpClient {
         let (ws, _) = tokio_tungstenite::connect_async(ws_url)
             .await
             .map_err(|e| anyhow::anyhow!("CDP websocket connect {ws_url}: {e}"))?;
-        Ok(Self { ws, next_id: 0 })
+        Ok(Self { ws, next_id: 0, frames: Vec::new(), ws_url: ws_url.to_string() })
     }
 
     /// Recover a CDP frame's `id` from text that does NOT parse as JSON (AMUX-4824).
@@ -3315,17 +3380,7 @@ impl CdpClient {
                 Err(_) => break,
             }
         }
-        Ok(events
-            .iter()
-            .filter(|e| e["method"] == "Target.attachedToTarget")
-            .filter(|e| e.pointer("/params/targetInfo/type").and_then(Value::as_str) == Some("iframe"))
-            .filter_map(|e| {
-                Some((
-                    e.pointer("/params/sessionId")?.as_str()?.to_string(),
-                    e.pointer("/params/targetInfo/url").and_then(Value::as_str).unwrap_or("").to_string(),
-                ))
-            })
-            .collect())
+        Ok(merge_attached_frames(&mut self.frames, &events))
     }
 
     /// Runtime.evaluate with by-value results. A page exception is an ERROR
@@ -4572,6 +4627,15 @@ pub fn port_for_session(session: &str) -> Option<u16> {
     None
 }
 
+/// The browser `session` started or joined, and nothing else: no fallback to
+/// the only running browser. A card fill drives this (AF-1831): on 12-12 a
+/// session with no browser of its own reached another session's live Stripe
+/// checkout through that fallback, five seconds after that session's submit.
+pub fn owned_port_for_session(session: &str) -> Option<u16> {
+    let g = RUNNING.lock().expect("browser registry poisoned");
+    latest_started_by(&g, session).map(|r| r.cdp_port).or_else(|| joined_port(&g, session).map(|(p, _)| p))
+}
+
 /// The PROFILE of the browser `port_for_session` would pick, by the same two
 /// rules, so the profile-scope check (AMUX-5307) judges exactly the browser a
 /// driver verb is about to drive.
@@ -4638,6 +4702,21 @@ mod multi_browser_tests {
     /// profile's Console page). Pid is set against the expected answer so a
     /// pid-only tie-break cannot pass, and both insertion orders are tried
     /// so HashMap order cannot pass it either.
+    /// AF-1831: a card fill must never reach a browser it did not start or
+    /// join. The general lookup's single-browser fallback hands a session with
+    /// none the only running one; the owned lookup does not.
+    #[test]
+    fn the_owned_lookup_never_falls_back_to_another_sessions_browser() {
+        let _reg = TEST_REGISTRY.blocking_lock();
+        test_clear_running();
+        test_seed_running_port("default", "funnel", 77, 9201);
+        assert_eq!(port_for_session("videos"), Some(9201), "the general lookup still shares the only browser");
+        assert_eq!(owned_port_for_session("videos"), None, "an order run must not use the funnel's browser");
+        assert_eq!(owned_port_for_session("funnel"), Some(9201));
+        assert_eq!(owned_port_for_session(""), None);
+        test_clear_running();
+    }
+
     #[test]
     fn a_lane_with_two_browsers_drives_the_one_it_started_last() {
         let _reg = TEST_REGISTRY.blocking_lock();

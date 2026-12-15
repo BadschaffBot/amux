@@ -178,6 +178,18 @@ async fn request_lock(key: String) -> std::sync::Arc<tokio::sync::Mutex<()>> {
 mod tests {
     use super::{request_lock, Config};
 
+    #[test]
+    fn every_route_result_names_its_desktop() {
+        use serde_json::json;
+        let d = |v: serde_json::Value| super::route_desktop(&v);
+        assert_eq!(d(json!({"route": {"backend": "cua"}})), Some("sandbox desktop (amux computer)"));
+        assert_eq!(d(json!({"route": {"backend": "amux"}, "headless": true})), Some("headless: no window"));
+        assert_eq!(d(json!({"route": {"backend": "cdp"}})), Some("headless: no window"));
+        assert_eq!(d(json!({"route": {"backend": "amux"}, "headless": false})), Some("owner screen"));
+        assert_eq!(d(json!({"route": {"backend": "amux"}, "desktop": "owner screen, minimized window"})), Some("owner screen, minimized window"));
+        assert_eq!(d(json!({"ok": false})), None, "no backend ran, so no desktop is claimed");
+    }
+
     /// AF-1023: a Cloudflare challenge page is named with the headed start
     /// that passes it; an ordinary page is not.
     #[test]
@@ -571,6 +583,23 @@ fn route_audit_event(verb: &str, body: &Value, v: &Value, status: StatusCode, la
     ev
 }
 
+/// Which desktop the route's backend ran on (owner, 12-11: the result says
+/// which desktop was used). The amux and cdp backends are headless unless a
+/// start asked for a window; cua is the sandbox desktop.
+pub(crate) fn route_desktop(v: &Value) -> Option<&'static str> {
+    use super::browser::{DESKTOP_HEADLESS, DESKTOP_OWNER_SCREEN, DESKTOP_OWNER_SCREEN_MINIMIZED, DESKTOP_SANDBOX};
+    let backend = v.pointer("/route/backend").and_then(Value::as_str)?;
+    Some(match backend {
+        "cua" => DESKTOP_SANDBOX,
+        _ => match v.get("desktop").and_then(Value::as_str) {
+            Some(d) if d == DESKTOP_OWNER_SCREEN => DESKTOP_OWNER_SCREEN,
+            Some(d) if d == DESKTOP_OWNER_SCREEN_MINIMIZED => DESKTOP_OWNER_SCREEN_MINIMIZED,
+            _ if v.get("headless").and_then(Value::as_bool) == Some(false) => DESKTOP_OWNER_SCREEN,
+            _ => DESKTOP_HEADLESS,
+        },
+    })
+}
+
 async fn request_inner(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -826,6 +855,9 @@ async fn request_inner(
         .and_then(|v| v.get("user_name"))
         .cloned()
         .unwrap_or(json!(""));
+    // Sites where typing sends a message outside: the driver asks
+    // /api/outbound/check before a CDP or CUA write there (api/outbound.rs).
+    context["outbound_hosts"] = json!(super::outbound::HOSTS);
     let (methods, method_errors) = methods();
     for e in &method_errors {
         tracing::warn!(error = %e, measured = true, n_considered = 1, verdict = "browser_methods_unloadable", "a browser-methods layer did not parse; using the rest");
@@ -871,7 +903,12 @@ async fn request_inner(
         tokio::time::timeout(Duration::from_secs(deadline_s), child.wait_with_output()).await;
     match result {
         Ok(Ok(out)) => match serde_json::from_slice::<Value>(&out.stdout) {
-            Ok(v) => {
+            Ok(mut v) => {
+                if let Some(d) = route_desktop(&v) {
+                    if let Some(route) = v.get_mut("route").and_then(Value::as_object_mut) {
+                        route.insert("desktop".into(), json!(d));
+                    }
+                }
                 let code = v
                     .get("status")
                     .and_then(Value::as_u64)

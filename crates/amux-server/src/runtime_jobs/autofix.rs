@@ -163,7 +163,7 @@ fn latency_min_samples() -> i64 {
     env_i64("AMUX_AUTOFIX_LATENCY_MIN_SAMPLES", 30).max(5)
 }
 /// Endpoints whose DESIGN includes a long blocking call, with their design
-/// budget (AMUX-3485). POST /api/files/mdai/run is a model synthesis whose
+/// budget (AMUX-3485). POST /api/mdai/run is a model synthesis whose
 /// accepted duration is ~100s for a large node (AF-142 — measured, judged,
 /// and recommended for acceptance); its per-node budget is MODEL_TIMEOUT_S
 /// (150s). A 10s outlier threshold under a 150s design budget files a card
@@ -173,6 +173,9 @@ fn latency_min_samples() -> i64 {
 /// endpoint's own timeout failed to bound the call — the one latency story
 /// on these routes that IS wrong.
 const LONG_BY_DESIGN: &[(&str, f64)] = &[
+    ("/api/mdai/run", 150_000.0),
+    // The legacy spelling (aliases.rs) reaches the same handler, and the
+    // request log records the RAW path, so it keeps the same budget.
     ("/api/files/mdai/run", 150_000.0),
     // GET /api/sessions/{name}/peek (AF-1167). The full peek (history) reads
     // the pane with a 10s capture-pane bound, then geometry and the transcript,
@@ -186,6 +189,10 @@ const LONG_BY_DESIGN: &[(&str, f64)] = &[
     // on a loaded host. The control-mode client that removes the spawn
     // (backend/tmux_ctl.rs) has been off since it crashed the fleet (AF-1056).
     ("/api/sessions/{name}/peek", 15_000.0),
+    // GET /api/computer/mac/broker/next (2026-11-23): the Mac app's long poll
+    // for computer-use calls. It waits up to POLL_WAIT (25s) for a call by
+    // design and answers "none" at the end, so 30s is past its own bound.
+    ("/api/computer/mac/broker/next", 30_000.0),
     // POST /api/browser/navigate (AMUX-3835). The duration is a REMOTE PAGE
     // LOAD plus a settle, so the wait belongs to the site, not to amux. The
     // budget is this endpoint's OWN bound, added up rather than guessed:
@@ -887,6 +894,18 @@ fn design_budget_ms(target: &str) -> f64 {
 fn outlier_ms() -> f64 {
     env_f64("AMUX_AUTOFIX_OUTLIER_MS", 10_000.0).max(250.0)
 }
+/// A slow request logged while the host's 1-minute load was at least this many
+/// times its core count is a candidate for the overloaded-host tail rule
+/// (AMUX-537). `AMUX_AUTOFIX_OUTLIER_OVERLOAD_X`.
+fn outlier_overload_x() -> f64 {
+    env_f64("AMUX_AUTOFIX_OUTLIER_OVERLOAD_X", 2.0).max(1.0)
+}
+/// ...and only while the route's slow calls stay under this share of its calls
+/// in the window, so a sustained slowdown (AMUX-3907: 1,055 slow rows) still
+/// files. `AMUX_AUTOFIX_OUTLIER_TAIL_RATE`.
+fn outlier_tail_rate() -> f64 {
+    env_f64("AMUX_AUTOFIX_OUTLIER_TAIL_RATE", 0.02).clamp(0.0, 1.0)
+}
 /// How many times a dead route must be hit by a browser before it is a card.
 fn dead_route_min_hits() -> i64 {
     env_i64("AMUX_AUTOFIX_DEAD_ROUTE_MIN_HITS", 3).max(1)
@@ -1350,10 +1369,16 @@ pub fn detect_5xx(conn: &Connection, now: f64) -> (Vec<Finding>, Vec<Suppressed>
     let cutoff = now - window_h() * 3600.0;
     let mut groups: BTreeMap<(i64, String, String, String), Group> = BTreeMap::new();
     let mut suppressed = Vec::new();
+    // INDEXED BY (status, ts), migration 0010 (profile 2026-12-07, desktop).
+    // For `ORDER BY ts` the planner picked idx_reqlog_ts and walked every
+    // request in the window (~400k rows in 6 h) to find the few hundred 5xx:
+    // 1.4 s warm, 7.5 s cold, every autofix pass. The status index reads only
+    // the 5xx rows: 8 ms warm, 52 ms cold, the same rows.
     let q = conn.prepare(
         "SELECT ts, method, path, family, status, latency_ms, client_ip, amux_session, \
                 worker, error_body, boot_at \
-         FROM _amux_request_log WHERE status >= 500 AND ts >= ?1 ORDER BY ts ASC LIMIT 200000",
+         FROM _amux_request_log INDEXED BY idx_reqlog_status_ts \
+         WHERE status >= 500 AND ts >= ?1 ORDER BY ts ASC LIMIT 200000",
     );
     let mut stmt = match q {
         Ok(s) => s,
@@ -3270,6 +3295,51 @@ fn detect_latency_with_scan_cap(
             ));
             continue;
         }
+        // A TAIL ON AN OVERLOADED HOST IS NOT A ROUTE FAULT (AMUX-537).
+        //
+        // `GET /api/board` filed three times for one-minute bursts (11.1 s,
+        // 11.6 s, 4.6 s) while the host's load was 11-15 on 4 cores, against a
+        // 24 h median of 0.46 s over 101 calls. The card's own text says the
+        // floor holds no baseline and tells the reader to check the load, and
+        // AMUX-80, closed for the same cause, refiled here the moment it
+        // closed. The two facts the reader was told to check are both in the
+        // data this arm already holds, so check them here and say so:
+        //   1. the worst row was logged under load >= `outlier_overload_x()` x cores, and
+        //   2. the slow calls are a small share (<= `outlier_tail_rate()`) of the
+        //      route's calls in the window.
+        // Either missing (no load recorded, no total, or a rate above the bound)
+        // files as before, so a sustained slowdown and an unmeasured row both
+        // still reach a card. A suppression is RECORDED, not silent.
+        if let (Some(load), Some(cores)) = (worst_load1, host_ncpu()) {
+            let (lt, rt) = totals.get(&target).copied().unwrap_or((0, 0));
+            let total = lt + rt;
+            let share = if total > 0 { n_over_budget as f64 / total as f64 } else { 1.0 };
+            let load_x = load / cores.max(1) as f64;
+            if total > 0 && load_x >= outlier_overload_x() && share <= outlier_tail_rate() {
+                tracing::info!(
+                    target = %target, measured = true, n_considered = total,
+                    n_over = n_over_budget, load_x = load_x, share = share,
+                    verdict = "latency_tail_on_overloaded_host",
+                    "latency outlier not filed: a tail on an overloaded host"
+                );
+                suppressed.push(sup(
+                    DetectorKind::Latency,
+                    &format!("latency|outlier|{method}|{target}|{}", last_ts as i64),
+                    &format!(
+                        "worst {:.1}s on {method} {target} was logged at 1-minute load {load:.1} on \
+                         {cores} cores ({load_x:.1}x, rule at {:.1}x), and the {n_over_budget} slow \
+                         call(s) are {:.2}% of {total} calls in the window (rule at {:.1}%). That is \
+                         a tail on an overloaded host, not this route's own fault. A sustained \
+                         slowdown (a higher share) or a row with no load recorded still files.",
+                        worst / 1000.0,
+                        outlier_overload_x(),
+                        share * 100.0,
+                        outlier_tail_rate() * 100.0
+                    ),
+                ));
+                continue;
+            }
+        }
         // OCCURRENCE IDENTITY in the signature (AMUX-3472). An outlier report
         // is about SPECIFIC requests, not a standing condition — but the
         // signature carried only method+target, so discarding the card
@@ -4027,6 +4097,9 @@ fn schedule_id_from_origin(origin: &str) -> Option<String> {
         .then(|| id.to_string())
 }
 
+/// How far BEFORE a delivered run's `ran_at` its Messages row may sit (seconds).
+const SCHEDULE_MESSAGE_LOOKBACK_S: i64 = 150;
+
 /// Repeated run errors and the cross-surface invariant for a delivered tmux
 /// run: there must be a corresponding row in Messages. These are scheduler
 /// failures even when the firing loop itself is ticking normally.
@@ -4168,7 +4241,14 @@ fn detect_schedule_run_health(conn: &Connection, now: f64) -> (Vec<Finding>, Vec
         } else {
             run.title.as_str()
         };
-        let from_ms = run.ran_at.saturating_sub(60) * 1000;
+        // THE MESSAGE CAN PRECEDE THE RUN ROW BY MINUTES (BACKS-21, SCHED-6,
+        // 2026-12-04): the writer records `cmd_history` when the text is
+        // delivered, and `schedule_runs.ran_at` after the delivery returns, so
+        // the row sits BEFORE the run by the delivery time. SCHED-6's was 96 s
+        // earlier, outside the old -60 s look-back, and filed a false
+        // "missing from Messages". The exact [SCHED-id] tag is the link; the
+        // window only bounds which row of that tag counts.
+        let from_ms = run.ran_at.saturating_sub(SCHEDULE_MESSAGE_LOOKBACK_S) * 1000;
         let to_ms = run.ran_at.saturating_add(120) * 1000;
         let message_exists = conn
             .query_row(
@@ -6543,15 +6623,26 @@ pub fn detect_disk(now: f64, home: &std::path::Path) -> (Vec<Finding>, Vec<Suppr
         signature,
         title,
         evidence,
-        recheck: "df -h /System/Volumes/Data; tmutil listlocalsnapshots /; \
-                  curl -sk $AMUX_URL/api/debug/storage"
-            .into(),
+        recheck: disk_recheck_command(),
         owner: None,
         count: 1,
         last_ts: now,
         parked_until: None,
     });
     (out, suppressed)
+}
+
+/// The disk card's re-check command, platform-correct (AMUX-444). The macOS
+/// form (`/System/Volumes/Data`, `tmutil`) cannot run on Linux, so a worker
+/// told to "run this first" got command-not-found instead of a re-check.
+fn disk_recheck_command() -> String {
+    if cfg!(target_os = "macos") {
+        "df -h /System/Volumes/Data; tmutil listlocalsnapshots / | wc -l; \
+         curl -sk $AMUX_URL/api/debug/storage"
+            .into()
+    } else {
+        "df -h /; curl -sk $AMUX_URL/api/debug/storage".into()
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -6988,6 +7079,11 @@ pub struct CiRun {
     /// commits first. The finding routes to the first one: a flaky spec is
     /// fixed fastest by whoever wrote it (velocity audit 2026-10-22).
     pub test_owners: Vec<String>,
+    /// GitHub #506: the e2e specs Playwright lists as failed on every retry,
+    /// as `path [project]`, and the ones it lists as flaky (failed, then
+    /// passed). Same one-run budget; empty when the log has no summary.
+    pub hard_failed: Vec<String>,
+    pub flaky_tests: Vec<String>,
     /// The commit the run tested.
     pub head_sha: String,
     /// For a failing run: the `Amux-Session` trailer on that commit, and
@@ -7253,6 +7349,8 @@ pub fn connector_findings_from_rollup(rollup: &serde_json::Value, now: f64) -> V
 /// The anchor is stable for as long as the outage lasts and changes exactly
 /// when a green run splits one outage from the next — so a three-day outage is
 /// one card, and a genuinely new outage after a fix is a genuinely new card.
+/// The anchor also moves when GitHub deletes the oldest red run, so an OPEN
+/// card suppresses on `ci|<repo>|<workflow>` alone (`fault_identity`, AF-1449).
 ///
 /// The anchor's one dependency is that the last SUCCESS is still inside the
 /// fetched window. When it is not, the anchor would silently drift older every
@@ -7446,6 +7544,22 @@ pub fn ci_findings(runs: &[CiRun], now: f64) -> (Vec<Finding>, Vec<Suppressed>) 
                 },
             ),
             (
+                "hard_failed".into(),
+                if newest.hard_failed.is_empty() {
+                    "<no Playwright summary in the failed-job log>".into()
+                } else {
+                    newest.hard_failed.join(", ")
+                },
+            ),
+            (
+                "flaky_not_counted".into(),
+                match (newest.flaky_tests.is_empty(), newest.hard_failed.is_empty()) {
+                    (false, _) => newest.flaky_tests.join(", "),
+                    (true, false) => "none".into(),
+                    (true, true) => "<no Playwright summary in the failed-job log>".into(),
+                },
+            ),
+            (
                 "test_owners".into(),
                 if newest.test_owners.is_empty() {
                     "<unknown: routed to AMUX_AUTOFIX_SESSION>".into()
@@ -7479,7 +7593,7 @@ pub fn ci_findings(runs: &[CiRun], now: f64) -> (Vec<Finding>, Vec<Suppressed>) 
             signature,
             // The signature, not the title, is the dedupe key, so naming the
             // newest failing test here costs no refile.
-            title: match newest.failing_tests.first() {
+            title: match newest.hard_failed.first().or(newest.failing_tests.first()) {
                 Some(t) => format!(
                     "CI red: {workflow} — {count}x consecutive since {} ({t})",
                     ci_when(first_seen)
@@ -7698,6 +7812,8 @@ async fn fetch_ci_runs(now: f64) -> (Vec<CiRun>, Vec<Suppressed>) {
                 failing_step: None,
                 failing_tests: Vec::new(),
                 test_owners: Vec::new(),
+                hard_failed: Vec::new(),
+                flaky_tests: Vec::new(),
                 head_sha: s("headSha"),
                 head_lane: None,
                 head_lane_isolated: false,
@@ -7782,6 +7898,8 @@ async fn fetch_ci_runs(now: f64) -> (Vec<CiRun>, Vec<Suppressed>) {
                 failing_step: None,
                 failing_tests: Vec::new(),
                 test_owners: Vec::new(),
+                hard_failed: Vec::new(),
+                flaky_tests: Vec::new(),
                 head_sha: s("headSha"),
                 head_lane: None,
                 head_lane_isolated: false,
@@ -7844,12 +7962,28 @@ async fn fetch_ci_runs(now: f64) -> (Vec<CiRun>, Vec<Suppressed>) {
             timeout_s,
         )
         .await
-        .map(|log| ci_failing_test_paths(&log))
-        .unwrap_or_default();
+        .map(|log| (ci_failing_test_paths(&log), ci_playwright_summary(&log)));
+        // An unread log (rate limit, network, 404) is unmeasured, never "no
+        // specs failed" (land review on the GitHub #506 change).
+        let unread = tests.as_ref().err().cloned();
+        let (tests, summary) = tests.unwrap_or_default();
+        let fmt = |v: &[(String, String)]| v.iter().map(|(p, f)| format!("{f} [{p}]")).collect::<Vec<_>>();
+        let (hard, flaky) = (fmt(&summary.failed), fmt(&summary.flaky));
+        if unread.is_none() {
+            tracing::info!(run = run_id, workflow = %wf_name_for_log(&runs, run_id), hard_failed = hard.len(), flaky = flaky.len(),
+                measured = true, n_considered = hard.len() + flaky.len(), verdict = "ci_red_specs_split",
+                "ci: a red run's Playwright summary read: hard failures and flaky specs apart");
+        } else {
+            tracing::warn!(run = run_id, workflow = %wf_name_for_log(&runs, run_id), measured = false, n_considered = 0,
+                why_unmeasured = %unread.unwrap_or_default(), verdict = "ci_red_specs_unread",
+                "ci: a red run's failed-job log could not be read, so its specs are unknown");
+        }
         let owners = ci_test_owners(&repo, &tests).await;
         for r in runs.iter_mut().filter(|r| r.run_id == run_id) {
             r.failing_tests = tests.clone();
             r.test_owners = owners.clone();
+            r.hard_failed = hard.clone();
+            r.flaky_tests = flaky.clone();
         }
     }
 
@@ -7915,6 +8049,7 @@ pub fn ci_first_red_commit(r: &CiRun) -> String {
 /// on 2026-11-09 with `failing_tests: <none named>`, because only the first
 /// two shapes were read.
 pub fn ci_failing_test_paths(log: &str) -> Vec<String> {
+    let summary = ci_playwright_summary(log);
     let mut out: Vec<String> = Vec::new();
     for line in log.lines() {
         let path = if let Some(i) = line.find(") [") {
@@ -7931,9 +8066,70 @@ pub fn ci_failing_test_paths(log: &str) -> Vec<String> {
         if let Some(p) = path.map(str::trim) {
             let test_file =
                 p.ends_with(".spec.ts") || p.ends_with(".test.mjs") || p.ends_with(".rs");
-            if test_file && !p.contains(' ') && !out.iter().any(|o| o == p) {
+            // GitHub #506: Playwright numbers a flaky spec's failed attempt
+            // the same way as a hard failure. Its own summary says which is
+            // which, so a spec it lists only as flaky is not a failure.
+            let only_flaky = summary.flaky.iter().any(|(_, f)| f == p)
+                && !summary.failed.iter().any(|(_, f)| f == p);
+            if test_file && !only_flaky && !p.contains(' ') && !out.iter().any(|o| o == p) {
                 out.push(p.to_string());
             }
+        }
+    }
+    out
+}
+
+fn wf_name_for_log(runs: &[CiRun], run_id: i64) -> String {
+    runs.iter().find(|r| r.run_id == run_id).map(|r| r.workflow.clone()).unwrap_or_default()
+}
+
+/// Playwright's end-of-run summary in a failed-job log: the specs under
+/// `N failed` (failed on every retry) and under `N flaky` (failed, then
+/// passed on a retry), each with its project (`desktop`, `mobile`, ...).
+#[derive(Debug, Default, PartialEq)]
+pub struct CiPlaywrightSummary {
+    pub failed: Vec<(String, String)>,
+    pub flaky: Vec<(String, String)>,
+}
+
+pub fn ci_playwright_summary(log: &str) -> CiPlaywrightSummary {
+    let mut out = CiPlaywrightSummary::default();
+    // 0 = outside a block, 1 = under "N failed", 2 = under "N flaky".
+    let mut block = 0u8;
+    for line in log.lines() {
+        // `gh run view --log-failed` prefixes "job<TAB>step<TAB>timestamp ".
+        let body = line.rsplit('\t').next().unwrap_or(line);
+        let body = match body.split_once("Z ") {
+            Some((ts, rest)) if ts.len() >= 19 && ts.as_bytes()[4] == b'-' => rest,
+            _ => body,
+        };
+        let t = body.trim();
+        if let Some((n, word)) = t.split_once(' ') {
+            if n.bytes().all(|b| b.is_ascii_digit()) && !n.is_empty() {
+                block = match word.trim() {
+                    "failed" => 1,
+                    "flaky" => 2,
+                    _ => 0,
+                };
+                continue;
+            }
+        }
+        if block == 0 {
+            continue;
+        }
+        let Some(rest) = t.strip_prefix('[') else {
+            block = 0;
+            continue;
+        };
+        let Some((project, after)) = rest.split_once("] › ") else { continue };
+        let Some(path) = after.split(':').next().map(str::trim) else { continue };
+        if path.contains(' ') || !(path.ends_with(".spec.ts") || path.ends_with(".test.mjs")) {
+            continue;
+        }
+        let entry = (project.to_string(), path.to_string());
+        let list = if block == 1 { &mut out.failed } else { &mut out.flaky };
+        if !list.contains(&entry) {
+            list.push(entry);
         }
     }
     out
@@ -8089,6 +8285,19 @@ fn fault_identity(signature: &str) -> Option<&str> {
             .and_then(|rest| rest.find('|'))
             .map(|i| &signature[..("invariant|".len() + i)]);
     }
+    // AF-1449: a CI fault's identity is `ci|<repo>|<workflow>`. The streak
+    // anchor (the oldest failure's run id) names the outage for `already_filed`,
+    // but it is not stable: GitHub run deletion removes the oldest red run, the
+    // anchor moves to the next one, and the identity moved with it. Measured
+    // 2026-11-28: runs 43376012576 and 43564407582 answer 404, so AF-1441 filed
+    // "since 11-15" beside the open AF-1297 and AF-1414 "since 11-14", one
+    // outage on three cards. While a card for the workflow is open, a later
+    // outage belongs on it; once it is judged, the next outage files.
+    if let Some(rest) = signature.strip_prefix("ci|") {
+        let mut parts = rest.splitn(3, '|');
+        let (repo, workflow) = (parts.next()?, parts.next()?);
+        return Some(&signature[.."ci|".len() + repo.len() + 1 + workflow.len()]);
+    }
     // AMUX-4648: the p95 rollup (`latency|p95|ROLLUP|<families>`) is keyed on its
     // family set exactly like the outlier rollup, and was left out of this list
     // when AMUX-3673 fixed the outlier one, so every new family subset filed
@@ -8108,8 +8317,7 @@ fn fault_identity(signature: &str) -> Option<&str> {
         || signature.starts_with("latency|outlier|")
         || signature.starts_with("latency|p95|")
         || signature.starts_with("silent|system-job|ROLLUP|")
-        || signature.starts_with("silent|schedule-errors|")
-        || signature.starts_with("ci|"))
+        || signature.starts_with("silent|schedule-errors|"))
     {
         return None;
     }
@@ -8593,6 +8801,8 @@ async fn autofix_tick_with_inputs(
         // the report went. Only open cards suppress, which is what keeps the
         // discard property — a judged-and-discarded card lets the next genuine
         // occurrence through.
+        // The open card whose mute expired, if that is why this files (AF-1449).
+        let mut expired_hold: Option<(String, f64)> = None;
         {
             // ORDER MATTERS, and getting it wrong shadowed a real signal:
             // running this ahead of `already_filed` made every repeat of an
@@ -8685,6 +8895,7 @@ async fn autofix_tick_with_inputs(
                             mute_expire_days()
                         ),
                     ));
+                    expired_hold = Some((card.clone(), stale_d.unwrap_or(0.0)));
                     // Fall through to file. The decision is recorded above so
                     // "why did this re-file" is answerable without a bisect.
                 } else {
@@ -8751,11 +8962,29 @@ async fn autofix_tick_with_inputs(
             ));
             continue;
         }
-        if let Some((card, disp, _)) = released {
+        // A mute that expired files with its open card still open, so a closed
+        // predecessor is NOT why this card appeared (AF-1449: AF-1414 blamed the
+        // discarded AF-1229 while the open AF-1297 had sat untouched for 7 days).
+        if let Some((card, days)) = expired_hold {
             f.evidence.push((
                 "why_now".into(),
                 format!(
-                    "{card} tracked this same fault and is now `{disp}`, so it stopped                      suppressing and the next occurrence filed here. If you {} that card,                      this is the consequence rather than a new fault — the underlying                      occurrence may predate this card by hours. Only OPEN, unarchived cards                      suppress (`open_card_for_fault`).",
+                    "{card} is still open for this same fault, but nobody had touched it \
+                     for {days:.1} day(s), past AMUX_AUTOFIX_MUTE_EXPIRE_DAYS ({:.1}), so \
+                     it stopped suppressing and this occurrence filed here \
+                     (verdict=autofix_mute_expired). Judge {card}, or fold this card into it.",
+                    mute_expire_days()
+                ),
+            ));
+        } else if let Some((card, disp, _)) = released {
+            f.evidence.push((
+                "why_now".into(),
+                format!(
+                    "{card} tracked this same fault and is now `{disp}`, so it stopped \
+                     suppressing and the next occurrence filed here. If you {} that card, \
+                     this is the consequence rather than a new fault — the underlying \
+                     occurrence may predate this card by hours. Only OPEN, unarchived cards \
+                     suppress (`open_card_for_fault`).",
                     if disp == "archived" { "archived" } else { "closed" }
                 ),
             ));
@@ -9891,6 +10120,19 @@ fn parse_ts(s: &str) -> Option<f64> {
 
 #[cfg(test)]
 mod tests {
+    /// AMUX-444: the disk card's re-check must be runnable on the host OS.
+    #[test]
+    fn disk_recheck_command_matches_the_host_platform() {
+        let cmd = disk_recheck_command();
+        assert!(cmd.contains("/api/debug/storage"));
+        if cfg!(target_os = "macos") {
+            assert!(cmd.contains("tmutil"));
+        } else {
+            assert!(cmd.starts_with("df -h /;"), "{cmd}");
+            assert!(!cmd.contains("tmutil") && !cmd.contains("/System/Volumes"), "{cmd}");
+        }
+    }
+
     /// A finding naming a worker with no board is filed where it can be read
     /// (gs12 review: MG-2063/2092/2123 sat on an isolated worker's board).
     #[test]
@@ -10174,6 +10416,24 @@ mod tests {
         conn.execute("INSERT INTO steering_history(id,session,text,queued_at,delivered_at,sender) VALUES('steer-1',?1,'run it',?2,?3,'')",
             rusqlite::params![session, ran as f64 + 1.0, ran as f64 + 276.0]).unwrap();
         assert!(!missing(&conn), "a steering row queued at run time and delivered is the artifact");
+    }
+
+    /// BACKS-21 / SCHED-6, 2026-12-04: the Messages row was written 96 s BEFORE
+    /// the run row. Inside the look-back it is the artifact; a row older than
+    /// the look-back is still missing (the window is bounded, not removed).
+    #[test]
+    fn a_message_written_before_the_run_row_is_not_missing() {
+        let now = 1_788_000_000i64;
+        for (early_s, expect_missing) in [(96i64, false), (140, false), (400, true)] {
+            let conn = schedule_health_conn();
+            conn.execute("INSERT INTO schedule_runs(schedule_id,ran_at,status,note,source) VALUES('SCHED-9',?1,'delivered','confirmed','cron-rs')", [now - 600]).unwrap();
+            let o = crate::runtime_jobs::scheduler::schedule_message_origin("Nightly sync", "SCHED-9", "cron-rs");
+            conn.execute("INSERT INTO cmd_history(text,type,session,ts,origin) VALUES('sync','schedule','worker-a',?1,?2)",
+                rusqlite::params![(now - 600 - early_s) * 1000, o]).unwrap();
+            let missing = super::detect_schedule_run_health(&conn, now as f64).0
+                .iter().any(|f| f.signature == "silent|schedule-message-missing|SCHED-9");
+            assert_eq!(missing, expect_missing, "message {early_s}s before the run row");
+        }
     }
 
     #[test]
@@ -13486,7 +13746,7 @@ mod tests {
     /// stay quiet.
     #[tokio::test]
     async fn a_stale_suppressing_card_says_so_and_a_fresh_one_does_not() {
-        async fn reason_after_aging(days: f64) -> String {
+        async fn reason_after_aging(days: f64) -> (String, Vec<String>) {
             let (st, _d) = state();
             let now = unix_now();
             for i in 0..4 {
@@ -13541,16 +13801,28 @@ mod tests {
                 })
                 .expect("age the card");
             let r2 = autofix_tick(&st, std::path::Path::new("/nonexistent")).await;
-            r2.suppressed
+            let why = r2
+                .suppressed
                 .iter()
                 .find(|(_, _, why)| {
                     why.contains("open for this same fault") || why.contains("NOT suppressed")
                 })
                 .map(|(_, _, why)| why.clone())
-                .unwrap_or_else(|| panic!("the second scan must suppress: {r2:?}"))
+                .unwrap_or_else(|| panic!("the second scan must suppress: {r2:?}"));
+            let descs = st
+                .store
+                .read()
+                .unwrap()
+                .prepare("SELECT COALESCE(desc, '') FROM issues ORDER BY rowid")
+                .unwrap()
+                .query_map([], |r| r.get::<_, String>(0))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect();
+            (why, descs)
         }
 
-        let fresh = reason_after_aging(0.0).await;
+        let (fresh, _) = reason_after_aging(0.0).await;
         assert!(
             !fresh.contains("Its count is what moves"),
             "the claim that was never implemented must be GONE: {fresh}"
@@ -13568,7 +13840,7 @@ mod tests {
 
         // 3 days: past the WARN threshold (2), inside the EXPIRY bound (7), so
         // it still suppresses and must say how stale it is.
-        let stale = reason_after_aging(3.0).await;
+        let (stale, _) = reason_after_aging(3.0).await;
         assert!(
             stale.contains("3.0 day(s)"),
             "a stale card must report HOW stale — that number is the only signal a reader \
@@ -13583,7 +13855,7 @@ mod tests {
         // PAST THE BOUND: the mute EXPIRES and the fault files again. Without
         // this cell the bound could be any number, including infinity, and every
         // assertion above would still pass (AMUX-3774 criterion 2).
-        let expired = reason_after_aging(30.0).await;
+        let (expired, descs) = reason_after_aging(30.0).await;
         assert!(
             expired.contains("NOT suppressed"),
             "past AMUX_AUTOFIX_MUTE_EXPIRE_DAYS a parked card must stop muting its class: \
@@ -13593,6 +13865,16 @@ mod tests {
             expired.contains("re-filing"),
             "and the decision must say what it did, so 'why did this re-file' needs no \
              bisect: {expired}"
+        );
+        // AF-1449: the re-filed card names the OPEN card whose mute expired.
+        // Before, it carried no why_now at all here, or (with a judged card
+        // also present) blamed that one, as AF-1414 blamed AF-1229.
+        assert_eq!(descs.len(), 2, "the expiry files exactly one new card: {descs:?}");
+        assert!(
+            descs[1].contains("is still open for this same fault")
+                && descs[1].contains("verdict=autofix_mute_expired"),
+            "the re-filed card must say an open card's mute expired: {}",
+            descs[1]
         );
     }
 
@@ -15678,8 +15960,8 @@ mod tests {
             Row {
                 ts: now - 500.0,
                 method: "POST",
-                path: "/api/files/mdai/run",
-                family: "/api/files",
+                path: "/api/mdai/run",
+                family: "/api/mdai",
                 status: 200,
                 body: "",
                 worker: "",
@@ -15690,7 +15972,7 @@ mod tests {
         let (f, _) = detect_latency(&st.store.read().unwrap(), now);
         assert!(
             !f.iter()
-                .any(|x| x.signature.contains("/api/files/mdai/run")),
+                .any(|x| x.signature.contains("/api/mdai/run")),
             "a synthesis inside its 150s design budget is designed behavior: {f:?}"
         );
         log_row(
@@ -15698,8 +15980,8 @@ mod tests {
             Row {
                 ts: now - 100.0,
                 method: "POST",
-                path: "/api/files/mdai/run",
-                family: "/api/files",
+                path: "/api/mdai/run",
+                family: "/api/mdai",
                 status: 200,
                 body: "",
                 worker: "",
@@ -15710,7 +15992,7 @@ mod tests {
         let (f2, _) = detect_latency(&st.store.read().unwrap(), now + 1.0);
         assert!(
             f2.iter()
-                .any(|x| x.signature.contains("/api/files/mdai/run")),
+                .any(|x| x.signature.contains("/api/mdai/run")),
             "past the design budget the endpoint's own timeout failed — that must file: {f2:?}"
         );
     }
@@ -16362,6 +16644,41 @@ mod tests {
             sig1, sig3,
             "a NEW slow request must be a NEW signature, filed whatever became of the old card"
         );
+    }
+
+    /// AMUX-537: one slow call on an overloaded host, against a route that is
+    /// otherwise fast, is a tail and is recorded as suppressed. The same call
+    /// with the host quiet, with no load recorded, or amid many slow calls, files.
+    #[tokio::test]
+    async fn a_lone_slow_call_on_an_overloaded_host_is_a_recorded_tail_not_a_card() {
+        let cores = host_ncpu().unwrap_or(4).max(1) as f64;
+        for (load, extra_slow, expect_card, why) in [
+            (Some(cores * 3.0), 0usize, false, "overloaded host, one slow call in ~100"),
+            (Some(cores * 0.2), 0, true, "quiet host: the route itself"),
+            (None, 0, true, "no load recorded: unmeasured files"),
+            (Some(cores * 3.0), 5, true, "overloaded but sustained (6 slow in 106): files"),
+        ] {
+            let (st, _d) = state();
+            let now = unix_now();
+            let mk = |ts: f64, ms: f64| Row {
+                ts, method: "GET", path: "/api/board", family: "/api/board",
+                status: 200, body: "", worker: "", ua: "curl/8", ms,
+            };
+            for i in 0..100 { log_row(&st, mk(now - 3000.0 - i as f64, 300.0)); }
+            for i in 0..extra_slow { log_row(&st, mk(now - 2500.0 - i as f64, 12_000.0)); }
+            log_row(&st, mk(now - 100.0, 11_000.0));
+            if let Some(l) = load {
+                st.store.write(move |conn| {
+                    conn.execute("UPDATE _amux_request_log SET load1 = ?1 WHERE latency_ms >= 10000", [l])?;
+                    Ok(crate::db::WriteOutcome { applied: true, events: vec![] })
+                }).unwrap();
+            }
+            let (found, supp) = detect_latency(&st.store.read().unwrap(), now);
+            let filed = found.iter().any(|f| f.signature.starts_with("latency|outlier|GET|/api/board"));
+            assert_eq!(filed, expect_card, "{why}");
+            let recorded = supp.iter().any(|x| x.reason.contains("overloaded host"));
+            assert_eq!(recorded, !expect_card, "{why}: a suppression must be recorded, a card must not also be");
+        }
     }
 
     /// A single absurd request files on its own rather than being folded into a
@@ -17521,6 +17838,8 @@ mod tests {
             failing_step: None,
             failing_tests: Vec::new(),
             test_owners: Vec::new(),
+            hard_failed: Vec::new(),
+            flaky_tests: Vec::new(),
             head_sha: String::new(),
             head_lane: None,
             head_lane_isolated: false,
@@ -17588,6 +17907,28 @@ mod tests {
         );
     }
 
+    /// GitHub #506: a scheduled run on 2026-11-30 failed on one spec while
+    /// a second spec failed once and passed its retry. Playwright numbers
+    /// both; only its summary says which is which. The flaky one must not
+    /// read as main's failure (or route the card to its author).
+    #[test]
+    fn a_flaky_spec_is_not_a_failure_and_a_hard_failure_names_its_device() {
+        let log = "e2e-shards (3)\tGolden\t2026-11-30T04:20:00Z   1) [desktop] › e2e/crm-tab.spec.ts:350:5 › outbound review\n\
+            e2e-shards (3)\tGolden\t2026-11-30T04:20:01Z   2) [mobile] › e2e/board-triage.spec.ts:12:5 › triage\n\
+            e2e-shards (3)\tGolden\t2026-11-30T04:20:02Z   1 failed\n\
+            e2e-shards (3)\tGolden\t2026-11-30T04:20:02Z     [desktop] › e2e/crm-tab.spec.ts:350:5 › outbound review\n\
+            e2e-shards (3)\tGolden\t2026-11-30T04:20:02Z   1 flaky\n\
+            e2e-shards (3)\tGolden\t2026-11-30T04:20:02Z     [mobile] › e2e/board-triage.spec.ts:12:5 › triage\n\
+            e2e-shards (3)\tGolden\t2026-11-30T04:20:02Z   3 skipped\n\
+            e2e-shards (3)\tGolden\t2026-11-30T04:20:02Z     [desktop] › e2e/other.spec.ts:1:1 › skipped one\n\
+            e2e-shards (3)\tGolden\t2026-11-30T04:20:02Z   40 passed (2.1m)\n";
+        let s = ci_playwright_summary(log);
+        assert_eq!(s.failed, vec![("desktop".to_string(), "e2e/crm-tab.spec.ts".to_string())]);
+        assert_eq!(s.flaky, vec![("mobile".to_string(), "e2e/board-triage.spec.ts".to_string())]);
+        assert_eq!(ci_failing_test_paths(log), vec!["e2e/crm-tab.spec.ts".to_string()],
+            "the flaky spec is numbered too, and must not count as a failure");
+    }
+
     #[test]
     fn test_owners_rank_by_commits_and_skip_hand_commits() {
         let trailers = "amux-cloud\n\namux,amux-app\namux\n(human)\namux-cloud\namux\n";
@@ -17631,6 +17972,19 @@ mod tests {
             .map(|(k, v)| (k.as_str(), v.as_str()))
             .collect();
         assert_eq!(ev["test_owners"], "amux-cloud, amux");
+        assert_eq!(ev["flaky_not_counted"], "<no Playwright summary in the failed-job log>");
+
+        // GitHub #506: with the run's Playwright summary read, the title names
+        // the hard failure and its device, and the flaky spec is listed apart.
+        let newest = runs.last_mut().unwrap();
+        newest.hard_failed = vec!["e2e/map-manage.spec.ts [mobile]".into()];
+        newest.flaky_tests = vec!["e2e/board-triage.spec.ts [desktop]".into()];
+        let (h, _) = ci_findings(&runs, unix_now());
+        assert!(h[0].title.ends_with("(e2e/map-manage.spec.ts [mobile])"), "{}", h[0].title);
+        assert_eq!(h[0].signature, f[0].signature, "naming the device must not refile");
+        let ev: BTreeMap<&str, &str> = h[0].evidence.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+        assert_eq!(ev["hard_failed"], "e2e/map-manage.spec.ts [mobile]");
+        assert_eq!(ev["flaky_not_counted"], "e2e/board-triage.spec.ts [desktop]");
     }
 
     #[tokio::test]
@@ -18445,6 +18799,32 @@ mod tests {
             "an OPEN card for the streak suppresses every later bucket"
         );
         assert!(fault_identity(&a).is_some_and(|id| id.starts_with("ci|") && !id.ends_with('|')));
+    }
+
+    /// AF-1449. GitHub deleted the oldest red run, so the anchor moved to the
+    /// next one and AF-1441 filed beside the open AF-1414 for one outage. The
+    /// signature may move with the anchor; the identity an open card suppresses
+    /// on must not, and another workflow (even a prefix of the name) is apart.
+    #[test]
+    fn a_deleted_oldest_red_run_does_not_split_the_ci_identity() {
+        let before = vec![
+            ci_run("iOS", 903, "failure", 100.0),
+            ci_run("iOS", 902, "failure", 200.0),
+            ci_run("iOS", 901, "failure", 300.0),
+            ci_run("iOS", 900, "success", 400.0),
+        ];
+        let after: Vec<CiRun> = before.iter().filter(|r| r.run_id != 901).cloned().collect();
+        let now = unix_now();
+        let a = ci_findings(&before, now).0[0].signature.clone();
+        let b = ci_findings(&after, now).0[0].signature.clone();
+        assert_ne!(a, b, "the anchor names the oldest red run that still exists");
+        assert_eq!(fault_identity(&a), Some("ci|mixpeek/amux|iOS"), "{a}");
+        assert_eq!(fault_identity(&a), fault_identity(&b));
+        assert_eq!(
+            fault_identity("ci|mixpeek/amux|iOS-build|5|9"),
+            Some("ci|mixpeek/amux|iOS-build")
+        );
+        assert_eq!(fault_identity("ci|mixpeek/amux"), None);
     }
 
     #[test]

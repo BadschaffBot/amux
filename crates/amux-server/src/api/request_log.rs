@@ -52,6 +52,50 @@ const USER_AGENT_CHARS: usize = 300;
 const CLIENT_CHARS: usize = 160;
 const QUERY_CHARS: usize = 500;
 const CONTENT_TYPE_CHARS: usize = 120;
+
+/// Query parameters whose VALUE is a credential. The dashboard sends the
+/// owner bearer as `_token=` on every stream URL (a browser EventSource
+/// cannot set a header), and OAuth callbacks carry `code` and `state`. The
+/// request log is readable by every worker through `/api/logs`, so a stored
+/// value there is the owner's credential handed to any worker. The key and
+/// its position stay, so a row still says a token was sent.
+const SECRET_QUERY_KEYS: &[&str] = &[
+    "_token", "token", "access_token", "refresh_token", "id_token", "auth", "api_key", "apikey",
+    "key", "password", "secret", "client_secret", "code", "state", "sig", "signature",
+];
+const REDACTED: &str = "[redacted]";
+
+static SECRET_QUERY_RE: std::sync::LazyLock<Option<regex::Regex>> = std::sync::LazyLock::new(|| {
+    let keys = SECRET_QUERY_KEYS.iter().map(|k| regex::escape(k)).collect::<Vec<_>>().join("|");
+    // A key at the start of the text or after ?, & or a JSON quote, then its
+    // value up to the next separator.
+    regex::Regex::new(&format!(r#"(?i)(^|[?&"])({keys})=([^&"\s\\]*)"#))
+        .map_err(|e| {
+            tracing::error!(target: "amux::request_log", measured = false, n_considered = 0,
+                verdict = "query_redaction_unavailable", "the query redaction pattern did not build ({e}); queries are dropped whole");
+        })
+        .ok()
+});
+
+/// Replace each credential-bearing query value with `[redacted]`. Used on
+/// the way in (so new rows never hold one) and on the way out (so rows
+/// written before this existed are not served). Without the pattern the
+/// whole text is withheld, never passed through.
+pub(crate) fn redact_secrets(text: &str) -> std::borrow::Cow<'_, str> {
+    if !text.contains('=') {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    let Some(re) = SECRET_QUERY_RE.as_ref() else {
+        return std::borrow::Cow::Borrowed(REDACTED);
+    };
+    re.replace_all(text, |c: &regex::Captures| {
+        if c[3].is_empty() || &c[3] == REDACTED {
+            c[0].to_string()
+        } else {
+            format!("{}{}={REDACTED}", &c[1], &c[2])
+        }
+    })
+}
 // AMUX-3132: 500 cut the gate-not-acknowledged 409 body mid-object. That body
 // carries the DISCRIMINATOR — `gate` (required), `missing` (the unmet subset),
 // and `you_sent` (the caller's own gate_checked) — but a full gate refusal with
@@ -270,9 +314,17 @@ impl RequestLogger {
                             // The COUNT is the point (mandate: "count logged"):
                             // a sweep whose effect is invisible is a sweep
                             // nobody can verify fired.
+                            // `batch_full` says a backlog is draining across
+                            // sweeps (AMUX-4750's cap), not that retention
+                            // stopped at what it found.
                             tracing::info!(
+                                verdict = "request_log_retention",
                                 deleted,
                                 retain_days,
+                                batch_cap = RETENTION_BATCH_ROWS,
+                                batch_full = deleted as i64 >= RETENTION_BATCH_ROWS,
+                                measured = true,
+                                n_considered = deleted,
                                 "request-log retention sweep"
                             );
                             // Worker tool calls (audit.rs) keep the same window
@@ -381,6 +433,9 @@ pub async fn middleware(State(logger): State<RequestLogger>, req: Request, next:
     if !should_log(&path) {
         return next.run(req).await;
     }
+    // RC-13: per-route counters count only what the request log records, so
+    // non-/api paths (ids in /pub, /pages, /f) cannot become labels.
+    super::route_metrics::record(req.method().as_str(), &path);
     let ts = unix_now();
     let started = std::time::Instant::now();
     let method = req.method().as_str().to_string();
@@ -442,6 +497,20 @@ pub async fn middleware(State(logger): State<RequestLogger>, req: Request, next:
         .unwrap_or_default();
     let worker = worker_of(&path, &query);
     let family = family_of(&path);
+    // AF-1790: started before the handler runs, so the caller's socket is
+    // still open when lsof looks for it.
+    let peer = req.extensions().get::<ConnectInfo<SocketAddr>>().map(|ci| ci.0);
+    let infer_eligible = peer
+        .is_some_and(|p| should_infer_caller(&amux_session, client.is_some(), p.ip(), &family));
+    let inference = peer
+        .filter(|_| infer_eligible)
+        .and_then(|p| InferSlot::take().map(|slot| (p.port(), slot)))
+        .map(|(port, slot)| {
+            tokio::task::spawn_blocking(move || {
+                let _slot = slot;
+                infer_local_caller(port)
+            })
+        });
 
     let res = next.run(req).await;
     let latency_ms = started.elapsed().as_secs_f64() * 1000.0;
@@ -505,7 +574,7 @@ pub async fn middleware(State(logger): State<RequestLogger>, req: Request, next:
         meta.insert("command_kind".into(), json!(kind));
     }
     if !query.is_empty() {
-        meta.insert("query".into(), json!(truncate_chars(&query, QUERY_CHARS)));
+        meta.insert("query".into(), json!(truncate_chars(&redact_secrets(&query), QUERY_CHARS)));
     }
     if !content_type.is_empty() {
         meta.insert("content_type".into(), json!(content_type));
@@ -537,31 +606,232 @@ pub async fn middleware(State(logger): State<RequestLogger>, req: Request, next:
             meta.insert("action".into(), json!(truncate_chars(v, 40)));
         }
     }
-    let req_meta = if meta.is_empty() {
-        None
-    } else {
-        Some(Value::Object(meta).to_string())
+    let full_dump = res.headers().contains_key("x-amux-full-dump");
+    let finish = move |meta: serde_json::Map<String, Value>, inferred: Option<InferredCaller>| {
+        let mut meta = meta;
+        if let Some(i) = &inferred {
+            meta.insert("caller_infer".into(), json!(i.verdict));
+            if let Some(w) = &i.worker {
+                meta.insert("caller_inferred".into(), json!(w));
+            }
+            if let Some(l) = &i.lineage {
+                meta.insert("caller_lineage".into(), json!(truncate_chars(l, 120)));
+            }
+        }
+        if full_dump {
+            // AF-1789: one line per whole-board read, naming who made it.
+            tracing::warn!(
+                target: "board",
+                verdict = "board_full_dump",
+                caller_session = %amux_session,
+                caller_inferred = %inferred.as_ref().and_then(|i| i.worker.as_deref()).unwrap_or(""),
+                caller_infer = inferred.as_ref().map(|i| i.verdict).unwrap_or("not_needed"),
+                caller_lineage = %inferred.as_ref().and_then(|i| i.lineage.as_deref()).unwrap_or(""),
+                caller_ua = %user_agent,
+                resp_bytes = resp_bytes.unwrap_or(-1),
+                latency_ms = latency_ms as u64,
+                "GET /api/board returned the whole board with every desc and log; \
+                 ?session= or ?match= answers the usual question in a fraction of it (AF-1789)"
+            );
+        }
+        let req_meta = if meta.is_empty() {
+            None
+        } else {
+            Some(Value::Object(meta).to_string())
+        };
+        logger.send(LogRow {
+            ts,
+            method,
+            path,
+            family,
+            status,
+            latency_ms,
+            client_ip,
+            user_agent,
+            amux_session,
+            worker,
+            req_bytes,
+            resp_bytes,
+            answered_by,
+            error_body,
+            req_meta,
+            client,
+        });
     };
-
-    logger.send(LogRow {
-        ts,
-        method,
-        path,
-        family,
-        status,
-        latency_ms,
-        client_ip,
-        user_agent,
-        amux_session,
-        worker,
-        req_bytes,
-        resp_bytes,
-        answered_by,
-        error_body,
-        req_meta,
-        client,
-    });
+    match inference {
+        // The row waits for the lookup; the response does not.
+        Some(handle) => {
+            tokio::spawn(async move {
+                let inferred = match tokio::time::timeout(INFER_WAIT, handle).await {
+                    Ok(Ok(i)) => i,
+                    _ => InferredCaller::verdict("timeout"),
+                };
+                finish(meta, Some(inferred));
+            });
+        }
+        None => finish(meta, infer_eligible.then(|| InferredCaller::verdict("busy"))),
+    }
     res
+}
+
+// ---------------------------------------------------------------------------
+// Caller inference for headerless local requests (AF-1790)
+// ---------------------------------------------------------------------------
+//
+// A curl from a worker's shell sends no X-Amux-Session: CLAUDE.md's read
+// recipes do not set it. Measured 2026-12-11: 1,466 board requests a day came
+// from local processes with no caller, 362 of them whole-board dumps, and the
+// heavy readers could only be found by grepping transcripts. The caller's
+// process still holds its end of the socket, and its environment carries
+// AMUX_SESSION, so the server can name it. Limited to the board family and to
+// INFER_MAX_IN_FLIGHT lookups at once: one lsof is ~60 ms, and every unnamed
+// request (143k a day, mostly /api/computer) would be hours of CPU.
+
+/// Where lsof is: macOS keeps it in /usr/sbin, Linux usually /usr/bin; the bare
+/// name last, for anywhere else.
+const LSOF_PATHS: &[&str] = &["/usr/sbin/lsof", "/usr/bin/lsof", "lsof"];
+
+/// Longest the log row waits for a lookup before recording `timeout`.
+const INFER_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
+/// Concurrent lookups allowed; past it the row records `busy`.
+const INFER_MAX_IN_FLIGHT: usize = 2;
+static INFER_IN_FLIGHT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// A held lookup slot, released on drop.
+struct InferSlot;
+
+impl InferSlot {
+    fn take() -> Option<Self> {
+        use std::sync::atomic::Ordering::SeqCst;
+        INFER_IN_FLIGHT
+            .fetch_update(SeqCst, SeqCst, |n| (n < INFER_MAX_IN_FLIGHT).then_some(n + 1))
+            .ok()
+            .map(|_| InferSlot)
+    }
+}
+
+impl Drop for InferSlot {
+    fn drop(&mut self) {
+        INFER_IN_FLIGHT.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// Whose process sent a request, and how sure we are.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct InferredCaller {
+    /// `resolved`, `no_session` (process found, no AMUX_SESSION),
+    /// `no_process` (socket already closed or not found), `unavailable`
+    /// (lsof could not run), `timeout`.
+    pub verdict: &'static str,
+    pub pid: Option<u32>,
+    pub worker: Option<String>,
+    /// The process and its parents, `curl<bash<python3`, so a caller that
+    /// carries no AMUX_SESSION (a script, a shell schedule) is still named.
+    pub lineage: Option<String>,
+}
+
+impl InferredCaller {
+    fn verdict(v: &'static str) -> Self {
+        Self { verdict: v, pid: None, worker: None, lineage: None }
+    }
+}
+
+/// A request worth a lookup: no caller named, not a dashboard tab (those send
+/// X-Amux-Client), from this machine, and on the board.
+fn should_infer_caller(caller: &str, has_client: bool, ip: std::net::IpAddr, family: &str) -> bool {
+    caller.is_empty() && !has_client && ip.is_loopback() && family.starts_with("/api/board")
+}
+
+/// Pids from `lsof -F p` output other than `own`, in order.
+fn pids_from_lsof(out: &str, own: u32) -> Vec<u32> {
+    let mut pids: Vec<u32> = out
+        .lines()
+        .filter_map(|l| l.strip_prefix('p'))
+        .filter_map(|p| p.trim().parse().ok())
+        .filter(|p| *p != own)
+        .collect();
+    pids.dedup();
+    pids
+}
+
+/// AMUX_SESSION from a process environment: NUL-separated (/proc) or the
+/// space-separated tail of `ps -E` (macOS). The last occurrence wins, since on
+/// macOS the command line comes first and may itself mention the variable.
+fn session_from_env(env: &str) -> Option<String> {
+    env.split(['\0', ' ', '\n'])
+        .filter_map(|kv| kv.strip_prefix("AMUX_SESSION="))
+        .map(str::trim)
+        .rfind(|v| !v.is_empty())
+        .map(str::to_string)
+}
+
+fn process_env(pid: u32) -> Option<String> {
+    if let Ok(bytes) = std::fs::read(format!("/proc/{pid}/environ")) {
+        return Some(String::from_utf8_lossy(&bytes).into_owned());
+    }
+    let args = ["-E".to_string(), "-ww".into(), "-o".into(), "command=".into(), "-p".into(), pid.to_string()];
+    let out = ["/bin/ps", "/usr/bin/ps", "ps"].iter().find_map(|b| std::process::Command::new(b).args(&args).output().ok())?;
+    out.status.success().then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
+/// The worker whose process holds the client end of a local TCP connection
+/// from `peer_port`. Blocking: run it off the runtime.
+pub(crate) fn infer_local_caller(peer_port: u16) -> InferredCaller {
+    // By path first: the server runs under launchd with a PATH that has no
+    // /usr/sbin, where macOS keeps lsof, so the bare name failed in production
+    // (every lookup read `unavailable`, 2026-12-11) while the test, run from a
+    // shell, passed.
+    let args = ["-nP".to_string(), format!("-iTCP:{peer_port}"), "-sTCP:ESTABLISHED".into(), "-Fp".into()];
+    let Some(out) = LSOF_PATHS.iter().find_map(|bin| std::process::Command::new(bin).args(&args).output().ok()) else {
+        return InferredCaller::verdict("unavailable");
+    };
+    let pids = pids_from_lsof(&String::from_utf8_lossy(&out.stdout), std::process::id());
+    let Some(&pid) = pids.first() else {
+        return InferredCaller::verdict("no_process");
+    };
+    caller_of_pid(pid)
+}
+
+/// The parent pid and short command name of `pid`, from `ps`.
+fn parent_and_comm(pid: u32) -> Option<(u32, String)> {
+    let args = ["-o".to_string(), "ppid=,comm=".into(), "-p".into(), pid.to_string()];
+    let out = ["/bin/ps", "/usr/bin/ps", "ps"].iter().find_map(|b| std::process::Command::new(b).args(&args).output().ok())?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    let (ppid, comm) = text.trim().split_once(char::is_whitespace)?;
+    let comm = comm.trim().rsplit('/').next().unwrap_or("").to_string();
+    Some((ppid.trim().parse().ok()?, comm))
+}
+
+/// How far up the parents a lookup walks for an AMUX_SESSION.
+const LINEAGE_DEPTH: usize = 4;
+
+/// Name the worker behind `pid`: its own AMUX_SESSION, else the nearest of up
+/// to LINEAGE_DEPTH parents that has one. Measured 2026-12-12: every
+/// full-board dump that found its process read `no_session`. On macOS `ps -E`
+/// shows no environment for Apple's own binaries (/usr/bin/curl, /bin/bash,
+/// /bin/sh), so a worker's `curl` never shows its AMUX_SESSION; the agent
+/// process two levels up does. The process and its parents are recorded either
+/// way, so a caller with no worker anywhere above it is still named.
+fn caller_of_pid(pid: u32) -> InferredCaller {
+    let mut chain: Vec<String> = Vec::new();
+    let mut at = pid;
+    for depth in 0..=LINEAGE_DEPTH {
+        let up = parent_and_comm(at);
+        if let Some((_, comm)) = &up {
+            chain.push(comm.clone());
+        }
+        if let Some(w) = process_env(at).as_deref().and_then(session_from_env) {
+            return InferredCaller {
+                verdict: if depth == 0 { "resolved" } else { "resolved_parent" },
+                pid: Some(pid), worker: Some(w), lineage: Some(chain.join("<")),
+            };
+        }
+        match up {
+            Some((ppid, _)) if ppid > 1 && ppid != std::process::id() && depth < LINEAGE_DEPTH => at = ppid,
+            _ => break,
+        }
+    }
+    InferredCaller { verdict: "no_session", pid: Some(pid), worker: None, lineage: (!chain.is_empty()).then(|| chain.join("<")) }
 }
 
 // ---------------------------------------------------------------------------
@@ -1171,7 +1441,7 @@ fn row_to_event(r: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
     let resp_bytes: Option<i64> = r.get(11)?;
     let answered_by: String = r.get(12)?;
     let error_body: Option<String> = r.get(13)?;
-    let req_meta: Option<String> = r.get(14)?;
+    let req_meta: Option<String> = r.get::<_, Option<String>>(14)?.map(|m| redact_secrets(&m).into_owned());
     let client: Option<String> = r.get(15)?;
     let session = worker
         .clone()
@@ -1824,24 +2094,8 @@ pub const ROUTE_TABLE: &[RouteEntry] = &[
         methods: &["GET", "PATCH", "DELETE"],
     },
     RouteEntry {
-        path: "/api/messages",
-        methods: &["GET", "POST"],
-    },
-    RouteEntry {
         path: "/api/messages/accountability",
         methods: &["GET"],
-    },
-    RouteEntry {
-        path: "/api/messages/{id}",
-        methods: &["GET"],
-    },
-    RouteEntry {
-        path: "/api/messages/{id}/ack",
-        methods: &["POST"],
-    },
-    RouteEntry {
-        path: "/api/messages/{id}/acted",
-        methods: &["POST"],
     },
     RouteEntry {
         path: "/api/schedules",
@@ -1910,12 +2164,33 @@ pub const ROUTE_TABLE: &[RouteEntry] = &[
         methods: &["GET", "POST"],
     },
     RouteEntry {
+        path: "/api/boxes",
+        methods: &["GET", "POST"],
+    },
+    RouteEntry {
+        path: "/api/boxes/{id}/verify",
+        methods: &["POST"],
+    },
+    RouteEntry {
+        path: "/api/boxes/{id}/exec",
+        methods: &["POST"],
+    },
+    RouteEntry {
+        path: "/api/boxes/{id}/down",
+        methods: &["POST"],
+    },
+    RouteEntry {
         path: "/api/policy",
-        methods: &["GET"],
+        methods: &["GET", "PUT"],
     },
     RouteEntry {
         path: "/api/policy/evaluate",
         methods: &["POST"],
+    },
+    // -- the policy use cases, for the saved policy (GET) or a draft (POST)
+    RouteEntry {
+        path: "/api/policy/use-cases",
+        methods: &["GET", "POST"],
     },
     RouteEntry {
         path: "/api/policy/approvals",
@@ -2006,6 +2281,22 @@ pub const ROUTE_TABLE: &[RouteEntry] = &[
         methods: &["GET"],
     },
     RouteEntry {
+        path: "/api/clipboard",
+        methods: &["GET", "DELETE"],
+    },
+    RouteEntry {
+        path: "/api/clipboard/{id}",
+        methods: &["DELETE"],
+    },
+    RouteEntry {
+        path: "/api/clipboard/{id}/copy",
+        methods: &["POST"],
+    },
+    RouteEntry {
+        path: "/api/clipboard/{id}/pin",
+        methods: &["POST"],
+    },
+    RouteEntry {
         path: "/api/prefs",
         methods: &["GET", "POST"],
     },
@@ -2063,6 +2354,18 @@ pub const ROUTE_TABLE: &[RouteEntry] = &[
     RouteEntry {
         path: "/api/palette",
         methods: &["GET"],
+    },
+    RouteEntry {
+        path: "/api/palette/history",
+        methods: &["GET"],
+    },
+    RouteEntry {
+        path: "/api/palette/visit",
+        methods: &["POST"],
+    },
+    RouteEntry {
+        path: "/api/palette/history/import",
+        methods: &["POST"],
     },
     RouteEntry {
         path: "/api/pinned",
@@ -2339,6 +2642,18 @@ pub const ROUTE_TABLE: &[RouteEntry] = &[
         methods: &["GET"],
     },
     RouteEntry {
+        path: "/api/email/approvals/{id}",
+        methods: &["GET"],
+    },
+    RouteEntry {
+        path: "/api/email/approvals/{id}/edit",
+        methods: &["POST"],
+    },
+    RouteEntry {
+        path: "/api/email/approvals/{id}/withdraw",
+        methods: &["POST"],
+    },
+    RouteEntry {
         path: "/api/email/approvals/{id}/attachments/{index}",
         methods: &["GET"],
     },
@@ -2367,6 +2682,10 @@ pub const ROUTE_TABLE: &[RouteEntry] = &[
     RouteEntry {
         path: "/api/cal-events",
         methods: &["GET", "POST"],
+    },
+    RouteEntry {
+        path: "/api/cal-events/upcoming",
+        methods: &["GET"],
     },
     RouteEntry {
         path: "/api/cal-events/{id}",
@@ -2708,6 +3027,18 @@ pub const ROUTE_TABLE: &[RouteEntry] = &[
         methods: &["POST"],
     },
     RouteEntry {
+        path: "/api/browser/watch",
+        methods: &["GET"],
+    },
+    RouteEntry {
+        path: "/api/browser/watch/start",
+        methods: &["POST"],
+    },
+    RouteEntry {
+        path: "/api/browser/watch/stop",
+        methods: &["POST"],
+    },
+    RouteEntry {
         path: "/api/computer/start",
         methods: &["POST"],
     },
@@ -2755,6 +3086,30 @@ pub const ROUTE_TABLE: &[RouteEntry] = &[
         path: "/api/computer/stop",
         methods: &["POST"],
     },
+    RouteEntry {
+        path: "/api/computer/mac/status",
+        methods: &["GET"],
+    },
+    RouteEntry {
+        path: "/api/computer/mac/tools",
+        methods: &["GET"],
+    },
+    RouteEntry {
+        path: "/api/computer/mac/call",
+        methods: &["POST"],
+    },
+    RouteEntry {
+        path: "/api/computer/mac/activity",
+        methods: &["GET"],
+    },
+    RouteEntry {
+        path: "/api/computer/mac/broker/next",
+        methods: &["GET"],
+    },
+    RouteEntry {
+        path: "/api/computer/mac/broker/result",
+        methods: &["POST"],
+    },
     // -- file viewer / files / fs
     RouteEntry {
         path: "/api/file",
@@ -2786,6 +3141,10 @@ pub const ROUTE_TABLE: &[RouteEntry] = &[
     },
     RouteEntry {
         path: "/api/file/history",
+        methods: ANY,
+    },
+    RouteEntry {
+        path: "/api/file/creator",
         methods: ANY,
     },
     RouteEntry {
@@ -2821,44 +3180,44 @@ pub const ROUTE_TABLE: &[RouteEntry] = &[
         methods: &["POST"],
     },
     RouteEntry {
-        path: "/api/files/mdai",
+        path: "/api/debug/legacy-routes",
         methods: &["GET"],
     },
     RouteEntry {
-        path: "/api/files/mdai/run",
+        path: "/api/mdai",
+        methods: &["GET"],
+    },
+    RouteEntry {
+        path: "/api/mdai/run",
         methods: &["POST"],
     },
     RouteEntry {
-        path: "/api/files/mdai/history",
+        path: "/api/mdai/history",
         methods: &["GET"],
     },
     RouteEntry {
-        path: "/api/files/mdai/graph",
+        path: "/api/mdai/graph",
         methods: &["GET"],
     },
     RouteEntry {
-        path: "/api/files/mdai/chat",
+        path: "/api/mdai/chat",
         methods: &["GET", "POST"],
     },
     RouteEntry {
-        path: "/api/files/mdai/connect",
+        path: "/api/mdai/connect",
         methods: &["POST"],
     },
     RouteEntry {
-        path: "/api/files/mdai/active",
+        path: "/api/mdai/active",
         methods: &["GET"],
     },
     RouteEntry {
-        path: "/api/files/mdai/cancel",
+        path: "/api/mdai/cancel",
         methods: &["POST"],
     },
     RouteEntry {
-        path: "/api/files/mdai/doc",
+        path: "/api/mdai/doc",
         methods: &["GET", "PUT"],
-    },
-    RouteEntry {
-        path: "/api/files/mdai/chat",
-        methods: &["GET", "POST"],
     },
     RouteEntry {
         path: "/api/fs/mkdir",
@@ -3023,7 +3382,44 @@ pub const ROUTE_TABLE: &[RouteEntry] = &[
         methods: &["POST"],
     },
     RouteEntry {
+        path: "/api/social/queue/{id}/approve",
+        methods: &["POST"],
+    },
+    RouteEntry {
+        path: "/api/social/queue/{id}/reject",
+        methods: &["POST"],
+    },
+    RouteEntry {
         path: "/api/social/queue/{id}/reschedule",
+        methods: &["POST"],
+    },
+    // Posting slots and per-account analytics (api/social_slots.rs).
+    RouteEntry {
+        path: "/api/social/slots",
+        methods: &["GET"],
+    },
+    RouteEntry {
+        path: "/api/social/slots/{platform}/{account}",
+        methods: &["GET", "PUT"],
+    },
+    RouteEntry {
+        path: "/api/social/analytics",
+        methods: &["GET"],
+    },
+    RouteEntry {
+        path: "/api/social/{platform}/analytics",
+        methods: &["GET"],
+    },
+    RouteEntry {
+        path: "/api/social/tokens",
+        methods: &["GET"],
+    },
+    RouteEntry {
+        path: "/api/social/tokens/refresh",
+        methods: &["POST"],
+    },
+    RouteEntry {
+        path: "/api/social/{platform}/{verb}",
         methods: &["POST"],
     },
     // -- New Worker / Connect modals (api/worker_create.rs, AMUX-2871)
@@ -3148,6 +3544,10 @@ pub const ROUTE_TABLE: &[RouteEntry] = &[
         path: "/api/sessions/{name}/chat/interrupt",
         methods: &["POST"],
     },
+    RouteEntry {
+        path: "/api/sessions/{name}/chat/terminal",
+        methods: &["POST"],
+    },
     // -- realtime rooms (api/rt.rs): WebSocket + SSE/POST fallback + debug
     RouteEntry { path: "/api/rt", methods: &["GET"] },
     RouteEntry { path: "/api/rt/events", methods: &["GET"] },
@@ -3173,6 +3573,18 @@ pub const ROUTE_TABLE: &[RouteEntry] = &[
         path: "/api/sessions/{name}/quota",
         methods: &["GET"],
     },
+    // -- the files a worker created or edited, from its transcripts (worker_files::files_written)
+    RouteEntry {
+        path: "/api/sessions/{name}/files-written",
+        methods: &["GET"],
+    },
+    // -- the documents one worker made: what it wrote plus its folder (artifacts::worker_artifacts)
+    RouteEntry {
+        path: "/api/sessions/{name}/artifacts",
+        methods: &["GET"],
+    },
+    // -- the documents every worker made, by deepest folder (artifacts::all_artifacts)
+    RouteEntry { path: "/api/artifacts", methods: &["GET"] },
     // -- every worker's tasks, oldest first (sessions_legacy::task_list, the Tasks tab)
     RouteEntry {
         path: "/api/task-history",
@@ -3187,6 +3599,11 @@ pub const ROUTE_TABLE: &[RouteEntry] = &[
     RouteEntry { path: "/api/converse/config", methods: &["GET"] },
     RouteEntry { path: "/api/converse/sweep", methods: &["POST"] },
     RouteEntry { path: "/api/converse/{worker}/realtime-session", methods: &["POST"] },
+    RouteEntry { path: "/api/converse/{worker}/tool", methods: &["POST"] },
+    RouteEntry { path: "/api/converse/{worker}/context", methods: &["GET"] },
+    RouteEntry { path: "/api/converse/{worker}/settings", methods: &["GET", "PUT"] },
+    RouteEntry { path: "/api/converse/search", methods: &["GET"] },
+    RouteEntry { path: "/api/converse/conversations", methods: &["GET"] },
     RouteEntry { path: "/api/converse/{worker}/conversations", methods: &["GET", "POST"] },
     RouteEntry { path: "/api/converse/{worker}/conversations/{id}", methods: &["GET", "DELETE"] },
     RouteEntry { path: "/api/converse/{worker}/conversations/{id}/audio", methods: &["GET", "PUT"] },
@@ -3359,6 +3776,208 @@ pub const ROUTE_TABLE: &[RouteEntry] = &[
         path: "/api/crm/followups",
         methods: &["GET"],
     },
+    RouteEntry {
+        path: "/api/crm/accounts",
+        methods: &["GET", "POST"],
+    },
+    RouteEntry {
+        path: "/api/crm/accounts/{id}",
+        methods: &["GET", "PATCH", "DELETE"],
+    },
+    RouteEntry {
+        path: "/api/crm/accounts/{id}/interactions",
+        methods: &["POST"],
+    },
+    RouteEntry {
+        path: "/api/crm/deals",
+        methods: &["GET", "POST"],
+    },
+    RouteEntry {
+        path: "/api/crm/deals/{id}",
+        methods: &["GET", "PATCH", "DELETE"],
+    },
+    RouteEntry {
+        path: "/api/crm/lookalikes",
+        methods: &["POST", "DELETE"],
+    },
+    RouteEntry {
+        path: "/api/crm/summary",
+        methods: &["GET"],
+    },
+    RouteEntry {
+        path: "/api/crm/channels",
+        methods: &["GET", "POST"],
+    },
+    RouteEntry {
+        path: "/api/crm/channels/due",
+        methods: &["GET"],
+    },
+    RouteEntry {
+        path: "/api/crm/channels/{id}",
+        methods: &["PATCH", "DELETE"],
+    },
+    RouteEntry {
+        path: "/api/crm/channels/{id}/observed",
+        methods: &["POST"],
+    },
+    RouteEntry {
+        path: "/api/crm/touches",
+        methods: &["GET", "POST"],
+    },
+    RouteEntry {
+        path: "/api/crm/touches/{id}",
+        methods: &["PATCH"],
+    },
+    RouteEntry {
+        path: "/api/crm/touches/{id}/approve",
+        methods: &["POST"],
+    },
+    RouteEntry {
+        path: "/api/crm/touches/{id}/done",
+        methods: &["POST"],
+    },
+    RouteEntry {
+        path: "/api/crm/sequences",
+        methods: &["GET", "POST"],
+    },
+    RouteEntry {
+        path: "/api/crm/sequences/{id}",
+        methods: &["GET", "PATCH", "DELETE"],
+    },
+    RouteEntry {
+        path: "/api/crm/sequences/{id}/enroll",
+        methods: &["POST"],
+    },
+    RouteEntry {
+        path: "/api/crm/sequences/{id}/stop",
+        methods: &["POST"],
+    },
+    RouteEntry {
+        path: "/api/crm/sequences/{id}/preview",
+        methods: &["GET"],
+    },
+    // crm_seq_approval.rs (0198): the owner's sequence approval and the
+    // per-touch hold and browser window.
+    RouteEntry {
+        path: "/api/crm/sequences/{id}/approval",
+        methods: &["GET"],
+    },
+    RouteEntry {
+        path: "/api/crm/sequences/{id}/approve",
+        methods: &["POST"],
+    },
+    RouteEntry {
+        path: "/api/crm/sequences/{id}/pause",
+        methods: &["POST"],
+    },
+    RouteEntry {
+        path: "/api/crm/sequences/{id}/resume",
+        methods: &["POST"],
+    },
+    RouteEntry {
+        path: "/api/crm/sequences/{id}/replan",
+        methods: &["POST"],
+    },
+    RouteEntry {
+        path: "/api/crm/touches/{id}/hold",
+        methods: &["POST"],
+    },
+    RouteEntry {
+        path: "/api/crm/touches/{id}/window",
+        methods: &["POST"],
+    },
+    RouteEntry {
+        path: "/api/crm/sequences/{id}/progress",
+        methods: &["GET"],
+    },
+    RouteEntry {
+        path: "/api/crm/contacts/{id}/brief",
+        methods: &["GET"],
+    },
+    RouteEntry {
+        path: "/api/crm/voices",
+        methods: &["GET", "POST"],
+    },
+    RouteEntry {
+        path: "/api/crm/voices/{id}",
+        methods: &["GET", "PATCH"],
+    },
+    RouteEntry {
+        path: "/api/crm/voices/{id}/check",
+        methods: &["POST"],
+    },
+    RouteEntry {
+        path: "/api/crm/activity",
+        methods: &["GET"],
+    },
+    RouteEntry {
+        path: "/api/crm/funnel",
+        methods: &["GET"],
+    },
+    RouteEntry {
+        path: "/llms.txt",
+        methods: &["GET"],
+    },
+    RouteEntry {
+        path: "/api/discover",
+        methods: &["GET"],
+    },
+    RouteEntry {
+        path: "/api/discover/search",
+        methods: &["GET"],
+    },
+    RouteEntry {
+        path: "/api/discover/{family}",
+        methods: &["GET"],
+    },
+    RouteEntry {
+        path: "/api/mcp-server",
+        methods: &["POST"],
+    },
+    RouteEntry {
+        path: "/api/crm/campaigns",
+        methods: &["GET", "POST"],
+    },
+    RouteEntry {
+        path: "/api/crm/campaigns/{id}",
+        methods: &["GET", "PATCH", "DELETE"],
+    },
+    RouteEntry {
+        path: "/api/crm/mailboxes",
+        methods: &["GET", "POST"],
+    },
+    RouteEntry {
+        path: "/api/crm/mailboxes/{address}",
+        methods: &["PATCH", "DELETE"],
+    },
+    RouteEntry {
+        path: "/api/crm/touches/{id}/accepted",
+        methods: &["POST"],
+    },
+    RouteEntry {
+        path: "/api/crm/replies/{id}/intent",
+        methods: &["POST"],
+    },
+    RouteEntry {
+        path: "/api/crm/deals/{id}/stages",
+        methods: &["GET"],
+    },
+    RouteEntry {
+        path: "/api/crm/intake/rb2b",
+        methods: &["POST"],
+    },
+    RouteEntry {
+        path: "/api/crm/import/instantly",
+        methods: &["POST"],
+    },
+    RouteEntry {
+        path: "/api/crm/deals/{id}/demo-done",
+        methods: &["POST"],
+    },
+    RouteEntry {
+        path: "/api/crm/contacts/{id}/check-email",
+        methods: &["POST"],
+    },
     // Speedtest (AMUX-2890): the Metrics tab's Run-speed-test button, unrouted
     // since the python retirement — clicks errored against the SPA catch-all.
     RouteEntry {
@@ -3496,6 +4115,14 @@ pub const ROUTE_TABLE: &[RouteEntry] = &[
         methods: &["POST"],
     },
     RouteEntry {
+        path: "/api/connectors/{id}/guide",
+        methods: &["GET"],
+    },
+    RouteEntry {
+        path: "/api/connectors/{id}/api",
+        methods: &["POST"],
+    },
+    RouteEntry {
         path: "/api/connectors/{id}/test",
         methods: &["POST"],
     },
@@ -3514,14 +4141,6 @@ pub const ROUTE_TABLE: &[RouteEntry] = &[
     RouteEntry {
         path: "/api/telegram/status",
         methods: &["GET"],
-    },
-    RouteEntry {
-        path: "/api/telegram/mappings",
-        methods: &["GET", "POST"],
-    },
-    RouteEntry {
-        path: "/api/telegram/mappings/{chat_id}",
-        methods: &["DELETE"],
     },
     RouteEntry {
         path: "/api/telegram/send",
@@ -3771,6 +4390,10 @@ pub const ROUTE_TABLE: &[RouteEntry] = &[
     RouteEntry {
         path: "/api/map/lists/{id}/share",
         methods: &["GET", "POST", "DELETE"],
+    },
+    RouteEntry {
+        path: "/api/share/push/{token}",
+        methods: &["GET"],
     },
     RouteEntry {
         path: "/api/share/map/{token}",
@@ -4059,6 +4682,10 @@ pub const ROUTE_TABLE: &[RouteEntry] = &[
         methods: &["GET"],
     },
     RouteEntry {
+        path: "/api/push/presence",
+        methods: &["POST"],
+    },
+    RouteEntry {
         path: "/api/dictation/history",
         methods: &["GET"],
     },
@@ -4086,6 +4713,8 @@ pub const ROUTE_TABLE: &[RouteEntry] = &[
         path: "/api/dictation/settings",
         methods: &["GET", "PUT"],
     },
+    RouteEntry { path: "/api/dictation/events", methods: &["POST"] },
+    RouteEntry { path: "/api/dictation/diagnostics", methods: &["GET"] },
     RouteEntry {
         path: "/api/dictate",
         methods: &["POST"],
@@ -4104,6 +4733,11 @@ pub const ROUTE_TABLE: &[RouteEntry] = &[
     },
     RouteEntry {
         path: "/api/recordings/upload",
+        methods: &["POST"],
+    },
+    // Screen recording: a device's started/stopped/failed events.
+    RouteEntry {
+        path: "/api/recordings/screen/events",
         methods: &["POST"],
     },
     RouteEntry {
@@ -4371,6 +5005,62 @@ pub const ROUTE_TABLE: &[RouteEntry] = &[
     },
     RouteEntry {
         path: "/api/approvals/decide",
+        methods: &["POST"],
+    },
+    RouteEntry {
+        path: "/api/outbound",
+        methods: &["GET", "POST"],
+    },
+    RouteEntry {
+        path: "/api/outbound/feed",
+        methods: &["GET"],
+    },
+    RouteEntry {
+        path: "/api/outbound/{id}",
+        methods: &["GET"],
+    },
+    RouteEntry {
+        path: "/api/outbound/check",
+        methods: &["POST"],
+    },
+    RouteEntry {
+        path: "/api/outbound/text-gate",
+        methods: &["POST"],
+    },
+    RouteEntry {
+        path: "/api/outbound/{id}/approve",
+        methods: &["POST"],
+    },
+    RouteEntry {
+        path: "/api/outbound/{id}/reject",
+        methods: &["POST"],
+    },
+    RouteEntry {
+        path: "/api/outbound/{id}/cancel",
+        methods: &["POST"],
+    },
+    RouteEntry {
+        path: "/api/whatsapp/status",
+        methods: &["GET"],
+    },
+    RouteEntry {
+        path: "/api/whatsapp/link",
+        methods: &["POST"],
+    },
+    RouteEntry {
+        path: "/api/whatsapp/link/qr.svg",
+        methods: &["GET"],
+    },
+    RouteEntry {
+        path: "/api/whatsapp/send",
+        methods: &["POST"],
+    },
+    RouteEntry {
+        path: "/api/outbound/{id}/done",
+        methods: &["POST"],
+    },
+    RouteEntry {
+        path: "/api/outbound/{id}/edit",
         methods: &["POST"],
     },
     RouteEntry {
@@ -4769,7 +5459,7 @@ async fn analyze(
             let worker: Option<String> = r.get(9)?;
             let answered_by: String = r.get(10)?;
             let error_body: Option<String> = r.get(11)?;
-            let req_meta: Option<String> = r.get(12)?;
+            let req_meta: Option<String> = r.get::<_, Option<String>>(12)?.map(|m| redact_secrets(&m).into_owned());
             let target = normalize_target(&path);
             let ident = client_identity(
                 amux_session.as_deref().unwrap_or(""),
@@ -5768,6 +6458,24 @@ pub async fn debug_routes() -> axum::Json<Value> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_credential_in_a_query_string_is_never_stored_or_served() {
+        let q = "_token=Abc-123_xyz&since=5&code=one-time&path=%2Ftmp%2Fa&state=s1&Token=T";
+        let out = super::redact_secrets(q);
+        for secret in ["Abc-123_xyz", "one-time", "s1", "=T"] {
+            assert!(!out.contains(secret), "{secret} survived: {out}");
+        }
+        assert!(out.contains("_token=[redacted]") && out.contains("since=5") && out.contains("path=%2Ftmp%2Fa"), "{out}");
+        // A row written before redaction is served without the value.
+        let meta = serde_json::json!({"query": "x=1&_token=Abc"}).to_string();
+        let served = super::redact_secrets(&meta);
+        assert!(!served.contains("Abc") && served.contains("x=1"), "{served}");
+        // A key that merely ends in a secret name is left alone.
+        assert_eq!(super::redact_secrets("monkey=1&postcode=2"), "monkey=1&postcode=2");
+        // Idempotent.
+        assert_eq!(super::redact_secrets(&out), out);
+    }
     /// AMUX-3573, from the live specimen rather than a constructed one.
     ///
     /// The SPA called `/api/board/gate?item=...` and `/api/board/{id}` matched
@@ -8854,5 +9562,113 @@ mod caller_attribution_tests {
     #[test]
     fn no_identity_headers_stays_anonymous() {
         assert_eq!(caller_from_headers(&HeaderMap::new()), "");
+    }
+}
+
+#[cfg(test)]
+mod caller_infer_tests {
+    use super::*;
+
+    #[test]
+    fn only_unnamed_local_board_requests_are_looked_up() {
+        let lo: std::net::IpAddr = "127.0.0.1".parse().unwrap();
+        let far: std::net::IpAddr = "10.0.0.5".parse().unwrap();
+        assert!(should_infer_caller("", false, lo, "/api/board"));
+        assert!(should_infer_caller("", false, "::1".parse().unwrap(), "/api/board"));
+        assert!(!should_infer_caller("w1", false, lo, "/api/board"), "the caller named itself");
+        assert!(!should_infer_caller("", true, lo, "/api/board"), "a dashboard tab");
+        assert!(!should_infer_caller("", false, far, "/api/board"), "another machine");
+        assert!(!should_infer_caller("", false, lo, "/api/computer"), "outside the board");
+    }
+
+    #[test]
+    fn lsof_pids_skip_the_server_itself() {
+        assert_eq!(pids_from_lsof("p100\nf7\np200\nf9\n", 100), vec![200]);
+        assert_eq!(pids_from_lsof("", 1), Vec::<u32>::new());
+    }
+
+    #[test]
+    fn the_session_is_read_from_either_environment_shape() {
+        assert_eq!(session_from_env("A=1\0AMUX_SESSION=w1\0B=2\0").as_deref(), Some("w1"));
+        // macOS `ps -E`: the command line comes first and may mention it.
+        let ps = "curl -H X AMUX_SESSION=fake TERM=x AMUX_SESSION=real-w HOME=/h\n";
+        assert_eq!(session_from_env(ps).as_deref(), Some("real-w"));
+        assert_eq!(session_from_env("A=1 AMUX_SESSION= B=2"), None);
+    }
+
+    /// The real lookup: a child process with AMUX_SESSION set holds a
+    /// connection, and the server side names it from the peer port.
+    #[test]
+    fn a_local_client_process_is_named_from_its_socket() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let mut child = std::process::Command::new("python3")
+            .args(["-c", &format!(
+                "import socket,time; s=socket.create_connection(('127.0.0.1',{port})); time.sleep(30)")])
+            .env("AMUX_SESSION", "af1790-worker")
+            .spawn()
+            .expect("python3 runs");
+        let (_conn, peer) = listener.accept().unwrap();
+        // With the server's launchd PATH, which has no /usr/sbin: the lookup
+        // must not depend on PATH (it read `unavailable` in production).
+        let path = std::env::var_os("PATH");
+        std::env::set_var("PATH", "/nonexistent");
+        let got = infer_local_caller(peer.port());
+        if let Some(p) = path { std::env::set_var("PATH", p); }
+        let _ = child.kill();
+        let _ = child.wait();
+        if got.verdict == "unavailable" {
+            // No lsof on this host: the lookup says so rather than guessing.
+            assert!(std::process::Command::new("lsof").arg("-v").output().is_err(), "{got:?}");
+            return;
+        }
+        assert_eq!(got.verdict, "resolved", "{got:?}");
+        assert_eq!(got.worker.as_deref(), Some("af1790-worker"));
+        assert_eq!(got.pid, Some(child.id()));
+        assert!(got.lineage.as_deref().is_some_and(|l| l.to_lowercase().starts_with("python")), "{got:?}");
+    }
+
+    /// A script that runs its client with a scrubbed environment: the client
+    /// has no AMUX_SESSION, its parent shell does. The lookup names the
+    /// parent's worker and records the chain; with no worker anywhere up the
+    /// chain it still records the chain.
+    #[test]
+    fn a_client_without_a_session_is_named_from_its_parent_and_its_lineage_kept() {
+        // The parent must be a process whose environment `ps -E` can read on
+        // macOS (not an Apple binary such as /bin/sh), as a worker's agent is.
+        let mut child = std::process::Command::new("python3")
+            .args(["-c", "import os,subprocess; e=dict(os.environ); e.pop('AMUX_SESSION',None); subprocess.run(['/bin/sleep','30'],env=e)"])
+            .env("AMUX_SESSION", "af1790-parent")
+            .spawn()
+            .expect("python3 runs");
+        let sh = child.id();
+        // The sleep is sh's child; wait for it to exist.
+        let mut sleeper = None;
+        for _ in 0..100 {
+            let out = std::process::Command::new("/usr/bin/pgrep").args(["-P", &sh.to_string()]).output();
+            if let Some(p) = out.ok().and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse::<u32>().ok()) {
+                sleeper = Some(p);
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let sleeper = sleeper.expect("sleep started");
+        let got = caller_of_pid(sleeper);
+        let lone = {
+            let mut c = std::process::Command::new("/bin/sleep").arg("30").env_remove("AMUX_SESSION").spawn().unwrap();
+            let r = caller_of_pid(c.id());
+            let _ = c.kill();
+            let _ = c.wait();
+            r
+        };
+        let _ = std::process::Command::new("/bin/kill").arg(sleeper.to_string()).status();
+        let _ = child.kill();
+        let _ = child.wait();
+        assert_eq!(got.verdict, "resolved_parent", "{got:?}");
+        assert_eq!(got.worker.as_deref(), Some("af1790-parent"));
+        assert!(got.lineage.as_deref().is_some_and(|l| l.starts_with("sleep<")), "{got:?}");
+        // A lone sleep under this test process: no worker unless the test
+        // itself runs inside one, and the chain is kept either way.
+        assert!(lone.lineage.as_deref().is_some_and(|l| l.starts_with("sleep")), "{lone:?}");
     }
 }

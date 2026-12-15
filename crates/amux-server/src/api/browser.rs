@@ -123,6 +123,7 @@ pub fn routes() -> Router<AppState> {
         .route("/save-profile", post(save_profile))
         .route("/agent", post(agent))
         .nest("/import", super::browser_import::routes())
+        .nest("/watch", super::browser_watch::routes())
         // Unknown /api/browser paths answer the route CATALOG (ported from
         // Python). EXPLICIT wildcard routes, not `.fallback()`: in the full
         // composition the static SPA catch-all (`/{*path}`) out-competes a
@@ -1401,6 +1402,24 @@ async fn start_inner(
     {
         return denied.response();
     }
+    // NEVER ON THE OWNER'S SCREEN BY DEFAULT (owner, 12-11: "worker clicks
+    // and typing never land on the screen Ethan is using"). A worker's start
+    // is headless unless it asks for a window; asking is refused unless that
+    // worker is switched on with AMUX_BROWSER_OWNER_SCREEN=1. The owner's own
+    // starts (no worker attribution) are unchanged.
+    if let Some(worker) = attrib.as_deref().filter(|w| !w.trim().is_empty()) {
+        if body.headless == Some(false) && !owner_screen_allowed(&home, worker) {
+            tracing::warn!(worker, profile = %body.profile, measured = true, n_considered = 1,
+                verdict = "browser_owner_screen_refused",
+                "browser: a worker asked for a visible window on the owner's screen; refused");
+            return err(StatusCode::FORBIDDEN, json!({
+                "ok": false, "code": "owner_screen_refused", "desktop": DESKTOP_OWNER_SCREEN,
+                "error": "a visible window opens on the owner's screen; workers run headless",
+                "next": format!("Drop headless:false (the page runs headless; the owner signs in through the dashboard Browser tab's live view), \
+                    use the sandbox desktop (amux computer), or ask the owner to set {OWNER_SCREEN_KEY}=1 for {worker}."),
+            }));
+        }
+    }
     // TAKEOVER GUARD (AMUX-3063). One browser per machine means start REPLACES
     // whatever is running — including another session's staged, logged-in
     // page. Refuse a cross-session replace unless the caller says takeover
@@ -1599,6 +1618,7 @@ async fn start_inner(
             // that wants the window can raise it with `amux browser identify`.
             let headless = body.headless.unwrap_or(true);
             let minimized = !headless && chrome::start_minimized_by_default();
+            v["desktop"] = json!(start_desktop(headless, minimized));
             if let Some(p) = headed_launch_pointer(headless, minimized, &body.profile) {
                 v["tell_the_human"] = json!(p);
             }
@@ -1684,8 +1704,25 @@ fn start_status(e: &anyhow::Error) -> StatusCode {
 /// retrying it opens another tab in the human's Chrome. Keep the ordinary
 /// failure shape unchanged; enrich only the typed pre-spawn refusal.
 fn start_failure(e: &anyhow::Error) -> (StatusCode, Value) {
+    start_failure_in(e, &chrome::amux_home())
+}
+
+fn start_failure_in(e: &anyhow::Error, home: &std::path::Path) -> (StatusCode, Value) {
     let status = start_status(e);
     let mut body = json!({ "error": with_cause(e) });
+    // GitHub #468: a missing profile named no way forward, so one worker
+    // retried the same start 132 times in a week. Name the profiles that exist.
+    if let Some(missing) = e.downcast_ref::<chrome::ProfileMissing>() {
+        let names: Vec<String> = chrome::list_profiles(home, false).into_iter().map(|p| p.name).collect();
+        tracing::warn!(target: "browser", profile = %missing.profile, n_profiles = names.len(),
+            verdict = "browser_profile_missing", measured = true, n_considered = names.len(),
+            "browser start named a profile with no directory; the refusal lists the ones that exist");
+        body["error_code"] = json!("browser_profile_missing");
+        body["retryable"] = json!(false);
+        body["profile"] = json!(missing.profile);
+        body["profiles"] = json!(names);
+        body["pick_with"] = json!("amux browser for <url> names the one profile for a site");
+    }
     if let Some(conflict) = e.downcast_ref::<chrome::ExternalProfileInUse>() {
         body["error_code"] = json!("human_chrome_profile_in_use");
         body["retryable"] = json!(false);
@@ -1919,6 +1956,30 @@ async fn status_inner() -> Response {
 /// about to write "please log in" to a person, and it is the surface every
 /// caller already reads without opting in (ethos rule 1).
 ///
+/// Which desktop a browser ran on, named in every start and route result.
+pub(crate) const DESKTOP_HEADLESS: &str = "headless: no window";
+pub(crate) const DESKTOP_OWNER_SCREEN: &str = "owner screen";
+pub(crate) const DESKTOP_OWNER_SCREEN_MINIMIZED: &str = "owner screen, minimized window";
+pub(crate) const DESKTOP_SANDBOX: &str = "sandbox desktop (amux computer)";
+/// The scoped switch that lets one worker open a visible window.
+pub(crate) const OWNER_SCREEN_KEY: &str = "AMUX_BROWSER_OWNER_SCREEN";
+
+pub(crate) fn start_desktop(headless: bool, minimized: bool) -> &'static str {
+    match (headless, minimized) {
+        (true, _) => DESKTOP_HEADLESS,
+        (false, true) => DESKTOP_OWNER_SCREEN_MINIMIZED,
+        (false, false) => DESKTOP_OWNER_SCREEN,
+    }
+}
+
+/// Process env first, then worker > group > global, like every scoped switch.
+fn owner_screen_allowed(home: &std::path::Path, worker: &str) -> bool {
+    crate::environment::resolve_in(home, crate::environment::Scope::Lane(worker), OWNER_SCREEN_KEY,
+        crate::environment::process(OWNER_SCREEN_KEY).as_deref())
+        .map(|r| matches!(r.value.trim(), "1" | "true" | "yes" | "on"))
+        .unwrap_or(false)
+}
+
 /// `None` for a headless launch: there is no window, so the sentence would be a
 /// lie about the one state where it is easiest to believe.
 fn headed_launch_pointer(headless: bool, minimized: bool, profile: &str) -> Option<String> {
@@ -2566,15 +2627,7 @@ pub(crate) fn profile_jar(dir: &std::path::Path) -> Option<crate::integrations::
 /// AMUX_BROWSER_DEFAULT_PROFILE (process env, then worker > group > global),
 /// else the registry's primary profile, else `default`.
 pub(crate) fn default_browser_profile(worker: &str) -> (String, &'static str) {
-    let scoped = std::env::var("AMUX_BROWSER_DEFAULT_PROFILE").ok().filter(|v| !v.trim().is_empty()).or_else(|| {
-        (!worker.is_empty()).then(|| {
-            crate::api::session_verbs::scoped_setting_in(
-                &crate::api::session_verbs::home(),
-                worker,
-                "AMUX_BROWSER_DEFAULT_PROFILE",
-            )
-        }).flatten()
-    });
+    let scoped = crate::environment::resolve(crate::environment::Scope::Lane(worker), "AMUX_BROWSER_DEFAULT_PROFILE");
     let reg = chrome::registry_load(&chrome::amux_home());
     crate::integrations::browser_logins::default_profile_for(scoped, &reg)
 }
@@ -3959,11 +4012,22 @@ pub(crate) async fn drive(state: &AppState, session: &str, verb: &str, body: Val
     drive_status(state, session, verb, body).await.map_err(|(_, e)| e)
 }
 
+tokio::task_local! {
+    /// Set while the server drives the browser itself ([`drive_status`]), so
+    /// the outbound gate can tell its own publishers from a worker's request.
+    static SERVER_DRIVE: ();
+}
+
 /// [`drive`] with the reply's status kept beside the error, so a caller can
 /// pass a refusal on as one (a 409 for a profile another session holds)
 /// instead of reporting it as amux failing (AF-1065). A failure before any
 /// reply carries 502.
 pub(crate) async fn drive_status(state: &AppState, session: &str, verb: &str, body: Value)
+    -> Result<Value, (StatusCode, String)> {
+    SERVER_DRIVE.scope((), drive_status_inner(state, session, verb, body)).await
+}
+
+async fn drive_status_inner(state: &AppState, session: &str, verb: &str, body: Value)
     -> Result<Value, (StatusCode, String)> {
     let bad = |e: String| (StatusCode::BAD_GATEWAY, e);
     let mut headers = HeaderMap::new();
@@ -4139,6 +4203,16 @@ async fn action_inner(
         Ok(x) => x,
         Err(r) => return r,
     };
+    // A worker's write into a site that messages people outside needs the
+    // owner's approval of that message first (api/outbound.rs). The server's
+    // own publishers (drive) hold their own approval.
+    if SERVER_DRIVE.try_with(|_| ()).is_err() {
+        if let Some(worker) = headers.get("x-amux-session").and_then(|v| v.to_str().ok()).map(str::trim).filter(|w| !w.is_empty()) {
+            if let Some(refused) = super::outbound::browser_gate(&state, worker, &page.url, &action, &body) {
+                return refused;
+            }
+        }
+    }
     crate::integrations::browser::touch_verb_for_session(&session);
     let ten = Duration::from_secs(10);
     let mut audit = action_audit_fields(&body, &page.url);
@@ -5231,6 +5305,22 @@ mod tests {
             .with_state(test_state())
     }
 
+    /// Owner, 12-11: worker clicks never land on the owner's screen. A
+    /// worker asking for a visible window is refused before any launch.
+    #[tokio::test]
+    async fn a_workers_visible_window_is_refused_before_launch() {
+        assert_eq!(start_desktop(true, false), DESKTOP_HEADLESS);
+        assert_eq!(start_desktop(false, true), DESKTOP_OWNER_SCREEN_MINIMIZED);
+        if std::env::var(OWNER_SCREEN_KEY).is_ok() {
+            return; // the process env would allow it; nothing to assert here
+        }
+        let (st, v, _) = send(&app(), "POST", "/api/browser/start",
+            Some(r#"{"session":"owner-screen-test-worker","profile":"owner-screen-test","headless":false,"url":"about:blank"}"#)).await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "{v}");
+        assert_eq!(v["code"], "owner_screen_refused", "{v}");
+        assert!(v["next"].as_str().unwrap_or("").contains(OWNER_SCREEN_KEY), "{v}");
+    }
+
     async fn send(
         app: &Router,
         method: &str,
@@ -6032,6 +6122,14 @@ mod tests {
             ),
             "{message}"
         );
+        // GitHub #468: the refusal names the profiles that do exist.
+        std::fs::create_dir_all(home.path().join("playwright-auth/profiles/ethan")).unwrap();
+        let (status, body) = start_failure_in(&missing, home.path());
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(body["error_code"], "browser_profile_missing");
+        assert_eq!(body["retryable"], false);
+        assert_eq!(body["profile"], "no-such-profile");
+        assert_eq!(body["profiles"], json!(["ethan"]));
         let wrapped = chrome::import_chrome_profile(home.path(), &chrome_dir, "no-such-profile")
             .unwrap_err()
             .context("while starting the browser");
