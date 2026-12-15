@@ -1015,8 +1015,10 @@ fn plan_attribution(conn: &rusqlite::Connection, now: i64) -> rusqlite::Result<A
     // watermark cannot be trusted: start from the beginning.
     let base = if fp == stored_fp && stored_wm <= max_rowid { stored_wm } else { 0 };
 
+    // NOT INDEXED: without it the planner scans the whole task='' index (every
+    // unattributed row, ~70 ms) instead of the rowid range past the watermark.
     let (lo, hi): (Option<i64>, Option<i64>) = conn.query_row(
-        "SELECT CAST(MIN(ts) AS INTEGER), CAST(MAX(ts) AS INTEGER) FROM token_ledger \
+        "SELECT CAST(MIN(ts) AS INTEGER), CAST(MAX(ts) AS INTEGER) FROM token_ledger NOT INDEXED \
          WHERE rowid > ?1 AND task='' AND session<>''",
         [base],
         |r| Ok((r.get(0)?, r.get(1)?)),
