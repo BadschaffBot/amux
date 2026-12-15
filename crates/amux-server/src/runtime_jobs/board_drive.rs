@@ -2671,12 +2671,36 @@ fn oldest_drainable_backlog(
     drainable_backlog_ids(conn, session, now)
         .into_iter()
         .find(|id| {
-            !continuation_gate
-                || bs::get_issue(conn, id).ok().flatten().is_some_and(|row| {
-                    bs::continuation_verdict(row.next_action.as_deref().unwrap_or(""))
-                        == bs::ContinuationVerdict::Ok
-                })
+            // CW-2983: backlog drain starts Execution too, so it takes the same
+            // version-bound failure gate as todo pickup (both driver and lease).
+            execution_admission_refusal(conn, id).is_none()
+                && (!continuation_gate
+                    || bs::get_issue(conn, id).ok().flatten().is_some_and(|row| {
+                        bs::continuation_verdict(row.next_action.as_deref().unwrap_or(""))
+                            == bs::ContinuationVerdict::Ok
+                    }))
         })
+}
+
+/// Version-bound failure admission for an Execution start. Returns the refusal
+/// reason, or None to admit. An unreadable history fails closed (`admit` holds).
+fn execution_admission_refusal(conn: &Connection, id: &str) -> Option<&'static str> {
+    let receipts = crate::db::attempts::receipts_for_card(conn, id).unwrap_or_else(|_| {
+        vec![super::pickup_admission::Receipt {
+            run_id: None,
+            version: None,
+            outcome: "failed".into(),
+        }]
+    });
+    let version = crate::db::attempts::card_version(conn, id).unwrap_or_default();
+    match super::pickup_admission::admit(
+        &receipts,
+        &version,
+        super::pickup_admission::Route::Execution,
+    ) {
+        super::pickup_admission::Admission::Refuse { reason } => Some(reason),
+        _ => None,
+    }
 }
 
 /// Promote the next genuinely runnable backlog card when this lane opted into
@@ -4767,17 +4791,7 @@ pub fn select_pickup_with(
         // loop and `admit` admits them regardless. A card that failed twice at
         // this exact version is refused; a revised card starts a fresh count.
         // An unreadable history fails closed (`admit` holds on it).
-        let receipts = crate::db::attempts::receipts_for_card(conn, id).unwrap_or_else(|_| {
-            vec![super::pickup_admission::Receipt {
-                run_id: None,
-                version: None,
-                outcome: "failed".into(),
-            }]
-        });
-        let version = crate::db::attempts::card_version(conn, id).unwrap_or_default();
-        if let super::pickup_admission::Admission::Refuse { reason } =
-            super::pickup_admission::admit(&receipts, &version, super::pickup_admission::Route::Execution)
-        {
+        if let Some(reason) = execution_admission_refusal(conn, id) {
             skipped.push(format!("{id} refused by pickup admission ({reason})"));
             admission_refused.push(reason);
             continue;
@@ -14468,6 +14482,19 @@ mod tests {
         assert_eq!(claimed(&select_pickup_with(&conn, "lane", 1_000_000.0, false)), Some("ADM-1"));
         add_attempt(&conn, 3, None, "abandoned");
         assert!(matches!(select_pickup_with(&conn, "lane", 1_000_000.0, false), Pickup::None { reason: "failure-history-uncertain", .. }));
+    }
+
+    #[test]
+    fn admission_backlog_drain_refuses_third_same_version_attempt() {
+        let conn = board_db();
+        admission_card(&conn);
+        conn.execute("UPDATE issues SET status='backlog' WHERE id='ADM-1'", []).unwrap();
+        let v = crate::db::attempts::card_version(&conn, "ADM-1").unwrap();
+        add_attempt(&conn, 1, Some(&v), "failed");
+        add_attempt(&conn, 2, Some(&v), "failed");
+        assert_eq!(oldest_drainable_backlog(&conn, "lane", 1_000_000.0, false), None);
+        conn.execute("UPDATE issues SET desc='SCOPE: revised' WHERE id='ADM-1'", []).unwrap();
+        assert_eq!(oldest_drainable_backlog(&conn, "lane", 1_000_000.0, false).as_deref(), Some("ADM-1"));
     }
 
     #[test]
