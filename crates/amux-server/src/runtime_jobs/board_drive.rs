@@ -9807,6 +9807,12 @@ pub(crate) async fn claim_card_from_outcome(
                 }
                 return Ok(crate::db::WriteOutcome { applied: false, events: vec![] });
             }
+            // Recheck admission inside the claim transaction: the failure
+            // history can change after selection, and direct claims skip it.
+            if let Some(reason) = execution_admission_refusal(conn, &card_s) {
+                tracing::info!(card = %card_s, %reason, "claim refused by execution admission");
+                return Ok(crate::db::WriteOutcome { applied: false, events: vec![] });
+            }
             let prior_owner = row.session.unwrap_or_default();
 
             let reassigned = !prior_owner.is_empty() && prior_owner != session_s;
@@ -14443,6 +14449,29 @@ mod tests {
             Pickup::None { reason, .. } => assert_eq!(reason, "failed-twice-same-version"),
             other => panic!("expected refusal, got {:?}", claimed(&other)),
         }
+    }
+
+    #[tokio::test]
+    async fn admission_claim_rechecks_failure_history_atomically() {
+        let (_dir, state, store) = drive_state();
+        store.write(|conn| {
+            admission_card(conn);
+            let v = crate::db::attempts::card_version(conn, "ADM-1").unwrap();
+            add_attempt(conn, 1, Some(&v), "failed");
+            assert_eq!(claimed(&select_pickup_with(conn, "lane", 1_000_000.0, false)), Some("ADM-1"));
+            add_attempt(conn, 2, Some(&v), "failed");
+            Ok(crate::db::WriteOutcome { applied: true, events: vec![] })
+        }).unwrap();
+        assert!(!claim_card(&state, "lane", "ADM-1").await);
+        assert_eq!(drive_status(&store, "ADM-1"), "todo");
+        assert_eq!(drive_events(&store, "task.claimed"), 0);
+        store.write(|conn| {
+            conn.execute("UPDATE issues SET status='backlog' WHERE id='ADM-1'", [])?;
+            Ok(crate::db::WriteOutcome { applied: true, events: vec![] })
+        }).unwrap();
+        assert!(!claim_card_from(&state, "lane", "ADM-1", "backlog").await);
+        assert_eq!(drive_status(&store, "ADM-1"), "backlog");
+        assert_eq!(drive_events(&store, "task.claimed"), 0);
     }
 
     #[test]
