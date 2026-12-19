@@ -1222,23 +1222,112 @@ const _LIST_VIEW_KEY = 'amux_list_view_v1';
 // the first is an iframe on this origin, so the shared localStorage record is
 // the page's, not the tab's: a tab starts clean and keeps its own copy in
 // sessionStorage under its tab id, beside the bar's per-tab address
-// (_CHROME_TAB_VIEW_KEY). The page itself, and the app reopened, still restore
-// the shared record. The tab id is read here rather than through _isInTab,
+// (_CHROME_TAB_VIEW_KEY). The page itself keeps its own too (below). The tab id is read here rather than through _isInTab,
 // which is declared further down and not yet initialised when this runs.
 const _LIST_VIEW_TAB_KEY = 'amux_list_view_v1:tab:';
+// The default a new tab starts from (Save as default, in the filters panel), and
+// the storage key of the tab you were in before the one you are opening: a new
+// tab with no default copies it. Both hold filters only, never search text.
+const _LIST_DEFAULT_KEY = 'amux_list_default_v1';
+const _LIST_LAST_TAB_KEY = 'amux_list_last_tab_key';
 const _listViewTabId = (() => { try { return new URLSearchParams(location.search).get('_tab'); } catch (e) { return null; } })();
-function _listViewStore() { return _listViewTabId !== null ? sessionStorage : localStorage; }
-function _listViewKey() { return _listViewTabId !== null ? _LIST_VIEW_TAB_KEY + _listViewTabId : _LIST_VIEW_KEY; }
+// EVERY PAGE IS A TAB, NOT ONLY THE IN-PAGE BAR'S IFRAMES (owner, 2026-11-21:
+// "a tab should be a representation of a current work stream ... the fact that
+// filters change across tabs can make you very distraught when you pull out").
+// A Mac app tab (Cmd-T), a native pane and a browser tab are each their own
+// page, and all of them read and wrote the one localStorage record: a new tab
+// opened on the last tab's pills, and a tab WebKit reloaded in the background
+// came back, behind the worker it had open, on whatever filter another tab set
+// last, so backing out of that worker showed someone else's list. The DOWNSIDE
+// of a shared record, kept here so nobody restores it as a convenience: a
+// filter is part of one work stream, and sharing it silently rewrites the view
+// of every other stream the next time it loads.
+// So a page keeps its own view in sessionStorage (per browser tab or webview,
+// survives a reload), and the localStorage record is only the last view used,
+// read by a page that has none of its own AND finds no other amux page open:
+// the app reopened, or a phone PWA the OS evicted (Ethan, 2026-09-24: views
+// "saved for that client"). With another page open, a new page starts clean.
+const _LIST_VIEW_PAGE_KEY = 'amux_list_view_v1:page';
+const _LIST_VIEW_ALIVE_PREFIX = 'amux_page_alive:';
+// Hidden pages run timers about once a minute, so a beat this old is still a
+// live page; a closed one removes its beat on pagehide.
+const _LIST_VIEW_ALIVE_MS = 3 * 60 * 1000;
+const _listViewPageId = Math.random().toString(36).slice(2) + Date.now().toString(36);
+function _listViewOtherPageOpen() {
+  const now = Date.now();
+  try {
+    for (let i = 0; i < localStorage.length; i++) {
+      const k = localStorage.key(i);
+      if (!k || !k.startsWith(_LIST_VIEW_ALIVE_PREFIX) || k === _LIST_VIEW_ALIVE_PREFIX + _listViewPageId) continue;
+      const ts = parseInt(localStorage.getItem(k) || '0', 10);
+      if (now - ts < _LIST_VIEW_ALIVE_MS) return true;
+      localStorage.removeItem(k);   // a page that died without pagehide
+      i--;
+    }
+  } catch (e) { console.warn('[list-view] could not read which amux pages are open; this page starts clean', e); return true; }
+  return false;
+}
+function _listViewBeat() {
+  try { localStorage.setItem(_LIST_VIEW_ALIVE_PREFIX + _listViewPageId, String(Date.now())); } catch (e) { console.warn('[list-view] page heartbeat not written', e); }
+}
+function _listViewStore() { return sessionStorage; }
+function _listViewKey() { return _listViewTabId !== null ? _LIST_VIEW_TAB_KEY + _listViewTabId : _LIST_VIEW_PAGE_KEY; }
 let _listViewSaved = '';
 function _listViewSnapshot() {
   return JSON.stringify({ tag: activeTag || '', hidden: [...hiddenTags].sort(),
     providers: [...filterProviders].sort(), models: [...filterModels].sort(),
     statuses: [...filterStatuses].sort(), q: searchQuery || '', logs: !!logSearchMode });
 }
+// The filters a new tab inherits: tag, hidden tags, providers, models, statuses.
+// Search text and logs mode stay with the tab that set them.
+function _listFiltersOf(v) {
+  const arr = x => Array.isArray(x) ? x.filter(y => typeof y === 'string') : [];
+  return { tag: typeof v.tag === 'string' ? v.tag : '', hidden: arr(v.hidden), providers: arr(v.providers),
+    models: arr(v.models), statuses: arr(v.statuses) };
+}
+function _listDefaultRead() {
+  try { const v = JSON.parse(localStorage.getItem(_LIST_DEFAULT_KEY) || 'null'); return v && typeof v === 'object' ? v : null; }
+  catch (e) { console.warn('[list-view] saved default unreadable; new tabs start from the tab you came from', e); return null; }
+}
+// A new tab's starting filters: the saved default, else the tab you were in
+// before it (this browser tab's record), else nothing.
+function _listSeed() {
+  const d = _listDefaultRead();
+  if (d) return { from: 'default', v: d };
+  let last = null;
+  try { last = sessionStorage.getItem(_LIST_LAST_TAB_KEY); } catch (e) { last = null; }
+  if (!last) return null;
+  try { const v = JSON.parse(sessionStorage.getItem(last) || 'null'); if (v && typeof v === 'object') return { from: 'last_tab', v }; }
+  catch (e) { console.warn('[list-view] last tab\'s view unreadable; new tab starts clean', e); }
+  return null;
+}
+// The record a tab's view lives under: the page's own, or the tab's iframe copy.
+function _listKeyOfTab(id) {
+  return id === _chromePageId ? _LIST_VIEW_PAGE_KEY : _LIST_VIEW_TAB_KEY + id;
+}
 function _restoreListView() {
-  let v = null;
+  let v = null, verdict = 'own_view';
   try { v = JSON.parse(_listViewStore().getItem(_listViewKey()) || 'null'); } catch (e) { v = null; }
+  if (!v && _listViewTabId === null && !_listViewOtherPageOpen()) {
+    try { v = JSON.parse(localStorage.getItem(_LIST_VIEW_KEY) || 'null'); } catch (e) { console.warn('[list-view] last view unreadable', e); v = null; }
+    verdict = v ? 'reopened_last_view' : 'none_saved';
+  } else if (!v) {
+    const seed = _listSeed();
+    if (seed) { v = _listFiltersOf(seed.v); verdict = 'seeded_' + seed.from; }
+    else verdict = 'new_tab_clean';
+  }
   _applyListView(v);
+  // A seeded tab writes its copy now, so a reload keeps the filters it started with.
+  if (verdict.startsWith('seeded_')) { try { _listViewStore().setItem(_listViewKey(), _listViewSnapshot()); } catch (e) { console.warn('[list-view] seeded filters not kept; a reload starts from the default again', e); } }
+  // The page's own copy now holds whatever it started on, so a reload keeps it.
+  if (v && _listViewTabId === null) _listViewSaved = '';
+  if (_listViewTabId === null) {
+    _listViewBeat();
+    setInterval(_listViewBeat, 30000);
+    window.addEventListener('pagehide', () => { try { localStorage.removeItem(_LIST_VIEW_ALIVE_PREFIX + _listViewPageId); } catch (e) { console.warn('[list-view] page heartbeat not removed', e); } });
+    window.addEventListener('pageshow', _listViewBeat);
+  }
+  try { amuxTrack('list_view_restored', {verdict, in_tab_bar: _listViewTabId !== null, measured: true, n_considered: 1}); } catch (e) { console.warn('[list-view] restore beacon failed', e); }
 }
 function _applyListView(v) {
   if (!v || typeof v !== 'object') return;
@@ -1257,6 +1346,8 @@ function _saveListView() {
   if (snap === _listViewSaved) return;
   _listViewSaved = snap;
   try { _listViewStore().setItem(_listViewKey(), snap); } catch (e) {}
+  // The last view used, for the app reopened; no open page reads it.
+  if (_listViewTabId === null) { try { localStorage.setItem(_LIST_VIEW_KEY, snap); } catch (e) { console.warn('[list-view] last view not saved for the app reopened', e); } }
 }
 // Closing the first tab of the in-page tab bar moves this page to the next
 // tab's place (_chromeCloseTab): its list view comes too, or the page would
@@ -1666,8 +1757,15 @@ function resetZoom() { _zoomLevel = 100; _applyZoom(); }
 // app, which puts its other windows at this level too (View > Zoom All
 // Windows). The app's menu zoom shares natively, and the app applies a level
 // through _applyZoom, which does not share, so nothing echoes.
-function _zoomShare() {
-  try { window.webkit.messageHandlers.amuxZoom.postMessage(_zoomLevel); } catch (e) {}
+// A reset (`all`) reaches every window and tab even with that switch off, so
+// one tab can be zoomed alone and Reset still puts them all back (Ethan,
+// 2026-11-28). The Settings window is a page of its own, so its + and − zoom
+// every window too. An app without amuxZoomAll gets the plain share.
+function _zoomShare(all) {
+  const h = window.webkit && window.webkit.messageHandlers;
+  if (!h) return;
+  const wide = all || (typeof _settingsWindowMode === 'function' && _settingsWindowMode());
+  try { ((wide && h.amuxZoomAll) || h.amuxZoom).postMessage(_zoomLevel); } catch (e) {}
 }
 if (_zoomLevel !== 100) _applyZoom();
 // Keyboard shortcuts: Cmd/Ctrl +/- for zoom.
@@ -1689,7 +1787,7 @@ document.addEventListener('keydown', function(e) {
   if (isPlus) zoomIn();
   else if (isMinus) zoomOut();
   else resetZoom();
-  _zoomShare();
+  _zoomShare(isZero);
 });
 
 // Connection & offline state
@@ -2254,7 +2352,7 @@ function showConnHistory() {
         + '</div>'
         + '<span class="conn-clip-age">' + (age < 1 ? 'just now' : age + 'm ago') + '</span>'
         // An unreadable clip has nothing to send again; it can only be deleted.
-        + (c.state === 'unreadable' ? '' : ' <button type="button" class="btn conn-op-retry" onclick="_dictRetry(\'' + escJs(c.id) + '\');document.getElementById(\'conn-hist-modal\')?.remove();" title="Send this recording again">Send again</button>')
+        + (_dictNoResend(c) ? '' : ' <button type="button" class="btn conn-op-retry" onclick="_dictRetry(\'' + escJs(c.id) + '\');document.getElementById(\'conn-hist-modal\')?.remove();" title="Send this recording again">Send again</button>')
         + '</div>';
     }).join('');
     pendingHtml = '<div style="margin-top:var(--space-2-5);padding-top:var(--space-2);border-top:1px solid var(--border);">'
@@ -2442,18 +2540,24 @@ function _cloudOfferCheckLongJob() {
 }
 
 async function _cloudOfferTry(trigger, worker) {
+  // Each refusal is recorded on the verdict by name, so a missing offer says
+  // which gate held it rather than reading the same as "never tried".
+  const skip = why => { if (window._cloudOfferVerdict) window._cloudOfferVerdict.skipped = trigger + ':' + why; };
   if (!_cloudOfferOwner || document.getElementById('cloud-offer')) return;
   const st = await _cloudOfferLoad();
-  if (!st || st.dismissed || st[trigger] || document.getElementById('cloud-offer')) return;
+  if (!st) return skip('pref_unreadable');
+  if (st.dismissed || st[trigger]) return skip(st.dismissed ? 'dismissed' : 'already_offered');
+  if (document.getElementById('cloud-offer')) return;
   const setup = document.getElementById('apikey-setup-modal');
-  if (setup && setup.style.display === 'flex') return;   // first run comes first
+  if (setup && setup.style.display === 'flex') return skip('setup_open');   // first run comes first
   // Not over an open file or worker: it covered the markdown editor's text on a phone
   // (2026-10-31). Left unmarked, so it is offered again on the next trigger.
-  if (document.querySelector('#file-overlay.active, #peek-overlay.active')) return;
+  if (document.querySelector('#file-overlay.active, #peek-overlay.active')) return skip('overlay_open');
   // Not over Home either: it is a pitch about running workers on servers, made
   // to someone who came to say what they want (docs/design/intent-first.md).
   // Unmarked, so the fleet view can still offer it later.
-  if (document.body.classList.contains('intent-simple') || !window._homeChoiceSettled || _HOME_VIEWS[activeView]) return;
+  if (document.body.classList.contains('intent-simple') || !window._homeChoiceSettled || _HOME_VIEWS[activeView]) return skip('home');
+  if (window._cloudOfferVerdict) delete window._cloudOfferVerdict.skipped;
   _cloudOfferMark(trigger);
   _cloudOfferShow(trigger, worker);
 }
@@ -3760,7 +3864,7 @@ function _uiComponentCheck(root = document) {
 
 // AF-749: measure open dialogs against the keyboard-visible viewport. Keep
 // diagnostics free of dialog text (worker messages and credentials live here).
-const _dialogSelector = '#psf-body,.amux-dialog-backdrop,.amux-workspace-dialog,#cmd-history-modal,#filters-modal,#saved-messages-modal,#skill-edit-modal,#file-overlay,#mdai-overlay,#channel-drawer,#board-detail-overlay,#apikey-setup-modal,#upgrade-modal,#video-overlay,.modal-backdrop,.edit-overlay,.queue-overlay,.board-edit-overlay,.map-modal,.modal-overlay,#conn-hist-modal,#team-scope-modal,#jrnl-config-overlay,#peek-lookup-modal,[data-ical-modal],.chip-picker-overlay,.tts-overlay,.focus-overlay,.conn-picker-overlay,.mdai-picker-overlay';
+const _dialogSelector = '#psf-body,.amux-dialog-backdrop,.amux-workspace-dialog,#cmd-history-modal,#filters-modal,#saved-messages-modal,#skill-edit-modal,#file-overlay,#mdai-overlay,#board-detail-overlay,#apikey-setup-modal,#upgrade-modal,#video-overlay,.modal-backdrop,.edit-overlay,.queue-overlay,.board-edit-overlay,.map-modal,.modal-overlay,#conn-hist-modal,#team-scope-modal,#jrnl-config-overlay,#peek-lookup-modal,[data-ical-modal],.chip-picker-overlay,.tts-overlay,.focus-overlay,.conn-picker-overlay,.mdai-picker-overlay';
 function _modalLayoutCheck() {
   const viewport = window.visualViewport;
   const top = viewport?.offsetTop || 0, height = viewport?.height || innerHeight;
@@ -3986,17 +4090,23 @@ function _dialogReachCheck(root) {
   refresh();
 })();
 
-// Modal: replaces confirm() / alert() — both blocked in PWA standalone mode
+// Modal: replaces confirm() / alert() / prompt(), all blocked in PWA standalone
+// mode (the iOS app's web view returns from them with no box shown). Every
+// dashboard dialog goes through these; tests/dashboard_assets.rs fails on a
+// native call.
 let _modalResolve = null;
 function _modalBgClick(e) { if (e.target === document.getElementById('modal-backdrop')) _modalClose(false); }
 function _modalClose(val) {
   document.getElementById('modal-backdrop').classList.remove('open');
+  document.querySelector('#modal-backdrop .modal-box')?.classList.remove('modal-form');
+  document.getElementById('modal-msg')?.classList.remove('modal-text');
   if (_modalResolve) { _modalResolve(val); _modalResolve = null; }
 }
 function showConfirm(msg, confirmLabel = 'Confirm', danger = false) {
   return new Promise(resolve => {
     _modalResolve = resolve;
-    document.getElementById('modal-msg').textContent = msg;
+    const m = document.getElementById('modal-msg');
+    m.textContent = msg; m.classList.add('modal-text');
     const btns = document.getElementById('modal-btns');
     btns.innerHTML = `
       <button class="btn ${danger ? 'danger' : 'primary'}" onclick="_modalClose(true)">${confirmLabel}</button>
@@ -4007,7 +4117,8 @@ function showConfirm(msg, confirmLabel = 'Confirm', danger = false) {
 function showAlert(msg) {
   return new Promise(resolve => {
     _modalResolve = resolve;
-    document.getElementById('modal-msg').textContent = msg;
+    const m = document.getElementById('modal-msg');
+    m.textContent = msg; m.classList.add('modal-text');
     const btns = document.getElementById('modal-btns');
     btns.innerHTML = `<button class="btn primary" onclick="_modalClose(true)">OK</button>`;
     document.getElementById('modal-backdrop').classList.add('open');
@@ -4029,15 +4140,21 @@ function showFormModal(title, innerHTML, confirmLabel = 'Save') {
   return new Promise(resolve => {
     _modalResolve = resolve;
     document.getElementById('modal-msg').innerHTML =
-      '<div style="font-weight:700;font-size:var(--fs-2xl);margin-bottom:var(--space-3);">' + esc(title) + '</div>' + innerHTML;
+      '<div style="font-weight:700;font-size:var(--fs-2xl);margin-bottom:var(--space-3);white-space:pre-line;">' + esc(title) + '</div>' + innerHTML;
     document.getElementById('modal-btns').innerHTML =
       `<button class="btn primary" onclick="_modalClose(true)">${esc(confirmLabel)}</button>` +
       `<button class="btn" onclick="_modalClose(false)">Cancel</button>`;
+    // A form scrolls as one page, its buttons after the last field, so a
+    // phone keeps the whole height for the form (owner, 2026-11-22). A
+    // confirm or alert keeps its buttons pinned below a scrolling message.
+    document.querySelector('#modal-backdrop .modal-box').classList.add('modal-form');
     document.getElementById('modal-backdrop').classList.add('open');
   });
 }
-// Single-line prompt on the same chrome. Resolves the string, or null if cancelled.
-async function showPrompt(msg, placeholder = '', value = '') {
+// Single-line prompt on the same chrome. Resolves the string, or null if
+// cancelled. `value` is the prefilled default. The answer is trimmed unless
+// opts.trim is false, which returns exactly what was typed, as prompt() did.
+async function showPrompt(msg, placeholder = '', value = '', opts = {}) {
   // Focused, and Enter submits: a prompt you must click into and then click
   // OK on invited pressing OK on an empty box (the bulk-delete "Delete
   // cancelled" report, 2026-09-24).
@@ -4048,7 +4165,8 @@ async function showPrompt(msg, placeholder = '', value = '') {
   setTimeout(() => { const i = document.getElementById('modal-prompt-input'); if (i) { i.focus(); if (value) i.select(); } }, 30);
   const ok = await shown;
   if (!ok) return null;
-  return (document.getElementById('modal-prompt-input')?.value || '').trim();
+  const typed = document.getElementById('modal-prompt-input')?.value || '';
+  return opts.trim === false ? typed : typed.trim();
 }
 
 // ── Bulk actions modal ──
@@ -4735,13 +4853,19 @@ async function _syncOneUpload(item, onProgress) {
       if (!f.path || !f.url) await _runUpload(f, {render:() => { if (onProgress) onProgress(f); }});
       if (!f.path || !f.url) throw new Error(f.error || 'Server has not confirmed this file');
     } else {
-      const fd = new FormData();
-      fd.append('dir', current.dir);
-      fd.append('file', current.blob, current.name);
-      const response = await fetch(API + '/api/fs/upload', {
-        method:'POST', body:fd, _skipOutbox:true, signal:AbortSignal.timeout(30000)});
-      const result = await response.json();
-      if (!response.ok || !(result.saved || []).length) throw new Error('Server has not confirmed this file');
+      // A row queued before the IDB chunk store (kept under upload_queue, the
+      // whole file as one Blob). It goes through the same chunked upload as
+      // every other file now, the one upload path (primitive integrity audit
+      // P1), rather than a single multipart POST to /api/fs/upload. The bytes
+      // are already on this device, so the row is not copied again
+      // (noLocalCopy); it leaves the old store only once finish confirms it.
+      const blob = current.blob;
+      if (!blob) throw new Error('This queued file has no bytes left on this device');
+      const f = {id:current.id, surface:'directory', dir:current.dir || '', name:current.name || 'upload.bin',
+        file:new File([blob], current.name || 'upload.bin', {type:current.mime || blob.type || ''}),
+        noLocalCopy:true, chunk:0};
+      await _runUpload(f, {render:() => { if (onProgress) onProgress(f); }});
+      if (!f.path || !f.url) throw new Error(f.error || 'Server has not confirmed this file');
     }
     await _upqRemove(item.id);
   };
@@ -4851,6 +4975,7 @@ function setOnline(val) {
   if (!val) _liveSSE = false;
   updateConnectionStatus();
   if (!was && val) {
+    setTimeout(() => _outboxServerBack('online'), 0);
     // The visible sync checklist is the receipt; a toast would cover its rows.
     if (!offlineQueue.length && !drafts.length) showToast('Reconnected');
     // A RECONNECT WITH A BACKLOG SHOWS THE CHECKLIST (Ethan, 2026-09-24: "when
@@ -4888,6 +5013,46 @@ function setOnline(val) {
 let _syncBackoffMs = 0;
 const _SYNC_MIN_MS = 2000, _SYNC_MAX_MS = 60000;
 function _syncBackoffReset() { _syncBackoffMs = 0; }
+// THE SERVER ANSWERING AGAIN IS THE SIGNAL TO RESEND (Ethan, 2026-11-28 12:42:
+// "make sure messages and anything that weren't sent, upon connection to
+// server are automatically resent"). A server restart or a dropped tunnel
+// leaves the browser online: no `online` event, and one failed send does not
+// latch the page offline, so nothing drained the outbox but the retry
+// backoff, up to _SYNC_MAX_MS later. The event stream reopening, or a read
+// succeeding after a failed one, now resends at once.
+//
+// A MESSAGE THE SERVER NEVER SAW IS NOT A DECISION FOR A PERSON. Five failed
+// attempts mark a send "Never reached the server" (needs_decision
+// 'unreached') and the retry loop stops on it. The backoff makes five
+// attempts in about 62 s, so any outage longer than a minute left every
+// message typed during it waiting for a Retry click after the server was
+// back (measured 2026-11-28, e2e/outbox-server-reconnect.spec.ts, the long
+// outage case: not delivered 2 min after reconnect). It carries a msg_id the
+// server de-duplicates by, so the reconnect sends it again.
+function _outboxUnreachedResendable(q) {
+  return _outboxIsMessage(q) && q.needs_decision === 'unreached' && !_outboxServerAnswered(q)
+    && !!_outboxMessageId(q) && !_outboxActive.has(q.id);
+}
+let _outboxServerBackAt = 0;
+function _outboxServerBack(source) {
+  const unreached = offlineQueue.filter(_outboxUnreachedResendable).length;
+  const pending = unreached || offlineQueue.some(q => q.state !== 'blocked' || _outboxUncertainMessage(q)) || drafts.length
+    || _uploadSyncPending || _dictSyncPending || _outboxOwnedMissing() > 0;
+  if (!pending || !online || navigator.onLine === false) return false;
+  // One resend per reconnect: the stream, a read and the online edge can all report it.
+  if (Date.now() - _outboxServerBackAt < 3000) return false;
+  _outboxServerBackAt = Date.now();
+  _syncBackoffReset();
+  clearTimeout(_syncRetryTimer);
+  _outboxDiagnostic('outbox_resent_on_server_back', { source, queued: offlineQueue.length, unreached_rearmed: unreached,
+    measured: true, n_considered: offlineQueue.length });
+  const go = () => runSyncBanner(true);
+  if (!unreached) { go(); return true; }
+  _mutateQueue(current => current.forEach(q => {
+    if (_outboxUnreachedResendable(q)) _outboxRearmUnreached(q, 'server_back');
+  })).then(go, go);
+  return true;
+}
 function _scheduleSyncRetry() {
   clearTimeout(_syncRetryTimer);
   const pending = offlineQueue.some(q => q.state !== 'blocked' || _outboxUncertainMessage(q)) || drafts.length || _uploadSyncPending
@@ -5647,17 +5812,31 @@ function _outboxNeedsDecision(q) {
 function _outboxServerAnswered(q) {
   return !!(q.refused_status || /^(?:Error: )?[1-5]\d\d\b/.test(String(q.error || '')));
 }
+function _outboxServerReachable(now = Date.now()) {
+  return (typeof _liveSSE !== 'undefined' && _liveSSE) || (typeof _lastDataTime !== 'undefined' && now - (_lastDataTime || 0) < 30000);
+}
 function _outboxBlockedMessageDecision(q, now = Date.now()) {
   // Without a msg_id a resend could paste twice, so it waits for the reader.
   if (_outboxServerAnswered(q) || !_outboxMessageId(q)) return _outboxMarkDecision(q, 'refused', now);
   if ((q.attempts || 0) < 5) return _outboxRearmUnreached(q, 'no_server_answer');
+  // The server is answering this page right now (its event stream is live, or a
+  // read came back in the last 30 s), so a send that failed to reach it is a
+  // transient failure, not a decision for a person. Measured 2026-11-28 (e2e
+  // outbox-server-reconnect, the long outage case): the first resend after the
+  // server came back failed with "Failed to fetch" on a connection left over
+  // from the outage, that was attempt 6, and the message waited for a Retry
+  // click with the server up. It keeps its msg_id, so the server de-duplicates.
+  if (_outboxServerReachable(now)) return _outboxRearmUnreached(q, 'server_reachable');
   return _outboxMarkDecision(q, 'unreached', now);
 }
 function _outboxRearmUnreached(q, why) {
   try { _outboxDiagnostic('outbox_unanswered_send_rearmed', {id: q.id, msg_id: _outboxMessageId(q), why,
     error: String(q.error || '').slice(0, 120), attempts: q.attempts || 0, measured: true, n_considered: 1}); } catch (_) {}
+  // A rearm because the server answers again starts the count over: the
+  // delivery pass gives up, without sending, on anything at 5 attempts, so
+  // keeping the count made a rearm that never sent (blocked, rearmed, blocked).
   return Object.assign(q, {needs_decision: '', state: 'pending', delivery_uncertain: false,
-    attempts: why === 'mislabelled_refused' ? 0 : (q.attempts || 0)});
+    attempts: ['mislabelled_refused', 'server_reachable', 'server_back'].includes(why) ? 0 : (q.attempts || 0)});
 }
 function _outboxMarkDecision(q, reason, now = Date.now()) {
   Object.assign(q, {needs_decision: reason, state: 'blocked', delivery_uncertain: false,
@@ -5933,6 +6112,7 @@ async function apiCall(url, options) {
     // correctly: the outbox only intercepts POST/PATCH/PUT/DELETE, so a
     // successful GET really did reach the server.
     if (_isLocallyQueued(r)) return null;
+    if (consecutiveFailures > 0) setTimeout(() => _outboxServerBack('api_recovered'), 0);
     consecutiveFailures = 0;
     // No _warnIgnoredFields call here: apiCall goes through fetch, which the
     // watch at the top of this file already wraps. Calling it here too would
@@ -6071,7 +6251,8 @@ const _origFetch = window.fetch.bind(window);
 // Never queue interactive/ephemeral endpoints: telemetry, speed tests, live
 // terminal keystrokes, uploads (bodies too big for localStorage), login and
 // tunnel flows, and request/response helpers whose answer the UI needs NOW.
-// `files/mdai/run` joined this list for BOTH of the reasons the comment above
+// `mdai/run` (spelled `files/mdai/run` until the engine moved to /api/mdai;
+// both spellings stay listed) joined this list for BOTH of the reasons the comment above
 // gives, and it is the clearest case of each (AF-371).
 //
 // ANSWER NEEDED NOW: an mdai run's whole product is the output the panel is
@@ -6112,7 +6293,12 @@ const _origFetch = window.fetch.bind(window);
 // four days, none in the request log, each press held 30 s at "accepted"
 // (press_busy_released_unsettled), and the workers stayed. A delete now goes
 // to the server or says it did not.
-const _OUTBOX_SKIP = /\/api\/(sessions\/[^/?#]+\/delete(?:[?#]|$)|email\/(?:approve|reject)\/|connectors\/[^/]+\/(?:auth|token|test)(?:[?#]|$)|connection\/|client-debug|speedtest|tts|lookup|sql|suggest-branch|terminal\/|upload|fs\/upload|sessions\/login\/|tunnel\/|push\/test|browser|files\/mdai\/(?:run|chat)(?:[?#]|$)|history\/ask|config\/cross-group|gateway\/switch-org)/;
+// `palette/visit` and `palette/history/import` joined 2026-11-24: a Cmd-K
+// visit is a ranking hint that is also counted locally (_NAV.usage), so offline
+// it is dropped, not queued. Queued, three visits sat in the outbox beside a
+// person's real edits and sends, and LC-OFFLINE-ROUNDTRIP counted 8 held
+// operations where it made 5 (AF-1392, red on every scheduled run since 278d16114).
+const _OUTBOX_SKIP = /\/api\/(palette\/(?:visit|history\/import)(?:[?#]|$)|sessions\/[^/?#]+\/delete(?:[?#]|$)|email\/(?:approve|reject)\/|connectors\/[^/]+\/(?:auth|token|test)(?:[?#]|$)|connection\/|client-debug|speedtest|tts|lookup|sql|suggest-branch|terminal\/|upload|fs\/upload|sessions\/login\/|tunnel\/|push\/test|browser|(?:files\/)?mdai\/(?:run|chat)(?:[?#]|$)|history\/ask|config\/cross-group|gateway\/switch-org)/;
 const _OUTBOX_METHODS = { POST: 1, PATCH: 1, PUT: 1, DELETE: 1 };
 function _outboxQueueable(url, init) {
   if (!url || typeof url !== 'string') return false;
@@ -6142,7 +6328,7 @@ function _outboxAccepted() {
 // A worker delete queued before it joined the skip list is dropped the same
 // way: replayed days later it would remove a worker nobody is looking at, and
 // the person who pressed it has already seen the worker come back.
-const _OUTBOX_ANSWER_NOW = /\/api\/(?:files\/mdai\/(?:run|chat)(?:[?#]|$)|email\/(?:approve|reject)\/|sessions\/[^/?#]+\/delete(?:[?#]|$))/;
+const _OUTBOX_ANSWER_NOW = /\/api\/(?:(?:files\/)?mdai\/(?:run|chat)(?:[?#]|$)|email\/(?:approve|reject)\/|sessions\/[^/?#]+\/delete(?:[?#]|$))/;
 function _outboxDropAnswerNow() {
   let dropped = 0, considered = 0;
   return _mutateQueue(current => {
@@ -6625,6 +6811,51 @@ if (_notifDesktopPrefs()) {
   try { _notifDesktopPrefs().postMessage({ op: 'get' }); } catch (e) { console.warn('amux: could not ask the app for its notification switch', e); }
 }
 let _notifBanners = localStorage.getItem('amux_notif_banners') !== '0';  // in-app pop-ups, default on
+// Device notifications only while amux is NOT in front (default on). In front,
+// the in-app pop-up already shows the event, so a lock-screen notification is
+// noise (owner, 2026-11-22). Covers both the page's own notifications and the
+// server's web pushes, via the presence report below.
+let _notifBgOnly = localStorage.getItem('amux_notif_bg_only') !== '0';
+// What this device notifies about. A muted kind still lands in the bell list,
+// read, but raises no pop-up and no device notification. "Started working" is
+// off by default: a worker starting is the expected result of what you just did.
+const _NOTIF_KINDS = [
+  { key: 'needs_input', label: 'Needs input or is waiting' },
+  { key: 'blocked',     label: 'Blocked on a permission prompt' },
+  { key: 'finished',    label: 'Finished a task' },
+  { key: 'goal',        label: 'Met its goal' },
+  { key: 'stopped',     label: 'Stopped' },
+  { key: 'started',     label: 'Started working', off: true },
+  { key: 'activity',    label: 'Gets an automatic action (schedule, compaction, restart)' },
+];
+let _notifKindPrefs = {};
+try { _notifKindPrefs = JSON.parse(localStorage.getItem('amux_notif_kinds') || '{}') || {}; } catch (e) { _notifKindPrefs = {}; }
+function _notifKindOn(kind) {
+  if (!kind) return true;
+  if (kind in _notifKindPrefs) return !!_notifKindPrefs[kind];
+  const k = _NOTIF_KINDS.find(x => x.key === kind);
+  return !(k && k.off);
+}
+function _notifSetKind(kind, on) {
+  _notifKindPrefs[kind] = !!on;
+  localStorage.setItem('amux_notif_kinds', JSON.stringify(_notifKindPrefs));
+  const k = _NOTIF_KINDS.find(x => x.key === kind);
+  showToast((k ? k.label : kind) + ': ' + (on ? 'notify' : 'muted'));
+}
+function _notifRenderKinds() {
+  const box = document.getElementById('notif-kinds-list');
+  if (!box) return;
+  box.innerHTML = _NOTIF_KINDS.map(k =>
+    '<label class="notif-kind-row"><input type="checkbox" data-notif-kind="' + k.key + '"'
+    + (_notifKindOn(k.key) ? ' checked' : '') + ' onchange="_notifSetKind(this.dataset.notifKind,this.checked)">'
+    + '<span>' + esc(k.label) + '</span></label>').join('');
+}
+// "In front" means a person is looking at this window: visible AND focused. A
+// visible desktop window behind another app is not in front.
+function _amuxInFront() {
+  if (document.visibilityState !== 'visible') return false;
+  try { return typeof document.hasFocus !== 'function' || document.hasFocus(); } catch (e) { return true; }
+}
 let _notifItems = JSON.parse(localStorage.getItem('amux_notif_items') || '[]').slice(0, 100);
 let _notifUnread = _notifItems.filter(n => !n.read).length;
 let _notifPanelOpen = false;
@@ -6703,13 +6934,35 @@ function _notifShowBanner(icon, title, body, session, card) {
   if (container.children.length > 4) container.firstElementChild.remove();
 }
 
-function _notifPush(icon, title, body, session, card) {
-  _notifItems.unshift({ icon, title, body, session: session || '', card: card || '', ts: Date.now(), read: false });
+// Why this notification should stay quiet (only the bell list records it), or
+// '' to raise it. Muted kind, or the worker it is about is the one open in
+// front of you: you are watching it start or stop, a pop-up adds nothing.
+function _notifQuietReason(session, kind) {
+  if (!_notifKindOn(kind)) return 'kind_muted';
+  if (session && typeof peekSession !== 'undefined' && peekSession === session && _amuxInFront()) return 'viewing_worker';
+  return '';
+}
+
+function _notifPush(icon, title, body, session, card, kind) {
+  const quiet = _notifQuietReason(session, kind);
+  _notifItems.unshift({ icon, title, body, session: session || '', card: card || '', ts: Date.now(), read: !!quiet });
   _notifSave();
   _notifUpdateBadge();
-  _notifShowBanner(icon, title, body, session, card);
   if (_notifPanelOpen) _notifRenderPanel();
-  _notifFireNative(title, body, session, card);
+  if (quiet) {
+    try { _interactionDiagnostic({ kind: 'notification', verdict: 'notification_quiet', reason: quiet, notification_kind: kind || '', measured: true, n_considered: 1 }); } catch (e) { console.warn('amux: notification_quiet diagnostic failed', e); }
+    return;
+  }
+  _notifShowBanner(icon, title, body, session, card);
+  _notifFireNative(title, body, session, card, _notifSharedTag(kind, session));
+}
+
+// The tag a notification shares with the server's web push for the same
+// event, so a device that gets both (a desktop browser with amux in a
+// background tab: the page sees the goal met AND goal_keeper pushes it) shows
+// one. Must match goal_keeper.rs notify_met_once's `goal-met:{name}`.
+function _notifSharedTag(kind, session) {
+  return kind === 'goal' && session ? 'goal-met:' + session : '';
 }
 
 // One device alert per transition, however many tabs are open. Each tab runs
@@ -6732,16 +6985,26 @@ function _notifClaimOnce(sig) {
   return Promise.resolve(claim());
 }
 
-async function _notifFireNative(title, body, session, card) {
+async function _notifFireNative(title, body, session, card, sharedTag) {
   if (!amuxNotifyAllowed('native')) return;
   if (typeof Notification === 'undefined' || Notification.permission !== 'granted') return;
+  // In front, the in-app pop-up is the notification (when pop-ups are off, the
+  // bell list still has it). Reported once a minute like any suppression.
+  if (_notifBgOnly && _amuxInFront()) {
+    const now = Date.now();
+    if (!_notifSuppressedAt.in_front || now - _notifSuppressedAt.in_front > 60000) {
+      _notifSuppressedAt.in_front = now;
+      try { _interactionDiagnostic({ kind: 'notification', verdict: 'notification_suppressed', notification_kind: 'native', reason: 'app_in_front', measured: true, n_considered: 1 }); } catch (e) { console.warn('amux: notification_suppressed diagnostic failed', e); }
+    }
+    return;
+  }
   if (!(await _notifClaimOnce(title + '|' + (body || '') + '|' + (session || '')))) {
     try { amuxTrack('notif_native_deduped', { measured: true, n_considered: 1 }); } catch (e) {}
     return;
   }
   const opts = {
-    body, icon: '/icon-192.png', badge: '/icon-192.png',
-    tag: 'amux-' + (session || Date.now()), renotify: true, silent: false,
+    body, icon: '/icon-notification-192.png', badge: '/icon-badge-96.png',   // same as sw.js push
+    tag: sharedTag || ('amux-' + (session || Date.now())), renotify: true, silent: false,
     requireInteraction: true,           // stays on screen until dismissed (desktop)
     data: { session: session || '', card: card || '',
             url: card ? '/#issue=' + encodeURIComponent(card) : (session ? '/#peek=' + encodeURIComponent(session) : '/') },
@@ -6751,6 +7014,18 @@ async function _notifFireNative(title, body, session, card) {
   try {
     if ('serviceWorker' in navigator) {
       const reg = await navigator.serviceWorker.ready;
+      // The server's push for this event already showed: replace it quietly
+      // rather than alerting a second time.
+      if (sharedTag && reg.getNotifications) {
+        try {
+          // The same goal only; this worker's next goal alerts again.
+          const start = t => Array.from(String(t || '')).slice(0, 180).join('');   // goal_keeper sends 180 chars
+          if ((await reg.getNotifications({ tag: sharedTag })).some(n => start(n.body) === start(body))) {
+            opts.renotify = false;
+            try { _interactionDiagnostic({ kind: 'notification', verdict: 'notification_merged', notification_kind: 'native', reason: 'push_already_shown', measured: true, n_considered: 1 }); } catch (e) { console.warn('amux: notification_merged diagnostic failed', e); }
+          }
+        } catch (e) { console.warn('amux: could not list shown notifications; alerting normally', e); }
+      }
       await reg.showNotification(title, opts);
       return;
     }
@@ -6799,6 +7074,7 @@ async function _pushSubscribe() {
       method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ endpoint: j.endpoint, keys: j.keys }),
     });
+    _pushPresenceEndpoint = sub.endpoint;
     return { ok: true, endpoint: sub.endpoint };
   } catch (e) {
     return { ok: false, reason: e.message };
@@ -6819,6 +7095,7 @@ async function _pushUnsubscribe() {
       body: JSON.stringify({ endpoint: sub.endpoint }),
     });
   } catch (e) { console.warn('amux: push unsubscribe did not reach the server; the device drops it anyway', e); }
+  _pushPresenceEndpoint = null;
   if (!sub) return false;
   try { await sub.unsubscribe(); return true; } catch (e) { return false; }
 }
@@ -6841,14 +7118,67 @@ async function _pushReconcile() {
 }
 setTimeout(_pushReconcile, 6000);
 
-// Step-by-step on-device diagnostic. Uses alert() so the full report is
-// readable on a phone (toasts truncate). Leads with the iOS Home-Screen fix,
+// Tell the server whether this device has amux in front, so it holds web
+// pushes back while you are looking at the app (push/mod.rs presence). Sent on
+// every visibility and focus change, and every 15s while in front; the server
+// forgets a report after 35s, so a page killed in front gets pushes again.
+let _pushPresenceEndpoint = null;
+let _pushPresenceLast = '';
+let _pushPresenceUnsupported = false;
+async function _pushPresenceBeat(force) {
+  if (_pushPresenceUnsupported || !_notifsNative || _notifDesktopPrefs() || _notifInOlderApp()) return;
+  if (!('serviceWorker' in navigator) || !('PushManager' in window)) return;
+  try {
+    if (!_pushPresenceEndpoint) {
+      const sub = await (await _swReady(8000)).pushManager.getSubscription();
+      if (!sub) return;
+      _pushPresenceEndpoint = sub.endpoint;
+    }
+    const front = _amuxInFront();
+    const body = { endpoint: _pushPresenceEndpoint, foreground: front, background_only: _notifBgOnly,
+      viewing: (typeof peekSession !== 'undefined' && peekSession) || '' };
+    const sig = front + '|' + _notifBgOnly + '|' + body.viewing;
+    // In the background only a CHANGE is worth sending; in front the beat keeps
+    // the report from expiring.
+    if (!force && !front && sig === _pushPresenceLast) return;
+    _pushPresenceLast = sig;
+    const r = await fetch(API + '/api/push/presence', { method: 'POST', keepalive: true,
+      headers: _authHeaders({ 'Content-Type': 'application/json' }), body: JSON.stringify(body) });
+    // A server older than this page has no presence route: stop asking rather
+    // than 404 every 15s (the page's own background-only rule still applies).
+    if (r.status === 404) {
+      _pushPresenceUnsupported = true;
+      console.warn('amux: this server has no /api/push/presence; presence reports stopped');
+    }
+  } catch (e) { console.warn('amux: presence report not sent (offline?); the server lets it expire', e); }
+}
+['focus', 'blur', 'pagehide', 'pageshow'].forEach(ev =>
+  window.addEventListener(ev, () => _pushPresenceBeat(true), { passive: true }));
+document.addEventListener('visibilitychange', () => _pushPresenceBeat(true), { passive: true });
+setInterval(() => { if (_amuxInFront()) _pushPresenceBeat(true); }, 15000);
+setTimeout(() => _pushPresenceBeat(true), 7000);
+
+function _notifToggleBgOnly() {
+  _notifBgOnly = !_notifBgOnly;
+  localStorage.setItem('amux_notif_bg_only', _notifBgOnly ? '1' : '0');
+  _notifUpdateBgOnlyBtn();
+  _pushPresenceBeat(true);
+  showToast(_notifBgOnly ? 'Device notifications only when amux is in the background' : 'Device notifications even while amux is open');
+}
+function _notifUpdateBgOnlyBtn() {
+  const cb = document.getElementById('notif-device-bgonly-cb');
+  if (cb) cb.checked = _notifBgOnly;
+}
+
+// Step-by-step on-device diagnostic. Uses showAlert so the full report is
+// readable on a phone (toasts truncate) and shows in the installed PWA, where
+// a native alert() is blocked. Leads with the iOS Home-Screen fix,
 // which is the usual cause of "this browser has no Notification API".
 async function _notifSendTest() {
   const isIOS = /iPad|iPhone|iPod/.test(navigator.userAgent);
   const standalone = window.navigator.standalone || (window.matchMedia && matchMedia('(display-mode: standalone)').matches);
   const steps = [];
-  const report = (extra) => alert('amux push test\n\n' + steps.join('\n') + (extra ? '\n\n' + extra : ''));
+  const report = (extra) => showAlert('amux push test\n\n' + steps.join('\n') + (extra ? '\n\n' + extra : ''));
 
   // 1. Notification API present? On iOS it only exists in an installed PWA.
   if (typeof Notification === 'undefined' || !('serviceWorker' in navigator) || !('PushManager' in window)) {
@@ -6970,7 +7300,7 @@ function _notifUpdateBannerBtn() {
 }
 
 // The Settings switches show the device's state from the first paint.
-setTimeout(() => { _notifUpdateNativeBtn(); _notifUpdateBannerBtn(); }, 0);
+setTimeout(() => { _notifUpdateNativeBtn(); _notifUpdateBannerBtn(); _notifUpdateBgOnlyBtn(); _notifRenderKinds(); }, 0);
 
 function toggleNotifPanel() {
   _notifPanelOpen = !_notifPanelOpen;
@@ -7128,7 +7458,7 @@ function _needsYouRenderPanel() {
   setInterval(_needsYouFetch, 5 * 60 * 1000);
 })();
 
-function _fireSessionNotif(name, title, body) {
+function _fireSessionNotif(name, title, body, kind) {
   // Home speaks in requests and results, not in which worker started what
   // (a "family-admin started working" pop-up confused the second Dana run).
   if (document.body.classList.contains('intent-simple')) return;
@@ -7137,7 +7467,7 @@ function _fireSessionNotif(name, title, body) {
   else if (title.includes('stopped')) icon = '⏹';
   else if (title.includes('started')) icon = '▶️';
   else if (title.includes('finished')) icon = '✅';
-  _notifPush(icon, title, body || '', name);
+  _notifPush(icon, title, body || '', name, '', kind);
 }
 
 const _ALERT_LABELS = {
@@ -7155,7 +7485,7 @@ function _fireAmuxAlert(a) {
   if (!fn) return;
   const { icon, title, body } = fn(a);
   const card = a.card || a.card_id || a.issue || a.issue_id || '';
-  _notifPush(icon, title, body, a.session || '', /^[A-Za-z0-9_-]+$/.test(card) ? card : '');
+  _notifPush(icon, title, body, a.session || '', /^[A-Za-z0-9_-]+$/.test(card) ? card : '', 'activity');
 }
 
 let _transitionsCheckedAt = 0;
@@ -7177,25 +7507,25 @@ function _checkSessionTransitions(newData) {
     if (!prev) { _prevSessionState[s.name] = { status: s.status, running: s.running, goal: s.goal?.state }; continue; }
     // A /goal reaching met is the finish line a described outcome runs to.
     if (s.goal?.state === 'met' && prev.goal && prev.goal !== 'met') {
-      _fireSessionNotif(s.name, s.name + ' finished its goal', s.goal.condition || s.task_name || '');
+      _fireSessionNotif(s.name, s.name + ' finished its goal', s.goal.condition || s.task_name || '', 'goal');
     }
     const statusChanged = s.status !== prev.status;
     const stoppedNow = prev.running && !s.running;
     if (statusChanged) {
       if (s.status === 'blocked') {
-        _fireSessionNotif(s.name, s.name + ' blocked on permission', s.task_name || 'Waiting on a permission dialog');
+        _fireSessionNotif(s.name, s.name + ' blocked on permission', s.task_name || 'Waiting on a permission dialog', 'blocked');
         amuxTrack('session_blocked', { session: s.name, task: s.task_name || '' });
       } else if (s.status === 'waiting' && s.waiting_reason !== 'rate_limit') {
-        _fireSessionNotif(s.name, s.name + ' ' + _waitingLabel(s), s.task_name || 'Worker is waiting');
+        _fireSessionNotif(s.name, s.name + ' ' + _waitingLabel(s), s.task_name || 'Worker is waiting', 'needs_input');
         amuxTrack('session_waiting', { session: s.name, task: s.task_name || '', auto_continue: !!s.auto_continue });
       } else if (s.status === 'active' && prev.status !== 'active') {
-        _fireSessionNotif(s.name, s.name + ' started working', s.task_name || '');
+        _fireSessionNotif(s.name, s.name + ' started working', s.task_name || '', 'started');
       } else if (s.status === 'idle' && prev.status === 'active') {
-        _fireSessionNotif(s.name, s.name + ' finished', s.task_name || 'Task completed');
+        _fireSessionNotif(s.name, s.name + ' finished', s.task_name || 'Task completed', 'finished');
       }
     }
     if (stoppedNow && prev.status !== '') {
-      _fireSessionNotif(s.name, s.name + ' stopped', '');
+      _fireSessionNotif(s.name, s.name + ' stopped', '', 'stopped');
       amuxTrack('session_stopped', { session: s.name, prev_status: prev.status });
     }
     _prevSessionState[s.name] = { status: s.status, running: s.running, goal: s.goal?.state };
@@ -7375,8 +7705,53 @@ function _refreshOpenPeekOnSessions() {
     if (typeof peekSession !== 'undefined' && peekSession && pov && pov.classList.contains('active')) {
       if (typeof updatePeekStatus === 'function') updatePeekStatus();
       if (!document.hidden) _peekPollNow();
+      // The Board switch renders only once the worker is in `sessions`. A peek
+      // opened on a worker the list did not have yet kept it hidden until the
+      // tab's board fetch came back, however long that took. Every list
+      // refresh re-syncs it now.
+      const pbc = document.getElementById('peek-board-config');
+      const hidden = !!pbc && pbc.style.display === 'none';
+      _peekBoardPolicySync();
+      if (hidden && pbc.style.display !== 'none') console.info('[peek] board switch shown once the worker reached the list', { verdict: 'board_switch_late', session: peekSession });
     }
   } catch (e) {}
+}
+// THE SAVED WORKER LIST IS WRITTEN AT MOST EVERY 30s (desktop, 2026-12-04).
+// It is ~1.7 MB at 57 workers and changes on nearly every SSE event. One
+// synchronous localStorage write per change, in every window, grew the Mac
+// app's localStorage WAL to 583 MB; its storage then stalled, IndexedDB reads
+// hit cache_read_timeout every few seconds and the app crawled. Offline
+// startup only needs a recent copy, so changes coalesce here and pagehide or
+// hiding the window flushes the newest one. `amux_sessions_cache_at` is when
+// the data was read, not when it was saved. A write slower than 50 ms is
+// reported (kind=sessions-cache verdict=sessions_cache_write_slow).
+var _SESSIONS_CACHE_MS = 30000;
+var _sessionsCachePending = null, _sessionsCacheSavedAt = 0, _sessionsCacheTimer = null, _sessionsCacheBound = false;
+function _flushSessionsCache() {
+  clearTimeout(_sessionsCacheTimer); _sessionsCacheTimer = null;
+  const p = _sessionsCachePending;
+  if (!p) return;
+  _sessionsCachePending = null;
+  _sessionsCacheSavedAt = Date.now();
+  const t0 = performance.now();
+  try { localStorage.setItem('amux_sessions_cache', p.json); localStorage.setItem('amux_sessions_cache_at', String(p.at)); }
+  catch (e2) { try { localStorage.removeItem('amux_sessions_cache'); } catch (e3) {} }
+  const ms = Math.round(performance.now() - t0);
+  if (ms > 50) {
+    try { fetch('/api/client-debug', {method: 'POST', headers: {'Content-Type': 'application/json'}, keepalive: true,
+      body: JSON.stringify({kind: 'sessions-cache', verdict: 'sessions_cache_write_slow', ms, bytes: p.json.length, measured: true, n_considered: 1})}).catch(() => {}); } catch (_) {}
+  }
+}
+function _saveSessionsCache(json) {
+  _sessionsCachePending = {json, at: Date.now()};
+  if (!_sessionsCacheBound) {
+    _sessionsCacheBound = true;
+    addEventListener('pagehide', _flushSessionsCache);
+    document.addEventListener('visibilitychange', () => { if (document.hidden) _flushSessionsCache(); });
+  }
+  const due = _sessionsCacheSavedAt + _SESSIONS_CACHE_MS - Date.now();
+  if (due <= 0) _flushSessionsCache();
+  else if (!_sessionsCacheTimer) _sessionsCacheTimer = setTimeout(_flushSessionsCache, due);
 }
 function fetchSessions() {
   // Focus, SSE invalidation, reconnect and the fallback poll can all ask for
@@ -7406,6 +7781,7 @@ async function _fetchSessionsOnce() {
     // whole cost of the reconnect/resume refetches intermittent mobile fires.
     const r = await _stateQuery.response(['sessions', 'response'], () => fetch(API + '/api/sessions', { headers: _sessEtag ? { 'If-None-Match': _sessEtag, 'X-Amux-View': 'dashboard' } : { 'X-Amux-View': 'dashboard' } }));
     if (r.status === 304) {
+      if (consecutiveFailures > 0) setTimeout(() => _outboxServerBack('poll_recovered'), 0);
       consecutiveFailures = 0;
       _lastDataTime = Date.now();
       if (!online) setOnline(true);
@@ -7432,6 +7808,7 @@ async function _fetchSessionsOnce() {
       return;
     }
     _sessEtag = r.headers.get('ETag') || null;
+    if (consecutiveFailures > 0) setTimeout(() => _outboxServerBack('poll_recovered'), 0);
     consecutiveFailures = 0;
     _lastDataTime = Date.now();
     const firstLoad = _initialLoad;
@@ -7448,11 +7825,10 @@ async function _fetchSessionsOnce() {
       _peekChatStateSync();
       _stateQuery.set(['sessions'], data);
       _sessionsSnapshotEpoch++;
-      // Quota-full store: drop the cache rather than let the throw break rendering.
-      // IDB is the durable fallback (no 5MB cap), so a quota eviction here still
-      // leaves sessions recoverable on offline startup.
-      try { localStorage.setItem('amux_sessions_cache', j); localStorage.setItem('amux_sessions_cache_at', String(Date.now())); }
-      catch (e2) { try { localStorage.removeItem('amux_sessions_cache'); } catch (e3) {} }
+      // Saved at most every 30s, and a quota-full store drops it (see
+      // _saveSessionsCache). IDB is the durable fallback (no 5MB cap), so a
+      // quota eviction still leaves sessions recoverable on offline startup.
+      _saveSessionsCache(j);
       if (typeof _idb !== 'undefined') _idb.set('sessions_cache', data);
       render();
       _refreshOpenPeekOnSessions();   // list AND details update from the one event
@@ -7769,7 +8145,8 @@ function _niRender() {
     + (it.unblocks ? '<div class="ni-unblocks"><span class="ni-label">Unblocks</span> ' + esc(it.unblocks) + '</div>' : '')
     + (it.email ? '<div class="ni-email"><div><span class="ni-label">To</span> ' + esc(it.email.to || '') + (it.email.cc ? ' <span class="ni-label">cc</span> ' + esc(it.email.cc) : '') + '</div>'
         + '<div><span class="ni-label">Subject</span> ' + esc(it.email.subject || '') + '</div></div>' : '')
-    + (it.context ? '<details class="ni-context" open><summary>Context</summary><pre>' + esc(it.context) + '</pre></details>' : '')
+    + (it.outbound ? _niOutboundHtml(it.outbound)
+        : it.context ? '<details class="ni-context" open><summary>Context</summary><pre>' + esc(it.context) + '</pre></details>' : '')
     + _niPanelHtml(it);
   const hasTarget = !!(it.worker || it.kind === 'email' || it.card);
   if (_niAllArmed) { foot.innerHTML = _niApproveAllConfirmHtml(); return; }
@@ -7794,6 +8171,26 @@ function _niRender() {
     + '</div>';
   foot.querySelectorAll('button').forEach(b => { if (_niBusy) b.disabled = true; });
 }
+// A held outbound message, whole: where it goes, why, what it answers, the
+// recent conversation, and the full text (api/outbound.rs context).
+function _niOutboundHtml(o) {
+  const row = (label, v) => v ? '<div><span class="ni-label">' + label + '</span> ' + _linkifyUrls(esc(String(v))) + '</div>' : '';
+  const what = [o.channel, o.action].filter(Boolean).join(' ') + (o.account ? ', as ' + o.account : '');
+  const p = o.parent && typeof o.parent === 'object' ? o.parent : null;
+  const thread = Array.isArray(o.thread) ? o.thread : [];
+  return '<div class="ni-email ni-outbound">'
+    + row('What', what) + row('To', o.to) + row('Where', o.target_url) + row('Subject', o.subject) + row('Contact', o.contact)
+    + row('Why', o.reason || 'the worker gave no reason')
+    + '</div>'
+    + (p ? '<details class="ni-context" open><summary>Replying to' + (p.author ? ' ' + esc(p.author) : '') + (p.ts ? ' · ' + esc(p.ts) : '') + '</summary>'
+        + (p.url ? '<div>' + _linkifyUrls(esc(p.url)) + '</div>' : '')
+        + '<pre>' + esc(p.text || ('not shown: ' + (p.why_unmeasured || 'no text was given'))) + '</pre></details>' : '')
+    + (thread.length ? '<details class="ni-context"><summary>Recent conversation (' + thread.length + ')</summary><pre>'
+        + esc(thread.map(m => (m.author || '?') + ': ' + (m.text || '')).join('\n\n')) + '</pre></details>' : '')
+    + (o.notes ? row('Notes', o.notes) : '')
+    + '<details class="ni-context" open><summary>Full text</summary><pre>' + esc(o.text || '') + '</pre></details>';
+}
+
 function _niPanelHtml(it) {
   if (_niPanel === 'reply') {
     return '<div class="ni-panel ni-reply-panel">'
@@ -8228,7 +8625,7 @@ async function _niAutoToggle() {
 async function _niAutoSet(level, name, field, value) {
   if (field === 'money_cap_usd' && value !== null && !(value >= 0 && value <= 100000)) { showToast('Cap must be 0 to 100000 dollars'); return; }
   if (field === 'outbound' && value === true
-      && !confirm('Outbound on: real emails and posts to outside people will go out without you seeing them first. Sends cannot be undone. Turn it on?')) return;
+      && !(await showConfirm('Outbound on: real emails and posts to outside people will go out without you seeing them first. Sends cannot be undone. Turn it on?', 'Turn on', true))) return;
   try {
     // _skipOutbox: a policy change must land or say it did not; a queued
     // write would show the old policy as saved.
@@ -8244,7 +8641,7 @@ async function _niAutoSet(level, name, field, value) {
 }
 async function _niAutoSweep(btn) {
   const n = (_niAuto && _niAuto.already_waiting_unapproved) || 0;
-  if (!confirm('Apply the current policy to the ' + n + ' asks already waiting? Each is approved only if its worker’s policy covers it.')) return;
+  if (!(await showConfirm('Apply the current policy to the ' + n + ' asks already waiting? Each is approved only if its worker’s policy covers it.'))) return;
   if (btn) btn.disabled = true;
   try {
     const r = await fetch(API + '/api/needs-input/auto/sweep', { method: 'POST', _skipOutbox: true, headers: _authHeaders({ 'Content-Type': 'application/json' }) });
@@ -9437,6 +9834,7 @@ function _goalTile(g) {
     ck.why_unmeasured ? `Checker problem: ${ck.why_unmeasured}` : '',
     ck.checked_at ? `Checked ${when(ck.checked_at)}; last movement ${when(ck.progress_changed_at)}` : '',
     ck.stalled ? `STALLED: no movement for over ${Math.round((ck.stall_after_s || 0) / 3600)}h; the owner is alerted once per stall` : '',
+    ck.schedule?.id ? `Runs as schedule ${ck.schedule.id}${ck.schedule.enabled ? '' : ' (paused' + (ck.schedule.disabled_reason === 'goal_check_worker_stopped' ? ' while the worker is stopped' : '') + ')'}; its run history is in the Schedules tab` : '',
   ].filter(Boolean);
   return `<span class="badge goal ${esc(cls)}" data-goal-state="${esc(state)}" title="${esc(lines.join('\n'))}">&#9678; ${esc(label)}${esc(progress)}</span>`;
 }
@@ -9562,8 +9960,524 @@ document.addEventListener('mouseout', (e) => {
 });
 ['scroll', 'mousedown', 'keydown'].forEach(t => document.addEventListener(t, () => { if (_wkHoverLink) _wkHoverHide(); }, true));
 
+// A TASK LINE'S WORKER, FROM INSIDE MARKDOWN (owner, 2026-11-22: "In markdown I
+// want a way to highlight text/worker and be able to send a command to chat /
+// terminal selectively. Basically a simple way to check the status of a task
+// from within md"). Each @worker carries a dot in its status colour, repainted
+// on every render. A click opens a small card: status, what it is on, its
+// latest reply, and a box pre-filled with the line's task to ask about it. The
+// reply to that ask shows in the card. Chat and Terminal open the worker on
+// that view; ⌘/Ctrl-click opens it straight away, as the link used to.
+function _mdWorkerDotStatus(name) {
+  const s = (typeof sessions !== 'undefined' ? sessions : []).find(x => x.name === name);
+  if (!s) return 'none';
+  const st = _workerStatus(s);
+  return st.key === 'needs_input' ? 'needs_input' : st.group;
+}
+function _mdWorkerStatusText(name) {
+  const k = _mdWorkerDotStatus(name);
+  if (k === 'none') return 'Not running here';
+  if (k === 'needs_input') return 'Waiting on you';
+  return _STATUS_LABELS[k] || k;
+}
+function _mdWorkerDotsPaint() {
+  const dots = document.querySelectorAll('.md-worker-dot');
+  for (const d of dots) {
+    const a = d.closest('[data-worker]');
+    if (!a) continue;
+    const st = _mdWorkerDotStatus(a.dataset.worker);
+    if (d.dataset.status !== st) d.dataset.status = st;
+  }
+  if (_mdTask.name) _mdTaskPaint();
+}
+// The task a mention sits in: its list item or paragraph, without the mention.
+function _mdTaskLine(a) {
+  const block = a.closest('li, p, td, th, h1, h2, h3, h4, h5, h6, blockquote') || a.parentElement;
+  if (!block) return '';
+  const c = block.cloneNode(true);
+  c.querySelectorAll('ul, ol').forEach(n => n.remove());   // a nested list is other lines
+  c.querySelectorAll('.md-worker-link, .md-ask-reply').forEach(n => n.remove());   // a drawn reply is not the line
+  return c.textContent.replace(/\s+/g, ' ').replace(/^[\s:—–-]+/, '').trim().slice(0, 300);
+}
+const _mdTask = { name: '', task: '', last: '', lastAt: '', waiting: false, sentAt: 0, pollAt: 0, anchor: null, timer: 0 };
+// While the card is open it reads the reply on its own clock: a worker's reply
+// sends no session event, so render alone may not come round. Every 5 s while
+// an ask waits, every 10 s otherwise (owner, 2026-11-23: a card opened before
+// the worker's newest reply kept showing the one before it).
+function _mdTaskWait(on) {
+  clearInterval(_mdTask.timer);
+  _mdTask.timer = on ? setInterval(_mdTaskPaint, 5000) : 0;
+}
+// "Latest reply · 1:08 PM, 3m ago": when the reply was written, so an old one reads as old.
+function _mdReplyLabel(base, at) {
+  const t = at ? Date.parse(at) : NaN;
+  if (!isFinite(t)) return base;
+  const clock = new Date(t).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+  return base + ' · ' + clock + ', ' + timeAgo(Math.floor(t / 1000));
+}
+function _mdTaskEl() {
+  let el = document.getElementById('md-task-card');
+  if (!el) {
+    el = document.createElement('div');
+    el.id = 'md-task-card';
+    el.className = 'md-task-card';
+    el.setAttribute('role', 'dialog');
+    el.hidden = true;
+    el.innerHTML = '<div class="mtc-head"><span class="md-worker-dot"></span><b class="mtc-name"></b>'
+      + '<span class="mtc-status"></span><button class="btn mtc-close" type="button" aria-label="Close">×</button></div>'
+      + '<div class="mtc-doing"></div>'
+      + '<div class="mtc-reply-label"></div><div class="mtc-reply md-body"></div>'
+      + '<textarea class="input mtc-ask" rows="2" aria-label="Ask the worker"></textarea>'
+      + '<div class="mtc-row"><button class="btn primary mtc-send" type="button">Ask</button>'
+      + '<span class="mtc-note"></span><span class="mtc-open">Open'
+      + '<button class="btn mtc-chat" type="button">Chat</button><button class="btn mtc-term" type="button">Terminal</button></span></div>';
+    document.body.appendChild(el);
+    el.querySelector('.mtc-close').onclick = () => _mdTaskClose();
+    el.querySelector('.mtc-send').onclick = () => _mdTaskSend();
+    el.querySelector('.mtc-chat').onclick = () => _mdTaskOpenWorker('chat');
+    el.querySelector('.mtc-term').onclick = () => _mdTaskOpenWorker('terminal');
+    el.querySelector('.mtc-ask').addEventListener('keydown', e => {
+      if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) { e.preventDefault(); _mdTaskSend(); }
+      if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); _mdTaskClose(); }
+    });
+    document.addEventListener('mousedown', e => {
+      if (!el.hidden && !el.contains(e.target) && !(e.target.closest && e.target.closest('.md-worker-link'))) _mdTaskClose();
+    }, true);
+  }
+  return el;
+}
+function _mdTaskPlace(el, a) {
+  if (window.matchMedia('(max-width: 600px)').matches) { el.style.top = el.style.left = ''; return; }   // a bottom sheet on a phone (CSS)
+  const r = a.getBoundingClientRect(), pr = el.getBoundingClientRect();
+  const vw = window.innerWidth, vh = window.innerHeight, gap = 6;
+  let top = r.bottom + gap;
+  if (top + pr.height > vh - 8 && r.top - gap - pr.height >= 8) top = r.top - gap - pr.height;
+  el.style.top = Math.max(8, Math.min(top, vh - pr.height - 8)) + 'px';
+  el.style.left = Math.max(8, Math.min(r.left, vw - pr.width - 8)) + 'px';
+}
+function _mdTaskOpen(a) {
+  _wkHoverHide();
+  const name = a.dataset.worker;
+  const task = _mdTaskLine(a);
+  _mdTaskWait(false);
+  Object.assign(_mdTask, { name, task, last: '', lastAt: '', waiting: false, sentAt: 0, pollAt: Date.now(), anchor: a });
+  const el = _mdTaskEl();
+  el.setAttribute('aria-label', name + ': status and ask');
+  el.querySelector('.mtc-name').textContent = '@' + name;
+  el.querySelector('.mtc-ask').value = task ? 'Where are you on: ' + task + '?' : 'What is your status?';
+  el.querySelector('.mtc-note').textContent = '';
+  el.querySelector('.mtc-reply-label').textContent = 'Latest reply';
+  el.querySelector('.mtc-reply').textContent = 'Reading…';
+  el.hidden = false;
+  _mdTaskPaint();
+  _mdTaskPlace(el, a);
+  _mdBeacon('md_task_card_opened', { known: _mdWorkerKnown(name) ? 1 : 0, task_chars: task.length });
+  _mdTaskWait(true);
+  _mdTaskReadReply(name, false);
+}
+function _mdTaskClose() {
+  const el = document.getElementById('md-task-card');
+  if (el) el.hidden = true;
+  _mdTask.name = ''; _mdTask.waiting = false; _mdTask.anchor = null;
+  _mdTaskWait(false);
+}
+function _mdTaskPaint() {
+  const el = document.getElementById('md-task-card');
+  if (!el || el.hidden || !_mdTask.name) return;
+  const name = _mdTask.name;
+  const s = sessions.find(x => x.name === name);
+  el.querySelector('.mtc-head .md-worker-dot').dataset.status = _mdWorkerDotStatus(name);
+  el.querySelector('.mtc-status').textContent = _mdWorkerStatusText(name);
+  el.querySelector('.mtc-doing').textContent = s ? (s.task_name || s.desc || '') : '';
+  el.querySelector('.mtc-send').disabled = !s;
+  // An ask in flight: read the latest reply every 5 s until it changes (10 min at most).
+  // Otherwise every 10 s, so a reply the worker writes while the card is open shows.
+  const now = Date.now();
+  if (_mdTask.waiting) {
+    if (now - _mdTask.sentAt > 600000) { _mdTask.waiting = false; el.querySelector('.mtc-note').textContent = 'No reply yet; open the worker to see it.'; }
+    else if (now - _mdTask.pollAt > 4500) { _mdTask.pollAt = now; _mdTaskReadReply(name, true); }
+  } else if (now - _mdTask.pollAt > 9500) { _mdTask.pollAt = now; _mdTaskReadReply(name, false); }
+}
+async function _mdTaskReadReply(name, afterAsk) {
+  let text = '', at = '', read = false;
+  try {
+    const r = await fetch(API + '/api/sessions/' + encodeURIComponent(name) + '/last-message', { headers: _authHeaders(), signal: AbortSignal.timeout(8000) });
+    const d = (await r.json()) || {};
+    text = String(d.text || '').trim();
+    at = String(d.at || '');
+    read = r.ok;
+  } catch (e) { console.warn('md task card: latest reply not read', e); }
+  if (_mdTask.name !== name) return;
+  const el = _mdTaskEl();
+  const label = el.querySelector('.mtc-reply-label');
+  if (afterAsk) {
+    if (!text || text === _mdTask.last) return;   // still the reply from before the ask
+    _mdTask.waiting = false;
+    Object.assign(_mdTask, { last: text, lastAt: at });   // a second ask waits for a reply newer than this one
+    el.querySelector('.mtc-note').textContent = '';
+    label.textContent = _mdReplyLabel('Reply', at);
+    _mdBeacon('md_task_reply_shown', { wait_ms: Date.now() - _mdTask.sentAt, chars: text.length });
+  } else {
+    // An unchanged reply keeps its place (and the reader's scroll); only its age moves on.
+    const same = text === _mdTask.last && at === _mdTask.lastAt && el.querySelector('.mtc-reply').textContent !== 'Reading…';
+    if (same || (!read && _mdTask.last)) {
+      if (!label.textContent.startsWith('Reply')) label.textContent = _mdReplyLabel('Latest reply', _mdTask.lastAt);
+      return;
+    }
+    if (_mdTask.last && text !== _mdTask.last) _mdBeacon('md_task_reply_refreshed', { chars: text.length });
+    Object.assign(_mdTask, { last: text, lastAt: at });
+    label.textContent = _mdReplyLabel('Latest reply', at);
+  }
+  const box = el.querySelector('.mtc-reply');
+  if (text) box.innerHTML = renderMarkdown(text, '', { workers: true });
+  else box.textContent = 'No reply from ' + name + ' yet.';
+  _bindMdFileLinks(box);
+  if (_mdTask.anchor && _mdTask.anchor.isConnected) _mdTaskPlace(el, _mdTask.anchor);
+}
+async function _mdTaskSend() {
+  const name = _mdTask.name;
+  const el = _mdTaskEl();
+  const text = el.querySelector('.mtc-ask').value.trim();
+  if (!name || !text) return;
+  const btn = el.querySelector('.mtc-send'), note = el.querySelector('.mtc-note');
+  btn.disabled = true;
+  note.textContent = 'Sending…';
+  try {
+    // The composer's own send: a busy worker gets it queued for its next pause.
+    const r = await _directInteractionFetch(API + '/api/sessions/' + encodeURIComponent(name) + '/send', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ text }), signal: AbortSignal.timeout(30000) });
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok || d.ok === false) throw new Error(d.error || d.message || ('HTTP ' + r.status));
+    const queued = String(d.message || '').startsWith('queued');
+    if (_mdTask.name !== name) return;
+    Object.assign(_mdTask, { waiting: true, sentAt: Date.now(), pollAt: Date.now() });
+    _mdTaskWait(true);
+    note.textContent = queued ? 'Queued for its next pause. The reply shows here.' : 'Sent. The reply shows here.';
+    _mdBeacon('md_task_asked', { queued: queued ? 1 : 0, chars: text.length });
+  } catch (e) {
+    note.textContent = 'Not sent: ' + ((e && e.message) || e);
+    _mdBeacon('md_task_ask_failed', { error: String((e && e.message) || e).slice(0, 120) });
+  } finally {
+    btn.disabled = !sessions.find(x => x.name === name);
+  }
+}
+function _mdTaskOpenWorker(tab) {
+  const name = _mdTask.name;
+  const a = _mdTask.anchor;
+  _mdTaskClose();
+  if (!name) return;
+  _mdBeacon('md_task_open_worker', { tab });
+  const fo = document.getElementById('file-overlay');
+  if (fo && fo.classList.contains('active') && a && a.closest('#file-overlay')) {
+    if (typeof _navNote === 'function') { clearTimeout(_nav.timer); _navNote(); }
+    closeFilePreview();
+    if (fo.classList.contains('active')) return;   // unsaved edits keep the file open
+  }
+  if (typeof openPeek === 'function') openPeek(name);
+  if (typeof setPeekTab === 'function') setPeekTab(tab);
+  if (typeof _navSoon === 'function') _navSoon();
+}
+
+// ASK SEVERAL WORKERS FROM A FILE (owner, 2026-11-24: "highlight and all
+// highlighted @ workers I can send a mass message ... But then I also want to
+// see all the results at once"). Select lines in a markdown preview and an
+// "Ask N workers" button appears; the file menu's "Ask every @worker…" does
+// the same for the whole file. Each worker gets the question plus its own line
+// from the file, through the same send the single-worker card uses (a busy
+// worker gets it queued, a stopped one is woken). Its reply shows under its
+// line, drawn by the viewer only (the file is never written), and a bar at the
+// top counts replies. The state lives per file, so closing and reopening it
+// keeps the answers; a re-render (Split typing, a reload) redraws them.
+const _mdAsk = { path: '', question: '', sentAt: 0, rows: new Map(), timer: 0 };
+const _MD_ASK_WAIT_MS = 15 * 60 * 1000;
+function _mdAskBody() {
+  const b = document.getElementById('file-body');
+  return b && b.classList.contains('markdown') ? b : null;
+}
+function _mdAskNamesIn(body, range) {
+  const names = [];
+  body.querySelectorAll('.md-worker-link[data-worker]').forEach(a => {
+    if (range && !range.intersectsNode(a)) return;
+    if (!names.includes(a.dataset.worker)) names.push(a.dataset.worker);
+  });
+  return names;
+}
+function _mdAskSelBtn() {
+  let b = document.getElementById('md-ask-sel');
+  if (!b) {
+    b = document.createElement('button');
+    b.id = 'md-ask-sel';
+    b.type = 'button';
+    b.className = 'btn primary md-ask-sel';
+    b.hidden = true;
+    // mousedown, so the click does not first collapse the selection it acts on
+    b.addEventListener('mousedown', e => { e.preventDefault(); e.stopPropagation(); });
+    b.addEventListener('click', e => {
+      e.preventDefault(); e.stopPropagation();
+      const names = (b.dataset.names || '').split('\n').filter(Boolean);
+      b.hidden = true;
+      _mdAskStart(names, 'selection');
+    });
+    document.body.appendChild(b);
+  }
+  return b;
+}
+function _mdAskSelSync() {
+  const btn = _mdAskSelBtn(), body = _mdAskBody();
+  const sel = window.getSelection();
+  if (!body || !sel || sel.isCollapsed || !sel.rangeCount || !body.isConnected
+      || !document.getElementById('file-overlay').classList.contains('active')) { btn.hidden = true; return; }
+  const range = sel.getRangeAt(0);
+  if (!body.contains(range.commonAncestorContainer)) { btn.hidden = true; return; }
+  const names = _mdAskNamesIn(body, range);
+  if (!names.length) { btn.hidden = true; return; }
+  btn.dataset.names = names.join('\n');
+  btn.textContent = 'Ask ' + names.length + (names.length === 1 ? ' worker' : ' workers');
+  btn.hidden = false;
+  const r = range.getBoundingClientRect(), bw = btn.offsetWidth || 120, bh = btn.offsetHeight || 32;
+  let top = r.bottom + 6;
+  if (top + bh > window.innerHeight - 8) top = Math.max(8, r.top - bh - 6);
+  btn.style.top = top + 'px';
+  btn.style.left = Math.max(8, Math.min(r.right - bw, window.innerWidth - bw - 8)) + 'px';
+}
+let _mdAskSelT = 0;
+document.addEventListener('selectionchange', () => { clearTimeout(_mdAskSelT); _mdAskSelT = setTimeout(_mdAskSelSync, 120); });
+function _mdAskAll() {
+  const m = document.getElementById('file-actions'); if (m) m.classList.remove('open');
+  const body = _mdAskBody();
+  _mdAskStart(body ? _mdAskNamesIn(body, null) : [], 'file');
+}
+async function _mdAskReadLast(name) {
+  const r = await fetch(API + '/api/sessions/' + encodeURIComponent(name) + '/last-message', { headers: _authHeaders(), signal: AbortSignal.timeout(8000) });
+  if (!r.ok) throw new Error('HTTP ' + r.status);
+  const d = (await r.json()) || {};
+  return { text: String(d.text || '').trim(), at: String(d.at || '') };
+}
+async function _mdAskStart(names, from) {
+  const body = _mdAskBody(), path = _fileData && _fileData.path;
+  if (!body || !path) return;
+  names = names.filter(n => _mdWorkerKnown(n));
+  if (!names.length) { showToast('No @workers here to ask'); return; }
+  const off = names.filter(n => { const s = sessions.find(x => x.name === n); return !s || !s.running; }).length;
+  const title = 'Ask ' + names.length + (names.length === 1 ? ' worker' : ' workers')
+    + (off ? ' (' + off + ' off: the message starts ' + (off === 1 ? 'it' : 'them') + ')' : '')
+    + '. Each also gets its line from this file.';
+  const q = ((await showPrompt(title, 'Your question', 'What is your status?')) || '').trim();
+  if (!q) return;
+  const file = path.split('/').pop();
+  clearInterval(_mdAsk.timer);
+  Object.assign(_mdAsk, { path, question: q, sentAt: Date.now(), rows: new Map(), timer: 0 });
+  for (const n of names) _mdAsk.rows.set(n, { state: 'sending', before: null, text: '', at: '', error: '', queued: false });
+  _mdAskPaint();
+  await Promise.all(names.map(async n => {
+    const row = _mdAsk.rows.get(n);
+    const a = body.querySelector('.md-worker-link[data-worker="' + CSS.escape(n) + '"]');
+    const line = a ? _mdTaskLine(a) : '';
+    const text = q + (line ? '\n\n(Your line in ' + file + ': "' + line + '")' : '');
+    try {
+      // null when unread: the poll then never takes the message from before the ask as its answer
+      row.before = await _mdAskReadLast(n).catch(() => null);
+      const r = await _directInteractionFetch(API + '/api/sessions/' + encodeURIComponent(n) + '/send', {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ text }), signal: AbortSignal.timeout(30000) });
+      const d = await r.json().catch(() => ({}));
+      if (!r.ok || d.ok === false) throw new Error(d.error || d.message || ('HTTP ' + r.status));
+      row.queued = String(d.message || '').startsWith('queued');
+      row.state = 'waiting';
+    } catch (e) {
+      row.state = 'failed';
+      row.error = String((e && e.message) || e).slice(0, 160);
+    }
+    if (_mdAsk.path === path) _mdAskPaint();
+  }));
+  const failed = [..._mdAsk.rows.values()].filter(r => r.state === 'failed').length;
+  _mdBeacon('md_ask_sent', { n_considered: names.length, from, off, failed, chars: q.length });
+  if (failed) _mdBeacon('md_ask_failed', { failed, first_error: [..._mdAsk.rows.values()].find(r => r.error).error });
+  _mdAsk.timer = setInterval(_mdAskPoll, 5000);
+}
+async function _mdAskPoll() {
+  const waiting = [..._mdAsk.rows.entries()].filter(([, r]) => r.state === 'waiting');
+  if (!waiting.length) { clearInterval(_mdAsk.timer); _mdAsk.timer = 0; return; }
+  if (Date.now() - _mdAsk.sentAt > _MD_ASK_WAIT_MS) {
+    waiting.forEach(([, r]) => { r.state = 'silent'; });
+    _mdBeacon('md_ask_unanswered', { n_considered: _mdAsk.rows.size, silent: waiting.length });
+    clearInterval(_mdAsk.timer); _mdAsk.timer = 0;
+    _mdAskPaint();
+    return;
+  }
+  let changed = false;
+  await Promise.all(waiting.map(async ([n, r]) => {
+    let now;
+    try { now = await _mdAskReadLast(n); } catch (e) { return; }
+    if (!now.text) return;
+    if (!r.before) {
+      // The read before the ask failed. A message stamped after the ask is the
+      // answer; anything else becomes the baseline a later reply must differ from.
+      const t = Date.parse(now.at);
+      if (!(isFinite(t) && t >= _mdAsk.sentAt - 2000)) { r.before = now; return; }
+    } else if (now.text === r.before.text && now.at === r.before.at) return;
+    Object.assign(r, { state: 'replied', text: now.text, at: now.at });
+    _mdBeacon('md_ask_replied', { wait_ms: Date.now() - _mdAsk.sentAt, chars: now.text.length });
+    changed = true;
+  }));
+  if (changed) _mdAskPaint();
+}
+function _mdAskClear() {
+  clearInterval(_mdAsk.timer);
+  Object.assign(_mdAsk, { path: '', question: '', sentAt: 0, rows: new Map(), timer: 0 });
+  const body = _mdAskBody();
+  if (body) body.querySelectorAll('.md-ask-reply, .md-ask-bar').forEach(n => n.remove());
+}
+// Draws the answers into the preview showing this file; safe to call after any render.
+function _mdAskPaint() {
+  const body = _mdAskBody();
+  if (!body) return;
+  body.querySelectorAll('.md-ask-reply, .md-ask-bar').forEach(n => n.remove());
+  if (!_mdAsk.rows.size || !_fileData || _fileData.path !== _mdAsk.path) return;
+  const rows = [..._mdAsk.rows.values()];
+  const n = { replied: 0, waiting: 0, failed: 0, silent: 0, sending: 0 };
+  rows.forEach(r => { n[r.state] = (n[r.state] || 0) + 1; });
+  const bar = document.createElement('div');
+  bar.className = 'md-ask-bar';
+  bar.setAttribute('role', 'status');
+  const parts = [n.replied + ' of ' + rows.length + ' replied'];
+  if (n.sending) parts.push(n.sending + ' sending');
+  if (n.waiting) parts.push(n.waiting + ' waiting');
+  if (n.silent) parts.push(n.silent + ' no reply in 15 min');
+  if (n.failed) parts.push(n.failed + ' not sent');
+  bar.innerHTML = '<span class="md-ask-q">Asked: “' + esc(_mdAsk.question.slice(0, 80)) + '”</span>'
+    + '<span class="md-ask-count">' + esc(parts.join(' · ')) + '</span>'
+    + '<button class="btn md-ask-clear" type="button">Clear</button>';
+  bar.querySelector('.md-ask-clear').onclick = () => { _mdBeacon('md_ask_cleared', { n_considered: rows.length }); _mdAskClear(); };
+  body.prepend(bar);
+  for (const [name, r] of _mdAsk.rows) {
+    const a = body.querySelector('.md-worker-link[data-worker="' + CSS.escape(name) + '"]');
+    if (!a) continue;
+    const block = a.closest('li, p, td, th, h1, h2, h3, h4, h5, h6, blockquote') || a.parentElement;
+    const btn = document.createElement('button');   // a control: keyboard and the shared press layer reach it
+    btn.type = 'button';
+    btn.className = 'md-ask-reply';
+    btn.dataset.worker = name;
+    btn.dataset.state = r.state;
+    let txt;
+    if (r.state === 'replied') {   // one line of plain text; the card shows it formatted
+      const t = document.createElement('div');
+      t.innerHTML = renderMarkdown(r.text, '');
+      txt = t.textContent.replace(/\s+/g, ' ').trim();
+    }
+    else if (r.state === 'failed') txt = 'Not sent: ' + r.error;
+    else if (r.state === 'silent') txt = 'No reply in 15 minutes; open the worker to see it.';
+    else if (r.state === 'sending') txt = 'Sending…';
+    else txt = r.queued ? 'Queued for its next pause; waiting…' : 'Waiting…';
+    btn.innerHTML = '<span class="md-ask-arrow" aria-hidden="true">↳</span>'
+      + (r.state === 'replied' && r.at ? '<span class="md-ask-when">' + esc(timeAgo(Math.floor(Date.parse(r.at) / 1000))) + '</span>' : '')
+      + '<span class="md-ask-text"></span>';
+    btn.querySelector('.md-ask-text').textContent = txt;
+    btn.title = r.state === 'replied' ? 'Open @' + name + "'s card to read the whole reply and ask more" : '';
+    btn.addEventListener('click', e => { e.preventDefault(); e.stopPropagation(); _mdBeacon('md_ask_reply_opened', { state: r.state }); _mdTaskOpen(a); });
+    const nested = [...block.children].find(c => c.tagName === 'UL' || c.tagName === 'OL');
+    if (nested) block.insertBefore(btn, nested); else block.appendChild(btn);
+  }
+}
+
+// HOVER PREVIEW OF A LINKED FILE (owner, 2026-11-18: "file path is clickable
+// and on mouseover shows a preview"). Any .md-file-link to a file: the head of
+// the file, rendered as markdown for .md and as text otherwise, in the same
+// inert card as an @worker preview. A click still opens the file. Pointers
+// that hover only. Reads are cached for 30 s so moving across a list of paths
+// does not refetch.
+let _fhTimer = null, _fhLink = null;
+const _fhCache = new Map();
+async function _fhRead(path) {
+  const hit = _fhCache.get(path);
+  if (hit && Date.now() - hit.at < 30000) return hit;
+  let res;
+  try {
+    const r = await fetch(API + '/api/file/raw?path=' + encodeURIComponent(path), { headers: _authHeaders(), signal: AbortSignal.timeout(6000) });
+    if (!r.ok) res = { error: r.status === 404 ? 'No file at this path' : 'Could not read it (' + r.status + ')' };
+    else {
+      const type = r.headers.get('content-type') || '';
+      if (!/^text\/|json|xml|javascript|markdown/i.test(type) && !/\.(md|txt|json|ya?ml|toml|csv|rs|js|ts|py|sh)$/i.test(path)) res = { error: 'No preview for this kind of file' };
+      else { const t = await r.text(); res = { text: t.slice(0, 6000), cut: t.length > 6000 }; }
+    }
+  } catch (e) { res = { error: 'Could not read it' }; }
+  res.at = Date.now();
+  _fhCache.set(path, res);
+  return res;
+}
+// Every file link: a markdown link carries the full path; a path in worker
+// output (Messages, Chat, a peek) is relative to the worker, so it is resolved
+// the way its context menu resolves it.
+const _FH_LINKS = '.md-file-link[data-file]:not([data-dir]), .file-link[data-path], .md-link[data-path]';
+async function _fhPath(a) {
+  if (a.classList.contains('md-file-link')) return a.dataset.file || '';
+  const raw = (a.dataset.path || '').replace(/(?::\d+){1,2}$/, '');
+  try { return (await _resolveLinkedPath(raw)) || raw; }
+  catch (e) { console.warn('[hover] could not resolve a linked path', e); return raw; }
+}
+async function _fhShow(a) {
+  const pop = _wkHoverCard();
+  const path = await _fhPath(a);
+  if (_fhLink !== a || !path) return;
+  pop.innerHTML = '<div class="worker-hovercard-none">Loading ' + esc(path.split('/').pop()) + '…</div>';
+  pop.hidden = false;
+  const res = await _fhRead(path);
+  if (_fhLink !== a) return;
+  const head = '<div class="file-hovercard-path">' + esc(path) + '</div>';
+  let body;
+  if (res.error) body = '<div class="worker-hovercard-none">' + esc(res.error) + '</div>';
+  else if (/\.md$/i.test(path)) body = '<div class="file-hovercard-body md-body">' + renderMarkdown(res.text, path) + '</div>';
+  else body = '<pre class="file-hovercard-body">' + esc(res.text) + '</pre>';
+  pop.innerHTML = head + body + (res.cut ? '<div class="worker-hovercard-none">…</div>' : '');
+  const r = a.getBoundingClientRect(), pr = pop.getBoundingClientRect();
+  const vw = window.innerWidth, vh = window.innerHeight, gap = 6;
+  let top = r.bottom + gap;
+  if (top + pr.height > vh - 8 && r.top - gap - pr.height >= 8) top = r.top - gap - pr.height;
+  pop.style.top = Math.max(8, Math.min(top, vh - pr.height - 8)) + 'px';
+  pop.style.left = Math.max(8, Math.min(r.left, vw - pr.width - 8)) + 'px';
+}
+function _fhHide() {
+  clearTimeout(_fhTimer); _fhTimer = null; _fhLink = null;
+  const pop = document.getElementById('worker-hovercard');
+  if (pop) pop.hidden = true;
+}
+document.addEventListener('mouseover', (e) => {
+  if (!window.matchMedia('(hover: hover)').matches) return;
+  const a = e.target.closest && e.target.closest(_FH_LINKS);
+  if (!a || a === _fhLink) return;
+  _fhHide();
+  _fhLink = a;
+  _fhTimer = setTimeout(() => { if (_fhLink === a && a.isConnected) _fhShow(a); }, 350);
+});
+document.addEventListener('mouseout', (e) => {
+  if (!_fhLink) return;
+  const to = e.relatedTarget;
+  if (to && _fhLink.contains(to)) return;
+  if (e.target.closest && e.target.closest(_FH_LINKS) === _fhLink) _fhHide();
+});
+['mousedown', 'keydown'].forEach(t => document.addEventListener(t, () => { if (_fhLink) _fhHide(); }, true));
+// Only a scroll that moves the link hides its card (owner, 2026-11-19: "file
+// preview mouseover not working"): any scroll anywhere used to, and a live
+// terminal or list scrolls all the time, so the card closed as it opened.
+document.addEventListener('scroll', (e) => {
+  if (!_fhLink) return;
+  const t = e.target;
+  if (t === document || t === document.documentElement || (t && t.contains && t.contains(_fhLink))) _fhHide();
+}, true);
+
 // One worker's card, as the worker list draws it. Top level so a hover
 // preview of an @worker mention draws the same card (owner, 2026-11-09).
+// A NEW WORKER OPENS FROM ITS CARD AT ONCE (owner, 2026-11-22: "it doesn't
+// open unless you click the terminal block, and the terminal block doesn't
+// always get started immediately when the worker is created"). Only the
+// preview block opened a worker; it appears once the pane has printed, the
+// server's preview cache has refreshed and the list has been fetched again,
+// and until then a click anywhere folded the card. The name is now a link to
+// the worker (a plain click opens it through the own-link handler, which
+// stops the click before the card folds; a middle click opens a new tab),
+// and a running worker with no output yet shows the block, saying so.
+function _workerCardHref(name) {
+  return '/#peek=' + encodeURIComponent(String(name || ''));
+}
 function _renderSessionCard(s) {
   const isExp = expanded.has(s.name);
   const flags = s.flags || '';
@@ -9606,7 +10520,7 @@ function _renderSessionCard(s) {
     <div class="card-header" onclick="headerTap('${s.name}', event)" onmousedown="tileMouseDown(event,'${s.name}')">
       <div class="card-header-top">
         <div class="card-drag-handle" title="Drag to reorder"><svg width="10" height="16" viewBox="0 0 10 16" fill="currentColor"><circle cx="3" cy="3" r="1.3"/><circle cx="7" cy="3" r="1.3"/><circle cx="3" cy="8" r="1.3"/><circle cx="7" cy="8" r="1.3"/><circle cx="3" cy="13" r="1.3"/><circle cx="7" cy="13" r="1.3"/></svg></div>
-        <div class="card-name">${s.pinned ? '<span class="pin-icon">&#x1F4CC;</span> ' : ''}${s.isolated ? '<span class="card-isolated" title="ISOLATED (raw agent): tmux plus the CLI, no amux harness — no AMUX_SESSION/AMUX_URL, no MCP config or behavioral hooks. Passive lifecycle hooks report status only. Undiscoverable to peers: hidden from their fleet list and roster, and peer sends are refused. You can still peek and send from here. Applies at the next spawn.">ISOLATED</span> ' : ''}${esc(s.name)}${offCached ? ' <span class="card-offline-dot" title="Scrollback saved on this device — readable offline">&#x2B07;</span>' : ''}</div>
+        <div class="card-name">${s.pinned ? '<span class="pin-icon">&#x1F4CC;</span> ' : ''}${s.isolated ? '<span class="card-isolated" title="ISOLATED (raw agent): tmux plus the CLI, no amux harness — no AMUX_SESSION/AMUX_URL, no MCP config or behavioral hooks. Passive lifecycle hooks report status only. Undiscoverable to peers: hidden from their fleet list and roster, and peer sends are refused. You can still peek and send from here. Applies at the next spawn.">ISOLATED</span> ' : ''}<a class="card-name-link" href="${esc(_workerCardHref(s.name))}" title="Open ${esc(s.name)}">${esc(s.name)}</a>${offCached ? ' <span class="card-offline-dot" title="Scrollback saved on this device — readable offline">&#x2B07;</span>' : ''}</div>
         <button class="card-menu-btn" onclick="event.stopPropagation();toggleMenu('${s.name}')" title="Options">&#x22EF;</button>
         <div class="card-menu" id="menu-${s.name}">
         ${_renderWorkerActionMenu(s, 'card')}
@@ -9726,7 +10640,8 @@ function _renderSessionCard(s) {
         ${s.task_time ? `<div class="timing-item"><span class="timing-label">Task</span><span class="timing-value accent">${esc(s.task_time)}</span></div>` : ''}
         ${s.last_activity ? `<div class="timing-item"><span class="timing-label">Last interaction</span><span class="timing-value">${timeAgo(s.last_activity)}</span></div>` : ''}
       </div>` : ''}
-      ${s.preview_lines && s.preview_lines.length ? `<div class="card-preview-lines" onclick="event.stopPropagation();openPeek('${s.name}')" style="cursor:pointer;">${rewriteLocalhostUrls(s.preview_lines.map(l => esc(l)).join('\n'))}</div>` : ''}
+      ${s.preview_lines && s.preview_lines.length ? `<div class="card-preview-lines" onclick="event.stopPropagation();openPeek('${s.name}')" style="cursor:pointer;">${rewriteLocalhostUrls(s.preview_lines.map(l => esc(l)).join('\n'))}</div>`
+        : s.running ? `<div class="card-preview-lines card-preview-pending" onclick="event.stopPropagation();openPeek('${s.name}')" title="Open ${esc(s.name)}">No output yet · open</div>` : ''}
       <div class="card-stats" id="stats-${s.name}"></div>
       ${s.running ? `
       <div class="chips" id="card-chips-${s.name}"></div>
@@ -9749,6 +10664,8 @@ function _renderSessionCard(s) {
 function render() {
   // The Send/Queue label reads the target's status, so it follows each render.
   try { _syncComposerPending(); } catch (_) {}
+  // @worker dots and an open task card in markdown follow the same data.
+  try { _mdWorkerDotsPaint(); } catch (e) { console.warn('md worker dots: repaint failed', e); }
   // THE PEEK HEADER UPDATES FIRST, ahead of the card-clobbering guard below.
   //
   // It used to sit AFTER that guard, so an open card menu / edit overlay froze
@@ -9771,6 +10688,10 @@ function render() {
   // DOM clobbering.
   if (openMenu || editState || document.getElementById('edit-overlay').classList.contains('active')) return;
   if (_cardsPressActive()) { _cardsRenderDefer(); return; }
+  // A card drag can outlast the 3s press window above; a redraw mid-drag
+  // rebuilt the list under the held card and the drop was lost. Wait for the
+  // drag to end, as the board and tab-menu drags do.
+  if (_deferForSortableDrag(render, 'worker-cards-render')) return;
   const el = document.getElementById('cards');
   // Skip re-render while user has focus inside any card input/textarea — prevents cursor reset and value loss
   const _active = document.activeElement;
@@ -9935,20 +10856,6 @@ function render() {
   });
 
 
-  // Freeze mode: flat list locked to captured order — bypasses status grouping and activity re-sort
-  if (_frozen && cardOrder.length) {
-    const frozenList = _sortByCardOrder(filtered);
-    _setCardsHtml(el, draftCards + frozenList.map(_renderSessionCard).join(''));
-    for (const [id, d] of Object.entries(savedInputs)) { const inp = document.getElementById(id); if (inp) { inp.value = d.value; autoGrow(inp); } }
-    _restoreCardFocus(focusedId, savedInputs);
-    _renderPausedSection();
-    _renderExpiredSection();
-    _renderArchivedSection();
-    requestAnimationFrame(initSortable);
-    requestAnimationFrame(() => { document.querySelectorAll('.chips[id^="card-chips-"]').forEach(el => { const name = el.id.replace('card-chips-', ''); if (name) renderChips(el, name, false); }); });
-    return;
-  }
-
   // Grid mode: flat list sorted by activity or alpha, no grouping (desktop only)
   if (layoutMode === 'grid' && window.innerWidth >= 900) {
     let sortedFiltered;
@@ -10024,8 +10931,9 @@ function render() {
     // list mode (flat) or group mode with active filter: flat list
     let flatList = [...filtered].sort(_sortFnFor(sortMode));
     _setCardsHtml(el, staleWorkerPrefix + draftCards + flatList.map(_renderSessionCard).join(''));
-    if (layoutMode === 'list') requestAnimationFrame(initSortable);
   }
+  // Every layout, so the grip and drag follow the sort (initSortable decides).
+  requestAnimationFrame(initSortable);
   _checkWorkerStatusOrder();
   _updateResetBtn();
 
@@ -10927,6 +11835,49 @@ function _renderTabCustomizerMenu() {
   });
 }
 
+// ONE LIVE SORTABLE DRAG OWNS THE PAGE. Sortable keeps the drag in progress in
+// module globals shared by every instance, and destroy() on ANY instance runs
+// its drop with no event: the globals are cleared and the drag in progress
+// hangs with its floating copy under the pointer, and the drop never lands.
+// Measured 2026-11-23: renderBoard, reached from _ensureArchivedCount with the
+// Board not even shown, destroyed the board's Sortables while a tab of the
+// in-page strip was held, and that drag never ended. So a render that destroys
+// Sortables waits while any drag is live (Sortable.dragged is set from the
+// press to the drop) and runs once, after the pointer is let go. Each wait is
+// beaconed as kind=sortable-drag-deferred with what waited.
+function _sortableDragLive() { return !!(window.Sortable && window.Sortable.dragged); }
+const _afterSortableDrag = new Map();
+// A drag Sortable never closed (its globals left set) must not hold renders
+// for ever: past this, a render runs anyway and says so (sortable-drag-stuck).
+const _SORTABLE_HOLD_MAX_MS = 30000;
+let _sortableHoldSince = 0;
+function _deferForSortableDrag(fn, what) {
+  if (!_sortableDragLive()) { _sortableHoldSince = 0; return false; }
+  if (!_sortableHoldSince) _sortableHoldSince = Date.now();
+  if (Date.now() - _sortableHoldSince > _SORTABLE_HOLD_MAX_MS) {
+    console.warn('[sortable] a drag has been live for over 30s; rendering anyway', what);
+    try { window._clientDebug && window._clientDebug('sortable-drag-stuck', { what, held_ms: Date.now() - _sortableHoldSince, measured: true, n_considered: 1 }); } catch (e) { console.warn('[sortable] stuck-drag beacon not sent', e); }
+    return false;
+  }
+  if (!_afterSortableDrag.has(fn)) {
+    _afterSortableDrag.set(fn, what);
+    try { window._clientDebug && window._clientDebug('sortable-drag-deferred', { what, measured: true, n_considered: 1 }); } catch (e) { console.warn('[sortable] deferred-render beacon not sent', e); }
+  }
+  return true;
+}
+function _runAfterSortableDrag() {
+  if (!_afterSortableDrag.size) return;
+  // Sortable's own drop runs after this listener in the same event, so wait a turn.
+  setTimeout(function flush() {
+    if (_sortableDragLive()) { setTimeout(flush, 200); return; }
+    _sortableHoldSince = 0;
+    const waiting = [..._afterSortableDrag.keys()];
+    _afterSortableDrag.clear();
+    waiting.forEach(fn => { try { fn(); } catch (e) { console.warn('[sortable] a render held for a drag failed', e); } });
+  }, 0);
+}
+['pointerup', 'mouseup', 'touchend', 'pointercancel'].forEach(t => document.addEventListener(t, () => setTimeout(_runAfterSortableDrag, 0), true));
+
 // ONE DRAG FOR BOTH TAB MENUS, driven by the pointer (Ethan, 2026-10-25, the
 // Mac app's worker-view menu: "drag & tab not working or draggable"). Sortable's
 // default is the browser's native drag and drop, and in the Mac app that is an
@@ -10969,7 +11920,7 @@ function _tabMenuSortableCreate(menu, which, draggable, onReorder) {
   }
   return Sortable.create(menu, {
     draggable, animation: 120,
-    filter: 'input, .tab-cust-search-wrap', preventOnFilter: false,
+    filter: 'input, .tab-cust-search-wrap, .chrome-tab-close', preventOnFilter: false,
     forceFallback: true, fallbackTolerance: 4,
     delay: 160, delayOnTouchOnly: true, touchStartThreshold: 6,
     scroll: true, scrollSensitivity: 56, scrollSpeed: 14, bubbleScroll: true,
@@ -11052,16 +12003,39 @@ const PEEK_TABS = (function _discoverPeekTabs() {
   });
   return out.length ? out : [{ id: 'simple', label: 'Translate' }];
 })();
-const PEEK_REQUIRED_TABS = new Set(['issues']);
+// Terminal is the only worker tab that cannot be hidden (PINNED above). Board
+// was required from 2026-09-24; the owner made it hideable again on
+// 2026-11-26 ("The only tab that should not be able to be hidden is
+// terminal"). As on the global bar, a stale saved list may still carry
+// 'issues' from before it became required, so only a list that also has the
+// 'issues!' marker, written by an explicit uncheck, hides it.
+const PEEK_REQUIRED_TABS = new Set();
+function _honourPeekBoardHide(set) {
+  if (set.has('issues') && !set.has('issues!')) set.delete('issues');
+  if (!set.has('issues')) set.delete('issues!');
+  return set;
+}
 let peekHiddenTabs = (function() {
-  try { const v = localStorage.getItem('amux_peek_hidden_tabs'); if (v !== null) return new Set(JSON.parse(v)); } catch(e) {}
+  try { const v = localStorage.getItem('amux_peek_hidden_tabs'); if (v !== null) return _honourPeekBoardHide(new Set(JSON.parse(v))); } catch(e) {}
   return new Set(['dictation', 'commits', 'git']);   // sensible default
 })();
+// A saved order keeps its order; a tab it has never seen enters right after
+// its markup predecessor (Artifacts beside Files), as the top bar's tabOrder
+// does, not at the far end where nobody finds it.
+function _peekMergeTabOrder(saved, all) {
+  const kept = [...new Set(saved.filter(id => all.includes(id)))];
+  all.forEach((id, i) => {
+    if (kept.includes(id)) return;
+    const prev = all.slice(0, i).reverse().find(p => kept.includes(p));
+    kept.splice(prev ? kept.indexOf(prev) + 1 : 0, 0, id);
+  });
+  return kept;
+}
 let peekTabOrder = (function() {
   try {
     const v = localStorage.getItem('amux_peek_tab_order');
     if (v) { const saved = JSON.parse(v); const all = PEEK_TABS.map(t => t.id);
-      return [...new Set([...saved.filter(id => all.includes(id)), ...all.filter(id => !saved.includes(id))])]; }
+      return _peekMergeTabOrder(saved, all); }
   } catch(e) {}
   return PEEK_TABS.map(t => t.id);
 })();
@@ -11090,11 +12064,8 @@ async function _loadPeekTabPrefs() {
     const saved = JSON.parse(value);
     const all = PEEK_TABS.map(t => t.id);
     if (!saved || !Array.isArray(saved.hidden) || !Array.isArray(saved.tab_order)) return;
-    peekHiddenTabs = new Set(saved.hidden.filter(id => all.includes(id)));
-    peekTabOrder = [...new Set([
-      ...saved.tab_order.filter(id => all.includes(id)),
-      ...all.filter(id => !saved.tab_order.includes(id)),
-    ])];
+    peekHiddenTabs = _honourPeekBoardHide(new Set(saved.hidden.filter(id => all.includes(id) || id === 'issues!')));
+    peekTabOrder = _peekMergeTabOrder(saved.tab_order, all);
     try {
       localStorage.setItem('amux_peek_hidden_tabs', JSON.stringify([...peekHiddenTabs]));
       localStorage.setItem('amux_peek_tab_order', JSON.stringify(peekTabOrder));
@@ -11133,16 +12104,21 @@ function _applyPeekTabVisibility() {
   PEEK_TABS.forEach(t => {
     const el = document.getElementById('peek-tab-' + t.id);
     if (el) {
-      // Board is always shown, isolated workers included: it only views the
-      // worker's cards, it adds nothing to the raw CLI (Ethan, 2026-09-24).
+      // Board shows for isolated workers too unless the owner hides it: it only
+      // views the worker's cards, it adds nothing to the raw CLI (Ethan, 2026-09-24).
       const alwaysShown = PEEK_REQUIRED_TABS.has(t.id);
       // A type with no worktree has no Worktree tab to show.
-      const typeHides = t.id === 'git' && _peekType.worktree === 'unsupported';
+      // A chat worker's first tab is already its chat, so the companion Chat tab
+      // would be a second "Chat" beside it (owner screenshot, 2026-11-20).
+      const typeHides = (t.id === 'git' && _peekType.worktree === 'unsupported')
+        || (t.id === 'chat' && _primaryRenderer === 'chat')
+        || (t.id === 'intent' && !(peekSession && _peekIntentList().length));
       // Schedules are shown for isolated workers too: a schedule is owner
       // configuration and delivers into them (Ethan, 2026-09-26).
       el.style.display = !alwaysShown && (peekHiddenTabs.has(t.id) || typeHides) ? 'none' : '';
     }
   });
+  _peekIntentTabPaint();
 }
 _loadPeekTabPrefs();
 // Tab-customizer geometry beacon (AF-45). Ethan reported three times that the
@@ -11363,8 +12339,12 @@ function _renderPeekTabCustomizer() {
 }
 function togglePeekTabVisibility(id, show) {
   if (PEEK_REQUIRED_TABS.has(id)) show = true;
-  if (show) peekHiddenTabs.delete(id);
-  else { if (_peekTab === id) setPeekTab('terminal'); peekHiddenTabs.add(id); }
+  if (show) { peekHiddenTabs.delete(id); if (id === 'issues') peekHiddenTabs.delete('issues!'); }
+  else {
+    if (_peekTab === id) setPeekTab('terminal');
+    peekHiddenTabs.add(id);
+    if (id === 'issues') peekHiddenTabs.add('issues!');   // explicit owner hide (_honourPeekBoardHide)
+  }
   _savePeekTabPrefs(); _applyPeekTabVisibility();
 }
 
@@ -11443,7 +12423,7 @@ async function loadLayoutPreset(name, scope = 'global') {
     const all = PEEK_TABS.map(t => t.id);
     const saved = (p.tab_order || []).filter(id => all.includes(id));
     peekTabOrder = [...new Set([...saved, ...all.filter(id => !saved.includes(id))])];
-    peekHiddenTabs = new Set((p.hidden || []).filter(id => !PEEK_REQUIRED_TABS.has(id)));
+    peekHiddenTabs = _honourPeekBoardHide(new Set((p.hidden || []).filter(id => !PEEK_REQUIRED_TABS.has(id))));
     if (peekHiddenTabs.has(_peekTab)) setPeekTab('terminal');
     _savePeekTabPrefs();
     _applyPeekTabVisibility();
@@ -12249,7 +13229,11 @@ function closeAddMenu() {
 // ── Describe what you want (Ethan, 2026-10-18) ──
 // One box: describe the outcome, and attach a recording or files if the
 // outcome lives in them. Everything else is a default under a closed
-// "Defaults and constraints" section, remembered in prefs (outcome_defaults).
+// "Defaults and constraints" section. Saved setups are presets (prefs key
+// outcome_presets): a preset holds every field of that section, picked from
+// the Preset selector (None = the built-in defaults) and saved only when
+// "Save as a preset" is ticked (owner, 2026-11-21, replacing "Remember these
+// as my defaults", which rewrote the defaults on every start).
 // The server (POST /api/outcome/plan) names the worker and picks the
 // directory and groups the fleet already uses for this work, reading the
 // text and the attachments (a recording is transcribed and the transcript
@@ -12284,91 +13268,763 @@ function _outcomePrompt(text, constraints, goal) {
     + ' Done when this outcome is achieved and verified.';
   return (goal ? '/goal ' : '') + body.slice(0, 4000);
 }
-async function _outcomeDefaults() {
-  let d = {};
-  try { d = JSON.parse(localStorage.getItem('amux_outcome_defaults') || '{}'); } catch (_) {}
-  try {
-    const r = await fetch(API + '/api/prefs?key=outcome_defaults', { headers: _authHeaders() });
-    if (r.ok) { const v = (await r.json()).value; if (v) d = JSON.parse(v); }
-  } catch (_) { /* offline: the cached copy stands */ }
+// The built-in defaults the "None" preset stands for.
+function _outcomeBaseDefaults() {
   return {
-    group: d.group ?? ((typeof activeTag === 'string' && activeTag) ? activeTag : ''),
-    dir: d.dir || '',
-    provider: d.provider || 'claude',
-    model: d.model || '',
+    group: (typeof activeTag === 'string' && activeTag) ? activeTag : '',
+    dir: '',
+    provider: 'claude',
+    model: '',
     // Decided 2026-11-12 (docs/design/intent-first.md): routed and created
     // workers are not isolated by default; isolation stays an explicit choice.
-    isolated: d.isolated === true,
-    constraints: d.constraints ?? _OUTCOME_DEFAULT_CONSTRAINTS,
+    isolated: false,
+    constraints: _OUTCOME_DEFAULT_CONSTRAINTS,
   };
 }
+// Paths that start a worker without this dialog (Open in worker -> New
+// worker) use the preset the dialog opens on: the one last started with
+// (outcome_history.last_preset), or the built-in defaults.
+async function _outcomeDefaults() {
+  const last = (await _ocHistLoad()).last_preset;
+  if (!last) return _outcomeBaseDefaults();
+  const p = (await _outcomePresets()).find(x => x.name === last);
+  if (!p) { console.info('[outcome] last-used preset "' + last + '" is gone; using the built-in defaults'); return _outcomeBaseDefaults(); }
+  const { name: _n, ...cfg } = p;
+  return cfg;
+}
+const _OUTCOME_PRESET_FIELDS = ['group', 'dir', 'provider', 'model', 'isolated', 'constraints'];
+function _outcomePresetClean(p) {
+  const base = _outcomeBaseDefaults();
+  const out = { name: String(p.name || '').trim() };
+  for (const k of _OUTCOME_PRESET_FIELDS) out[k] = k === 'isolated' ? p[k] === true : (p[k] == null ? base[k] : String(p[k]));
+  return out;
+}
+async function _prefGet(key) {
+  const r = await fetch(API + '/api/prefs?key=' + encodeURIComponent(key), { headers: _authHeaders() });
+  if (!r.ok) throw new Error('prefs ' + r.status);
+  return (await r.json()).value || '';
+}
+// Presets live in prefs so every device sees them; localStorage is the
+// offline copy. The first load after this change carries the old remembered
+// defaults (outcome_defaults) over as a preset named "My defaults", so a
+// setup saved the old way is still one pick away. The old pref is not deleted.
+async function _outcomePresets() {
+  let list = null;
+  try { list = JSON.parse(localStorage.getItem('amux_outcome_presets') || 'null'); } catch (e) { console.warn('[outcome] cached presets unreadable', e); }
+  try {
+    const v = await _prefGet('outcome_presets');
+    if (v) list = JSON.parse(v);
+    else if (!list) {
+      let legacy = null;
+      try { const lv = await _prefGet('outcome_defaults'); legacy = lv ? JSON.parse(lv) : null; } catch (e) { console.warn('[outcome] old defaults unreadable on the server', e); }
+      if (!legacy) { try { legacy = JSON.parse(localStorage.getItem('amux_outcome_defaults') || 'null'); } catch (e) { console.warn('[outcome] cached old defaults unreadable', e); } }
+      const base = _outcomeBaseDefaults();
+      const differs = legacy && typeof legacy === 'object'
+        && _OUTCOME_PRESET_FIELDS.some(k => legacy[k] != null && legacy[k] !== '' && legacy[k] !== base[k] && !(k === 'isolated' && !legacy[k]));
+      list = differs ? [_outcomePresetClean({ ...legacy, name: 'My defaults' })] : [];
+      if (differs) {
+        console.info('[outcome] carried the remembered defaults over as preset "My defaults"');
+        await _outcomeSavePresets(list);
+        // They were what every start used, so the dialog opens on them.
+        await _ocHistEdit(h => { if (!h.last_preset) h.last_preset = 'My defaults'; });
+      }
+    }
+  } catch (e) { console.warn('[outcome] presets not read from the server; the cached copy stands', e); }
+  return Array.isArray(list) ? list.filter(p => p && p.name).map(_outcomePresetClean) : [];
+}
+// A save or delete is applied to the server's current list, so a preset another
+// device saved while this dialog was open is kept (and one it deleted stays gone).
+async function _outcomePresetsEdit(fn) {
+  let base = _outcomePresetList;
+  try {
+    const v = await _prefGet('outcome_presets');
+    if (v) base = JSON.parse(v).filter(p => p && p.name).map(_outcomePresetClean);
+  } catch (e) { console.warn('[outcome] presets not re-read before an edit; editing the cached copy', e); }
+  _outcomePresetList = fn(base);
+  return _outcomeSavePresets(_outcomePresetList);
+}
+async function _outcomeSavePresets(list) {
+  const val = JSON.stringify(list);
+  localStorage.setItem('amux_outcome_presets', val);
+  try {
+    const r = await fetch(API + '/api/prefs', { method: 'POST', headers: _authHeaders({'Content-Type': 'application/json'}),
+      body: JSON.stringify({ key: 'outcome_presets', value: val }) });
+    return r.ok || _isLocallyQueued(r);
+  } catch (_) { return false; }
+}
+// A preset saved without a name is named for what it holds: the folder's
+// last part and the group, made unique so it never replaces another preset.
+function _outcomePresetAutoName(cfg, taken) {
+  const parts = [(cfg.dir || '').replace(/\/+$/, '').split('/').pop(), cfg.group].filter(Boolean);
+  const base = parts.join(' · ') || 'Preset';
+  let name = base, n = 2;
+  while (taken.has(name)) name = base + ' ' + n++;
+  return name;
+}
+let _outcomePresetList = [];
+
+// ── Describe what you want: shared history (owner, 2026-11-21) ──
+// The working directories, groups and models used here, kept in prefs
+// (outcome_history) so every device sees one list, and x on an entry removes
+// it everywhere. The fleet's own directories and groups are offered too; x on
+// one of those hides it until it is used again. last_preset is the preset the
+// dialog opens on.
+const _OC_HIST_CAP = 25;
+function _ocHistEmpty() { return { dirs: [], groups: [], models: {}, hidden: { dirs: [], groups: [] }, last_preset: '' }; }
+function _ocHistClean(h) {
+  const out = _ocHistEmpty();
+  h = (h && typeof h === 'object') ? h : {};
+  const list = (a, cap) => Array.isArray(a)
+    ? [...new Set(a.filter(x => typeof x === 'string').map(x => x.trim()).filter(Boolean))].slice(0, cap) : [];
+  out.dirs = list(h.dirs, _OC_HIST_CAP);
+  out.groups = list(h.groups, _OC_HIST_CAP);
+  if (h.models && typeof h.models === 'object') {
+    for (const [p, l] of Object.entries(h.models)) { const v = list(l, _OC_HIST_CAP); if (v.length) out.models[p] = v; }
+  }
+  out.hidden.dirs = list(h.hidden && h.hidden.dirs, _OC_HIDDEN_CAP);
+  out.hidden.groups = list(h.hidden && h.hidden.groups, _OC_HIDDEN_CAP);
+  out.last_preset = typeof h.last_preset === 'string' ? h.last_preset : '';
+  return out;
+}
+let _ocHist = _ocHistEmpty();
+async function _ocHistRead() {
+  const v = await _prefGet('outcome_history');
+  return v ? _ocHistClean(JSON.parse(v)) : null;
+}
+async function _ocHistLoad() {
+  let h = null;
+  try { h = JSON.parse(localStorage.getItem('amux_outcome_history') || 'null'); } catch (e) { console.warn('[outcome] cached history unreadable', e); }
+  try { const s = await _ocHistRead(); if (s) h = s; } catch (e) { console.warn('[outcome] history not read from the server; the cached copy stands', e); }
+  _ocHist = _ocHistClean(h);
+  return _ocHist;
+}
+// One edit at a time (queued here), each applied to the server's current copy,
+// so neither two quick edits nor two devices undo each other's entries.
+let _ocHistQueue = Promise.resolve();
+function _ocHistEdit(fn) {
+  const run = _ocHistQueue.then(() => _ocHistEditNow(fn));
+  _ocHistQueue = run.catch(() => false);
+  return run;
+}
+async function _ocHistEditNow(fn) {
+  let base = _ocHistClean(_ocHist);
+  try { const s = await _ocHistRead(); if (s) base = s; } catch (e) { console.warn('[outcome] history not re-read before an edit; editing the cached copy', e); }
+  fn(base);
+  _ocHist = _ocHistClean(base);
+  const val = JSON.stringify(_ocHist);
+  localStorage.setItem('amux_outcome_history', val);
+  try {
+    const r = await fetch(API + '/api/prefs', { method: 'POST', headers: _authHeaders({'Content-Type': 'application/json'}),
+      body: JSON.stringify({ key: 'outcome_history', value: val }) });
+    return r.ok || _isLocallyQueued(r);
+  } catch (e) { console.warn('[outcome] history not saved on the server', e); return false; }
+}
+const _ocFront = (list, v, cap) => [v, ...list.filter(x => x !== v)].slice(0, cap || _OC_HIST_CAP);
+const _OC_HIDDEN_CAP = 500;
+// What a start teaches the lists: its directory, groups and model go to the
+// top (and are unhidden), and its preset is the one the dialog opens on next.
+function _ocHistRecord(cfg, preset) {
+  return _ocHistEdit(h => {
+    if (cfg.dir) { h.dirs = _ocFront(h.dirs, cfg.dir); h.hidden.dirs = h.hidden.dirs.filter(x => x !== cfg.dir); }
+    for (const g of _createGroupsFrom(cfg.group || '').reverse()) {
+      h.groups = _ocFront(h.groups, g); h.hidden.groups = h.hidden.groups.filter(x => x !== g);
+    }
+    if (cfg.model) h.models[cfg.provider || 'claude'] = _ocFront(h.models[cfg.provider || 'claude'] || [], cfg.model);
+    h.last_preset = preset || '';
+  });
+}
+function _ocFleet(field) {
+  const out = [];
+  for (const s of (sessions || [])) {
+    if (field === 'dirs' && s.dir) out.push(s.dir);
+    if (field === 'groups') out.push(...(s.tags || []));
+  }
+  return [...new Set(out)].sort();
+}
+// History first (most recent first), then the fleet's, minus what was removed.
+function _ocKnown(field) {
+  const hidden = new Set(_ocHist.hidden[field] || []);
+  const hist = _ocHist[field] || [];
+  return [...hist, ..._ocFleet(field).filter(x => !hist.includes(x) && !hidden.has(x))];
+}
+async function _ocForget(kind, value) {
+  const field = kind === 'dir' ? 'dirs' : kind === 'group' ? 'groups' : 'models';
+  const prov = document.getElementById('outcome-provider')?.value || 'claude';
+  const saved = await _ocHistEdit(h => {
+    if (field === 'models') { h.models[prov] = (h.models[prov] || []).filter(x => x !== value); return; }
+    h[field] = h[field].filter(x => x !== value);
+    if (_ocFleet(field).includes(value)) h.hidden[field] = _ocFront(h.hidden[field], value, _OC_HIDDEN_CAP);
+  });
+  if (kind === 'group') _ocGroupsRender(); else _ocComboShow(kind, true);
+  if (!saved) showToast('Removed here; the server did not save it');
+}
+
+// ── One combobox for the working directory and the model ──
+// Type freely, or pick from the list under the field: Recent (x removes it on
+// every device), then suggestions for what is typed (folders on the amux
+// host, or the provider's models from /api/models).
+const _ocCombo = { dir: { items: [], active: -1, seq: 0, timer: null }, model: { items: [], active: -1, seq: 0, timer: null } };
+let _ocModels = { provider: '', list: [], error: '' };
+function _ocComboHtml(kind, id, value, placeholder, extra) {
+  return `<div class="oc-combo" data-kind="${kind}"><div class="oc-combo-row">`
+    + `<input id="${id}" class="input" value="${esc(value)}" placeholder="${esc(placeholder)}" autocomplete="off" spellcheck="false"`
+    + ` role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="${id}-list"`
+    + ` onfocus="_ocComboShow('${kind}')" oninput="_ocComboShow('${kind}')" onkeydown="_ocComboKey(event,'${kind}')" onblur="_ocComboBlur('${kind}')">`
+    + (extra || '') + `</div><div class="oc-combo-list" id="${id}-list" role="listbox" hidden></div></div>`;
+}
+const _ocComboInput = kind => document.getElementById(kind === 'dir' ? 'outcome-dir' : 'outcome-model');
+function _ocComboRender(kind, sections) {
+  const inp = _ocComboInput(kind);
+  const list = document.getElementById(inp.id + '-list');
+  const st = _ocCombo[kind];
+  st.items = [];
+  let html = '';
+  for (const sec of sections) {
+    if (!sec.items.length) continue;
+    html += '<div class="oc-combo-head">' + esc(sec.title) + '</div>';
+    for (const it of sec.items) {
+      const i = st.items.push(it.value) - 1;
+      html += '<div class="oc-opt" role="option" id="' + inp.id + '-opt-' + i + '" data-i="' + i + '">'
+        + '<span class="oc-opt-label">' + esc(it.label || it.value) + '</span>'
+        + (it.note ? '<span class="oc-opt-note">' + esc(it.note) + '</span>' : '')
+        + (sec.removable ? '<button type="button" class="oc-x" data-forget="' + i + '" tabindex="-1" aria-label="Remove ' + esc(it.value) + ' from the list">&times;</button>' : '')
+        + '</div>';
+    }
+  }
+  if (!html && sections.note) html = '<div class="oc-combo-head">' + esc(sections.note) + '</div>';
+  st.active = -1;
+  list.innerHTML = html;
+  const was = !list.hidden;
+  const open = !!html && document.activeElement === inp;
+  list.hidden = !open;
+  inp.setAttribute('aria-expanded', open ? 'true' : 'false');
+  inp.removeAttribute('aria-activedescendant');
+  if (!open) return;
+  // On a phone the list opens in the dialog's flow, as tall as the screen
+  // allows: the field moves to the dialog's top once, when the list opens, so
+  // the list has the room below it (owner, 2026-11-22). Elsewhere, and on
+  // later renders while typing, only make sure the list shows.
+  if (!was && matchMedia('(max-width: 600px)').matches) inp.closest('.outcome-field').scrollIntoView({ block: 'start' });
+  else list.scrollIntoView({ block: 'nearest' });
+}
+function _ocComboShow(kind, keep) {
+  const inp = _ocComboInput(kind);
+  if (!inp) return;
+  if (keep && document.activeElement !== inp) return;
+  const q = inp.value.trim(), ql = q.toLowerCase();
+  const match = v => !ql || v.toLowerCase().includes(ql);
+  const st = _ocCombo[kind];
+  if (kind === 'dir') {
+    const recent = _ocKnown('dirs').filter(v => v !== q && match(v)).slice(0, 12).map(value => ({ value }));
+    _ocComboRender(kind, [{ title: 'Recent', items: recent, removable: true }]);
+    clearTimeout(st.timer);
+    if (q.length < 2 || !/^[~/]/.test(q)) return;
+    const seq = ++st.seq;
+    st.timer = setTimeout(async () => {
+      let found = [];
+      try {
+        const r = await fetch(API + '/api/autocomplete/dir?q=' + encodeURIComponent(q), { headers: _authHeaders() });
+        if (r.ok) found = await r.json();
+      } catch (e) { console.warn('[outcome] folder suggestions unavailable', e); }
+      if (seq !== st.seq || !inp.isConnected || inp.value.trim() !== q) return;
+      const seen = new Set(recent.map(x => x.value));
+      const folders = (Array.isArray(found) ? found : []).map(f => String(f).replace(/\/+$/, '') || '/')
+        .filter(f => !seen.has(f) && f !== q).slice(0, 12).map(value => ({ value }));
+      _ocComboRender(kind, [{ title: 'Recent', items: recent, removable: true }, { title: 'Folders', items: folders }]);
+    }, 150);
+    return;
+  }
+  const prov = document.getElementById('outcome-provider')?.value || 'claude';
+  const recentIds = (_ocHist.models[prov] || []).filter(v => v !== q && match(v));
+  const seen = new Set(recentIds);
+  const catalog = _ocModels.provider === prov ? _ocModels.list : [];
+  const models = catalog.filter(m => !seen.has(m.id) && m.id !== q && (match(m.id) || match(m.model_type || '')))
+    .map(m => ({ value: m.id, note: _modelTypeLabel(m.model_type) }));
+  const secs = [{ title: 'Recent', items: recentIds.map(value => ({ value })), removable: true },
+    { title: 'Models', items: models }];
+  secs.note = _ocModels.provider !== prov ? 'Loading models…' : (_ocModels.error ? 'Model list unavailable: type a model id' : '');
+  _ocComboRender(kind, secs);
+}
+function _ocComboPick(kind, value) {
+  const inp = _ocComboInput(kind);
+  inp.value = value;
+  const list = document.getElementById(inp.id + '-list');
+  list.hidden = true;
+  inp.setAttribute('aria-expanded', 'false');
+  if (kind === 'dir') _ocBrowseClose();
+}
+function _ocComboKey(e, kind) {
+  const inp = _ocComboInput(kind), st = _ocCombo[kind];
+  const list = document.getElementById(inp.id + '-list');
+  if (list.hidden || !st.items.length) return;
+  if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+    e.preventDefault();
+    st.active = (st.active + (e.key === 'ArrowDown' ? 1 : -1) + st.items.length) % st.items.length;
+    list.querySelectorAll('.oc-opt').forEach((o, i) => o.classList.toggle('active', i === st.active));
+    const id = inp.id + '-opt-' + st.active;
+    inp.setAttribute('aria-activedescendant', id);
+    document.getElementById(id)?.scrollIntoView({ block: 'nearest' });
+  } else if (e.key === 'Enter' && st.active >= 0 && !(e.metaKey || e.ctrlKey)) {
+    e.preventDefault();
+    _ocComboPick(kind, st.items[st.active]);
+  } else if (e.key === 'Escape') {
+    e.preventDefault(); e.stopPropagation();
+    list.hidden = true; inp.setAttribute('aria-expanded', 'false');
+  }
+}
+function _ocComboBlur(kind) {
+  setTimeout(() => {
+    const inp = _ocComboInput(kind);
+    if (!inp || document.activeElement === inp) return;
+    const list = document.getElementById(inp.id + '-list');
+    if (list) list.hidden = true;
+    inp.setAttribute('aria-expanded', 'false');
+  }, 150);
+}
+// mousedown, not click: picking must land before the input's blur hides the list.
+function _ocComboMouse(e) {
+  const list = e.target.closest('.oc-combo-list');
+  if (!list) return;
+  e.preventDefault();
+  const kind = list.closest('.oc-combo').dataset.kind;
+  const st = _ocCombo[kind];
+  const x = e.target.closest('[data-forget]');
+  if (x) { _ocForget(kind, st.items[+x.dataset.forget]); return; }
+  const opt = e.target.closest('.oc-opt');
+  if (opt) _ocComboPick(kind, st.items[+opt.dataset.i]);
+}
+async function _ocLoadModels(prov) {
+  _ocModels = { provider: '', list: [], error: '' };
+  try {
+    const list = await _workerModelsFor(prov);
+    if ((document.getElementById('outcome-provider')?.value || 'claude') !== prov) return;
+    _ocModels = { provider: prov, list, error: '' };
+  } catch (e) {
+    console.warn('[outcome] model list unavailable for ' + prov, e);
+    if ((document.getElementById('outcome-provider')?.value || 'claude') !== prov) return;
+    _ocModels = { provider: prov, list: [], error: String(e) };
+  }
+  _ocComboShow('model', true);
+}
+function _ocProviderChanged() {
+  const prov = document.getElementById('outcome-provider').value;
+  const m = document.getElementById('outcome-model');
+  // A model id belongs to one provider: it does not carry over.
+  if (m) { m.value = ''; m.placeholder = prov === 'claude' ? (window._AMUX_DEFAULT_MODEL || 'Default') : 'Provider default'; }
+  _ocLoadModels(prov);
+}
+// Providers a worker can run on, from the catalog; the three CLIs amux
+// launches are always offered, so a catalog outage cannot hide them.
+async function _ocProviders() {
+  const base = ['claude', 'codex', 'gemini'];
+  try {
+    const all = await _loadModelCatalog();
+    const extra = [...new Set(all.filter(m => m.worker_selectable && m.provider !== 'muse').map(m => m.provider))].filter(p => !base.includes(p));
+    return base.concat(extra);
+  } catch (e) { console.warn('[outcome] provider list from the built-in three; the catalog is unavailable', e); return base; }
+}
+
+// ── Groups: pills, with the known groups in one row to tap ──
+let _ocGroupsSel = [];
+function _ocGroupsSet(str) { _ocGroupsSel = _createGroupsFrom(str || ''); _ocGroupsRender(); }
+// Text still in the box when the dialog closes counts, as if committed.
+function _ocGroupsValue() { _ocGroupsCommit(); return _ocGroupsSel.join(','); }
+function _ocGroupsRender() {
+  const box = document.getElementById('outcome-groups');
+  const row = document.getElementById('outcome-group-known');
+  if (!box || !row) return;
+  box.querySelectorAll('.oc-pill').forEach(p => p.remove());
+  const input = document.getElementById('outcome-group');
+  for (const g of _ocGroupsSel) {
+    const pill = document.createElement('span');
+    pill.className = 'oc-pill';
+    pill.dataset.group = g;
+    pill.innerHTML = '<span>' + esc(g) + '</span><button type="button" class="oc-x" data-unpick="' + esc(g) + '" aria-label="Remove group ' + esc(g) + '">&times;</button>';
+    box.insertBefore(pill, input);
+  }
+  if (input) input.placeholder = _ocGroupsSel.length ? 'Add more' : 'Add groups, comma-separated';
+  const known = _ocKnown('groups').filter(g => !_ocGroupsSel.includes(g));
+  row.innerHTML = known.map(g => '<span class="oc-chip" data-group="' + esc(g) + '">'
+    + '<button type="button" class="oc-chip-add" data-pick="' + esc(g) + '">+ ' + esc(g) + '</button>'
+    + '<button type="button" class="oc-x" data-forget-group="' + esc(g) + '" aria-label="Remove ' + esc(g) + ' from the list">&times;</button></span>').join('');
+  row.hidden = !known.length;
+}
+function _ocGroupsCommit() {
+  const input = document.getElementById('outcome-group');
+  if (!input || !input.value.trim()) return;
+  const add = _createGroupsFrom(input.value);
+  input.value = '';
+  _ocGroupsSel = [...new Set([..._ocGroupsSel, ...add])];
+  _ocGroupsRender();
+}
+function _ocGroupKey(e) {
+  if (e.key === ',' || (e.key === 'Enter' && !(e.metaKey || e.ctrlKey))) {
+    if (!e.target.value.trim()) { if (e.key === ',') e.preventDefault(); return; }
+    e.preventDefault(); _ocGroupsCommit();
+  } else if (e.key === 'Backspace' && !e.target.value && _ocGroupsSel.length) {
+    _ocGroupsSel.pop(); _ocGroupsRender();
+  }
+}
+// Pressing a pill's or chip's button must not blur the group box first: the
+// blur commits typed text and redraws the row, removing the button before its
+// click lands.
+function _ocGroupsPress(e) { if (e.target.closest('button')) e.preventDefault(); }
+function _ocGroupsClick(e) {
+  const t = e.target.closest('[data-unpick],[data-pick],[data-forget-group]');
+  if (!t) { if (e.currentTarget.id === 'outcome-groups') document.getElementById('outcome-group')?.focus(); return; }
+  if (t.dataset.unpick != null) { _ocGroupsSel = _ocGroupsSel.filter(g => g !== t.dataset.unpick); _ocGroupsRender(); }
+  else if (t.dataset.pick != null) { _ocGroupsSel = [...new Set([..._ocGroupsSel, t.dataset.pick])]; _ocGroupsRender(); }
+  else _ocForget('group', t.dataset.forgetGroup);
+}
+
+// ── Browse: the amux host's folders, on any device ──
+// The worker runs on the amux host, so its folders are what to pick from,
+// whether this page is on that Mac or on a phone. The rows are the Files
+// view's (_feBuildRow); only folders are listed.
+let _ocBrowsePath = '', _ocBrowseSeq = 0;
+async function _ocBrowseOpen(path) {
+  const box = document.getElementById('outcome-browse');
+  if (!box) return;
+  const seq = ++_ocBrowseSeq;   // a slower earlier listing must not replace a later one
+  box.hidden = false;
+  document.getElementById('outcome-browse-btn')?.setAttribute('aria-expanded', 'true');
+  const want = path || document.getElementById('outcome-dir')?.value.trim() || '~';
+  const crumbs = box.querySelector('.oc-browse-crumbs'), rows = box.querySelector('.oc-browse-rows');
+  rows.innerHTML = '';
+  rows.appendChild(_feEmptyRow('Loading…'));
+  let d = null;
+  try {
+    const r = await fetch(API + '/api/ls?path=' + encodeURIComponent(want), { headers: _authHeaders() });
+    d = await r.json();
+    if (!r.ok || d.error) throw new Error(d.error || ('HTTP ' + r.status));
+  } catch (e) {
+    if (seq !== _ocBrowseSeq) return;
+    console.warn('[outcome] cannot list ' + want, e);
+    rows.innerHTML = '';
+    rows.appendChild(_feEmptyRow('Cannot open ' + want + ': ' + (e.message || e)));
+    if (want !== '~' && !path) return _ocBrowseOpen('~');
+    return;
+  }
+  if (seq !== _ocBrowseSeq) return;
+  _ocBrowsePath = d.path;
+  crumbs.innerHTML = _feCrumbsHtml(d.path, '_ocBrowseOpen');
+  rows.innerHTML = '';
+  if (d.parent && d.parent !== d.path) rows.appendChild(_feParentRow(() => _ocBrowseOpen(d.parent)));
+  const dirs = (d.entries || []).filter(e => e.type === 'dir' && !e.name.startsWith('.'));
+  for (const e of dirs) rows.appendChild(_feBuildRow(e, d.path, 0, '', { openDir: _ocBrowseOpen, openFile: () => {} }));
+  if (!dirs.length) rows.appendChild(_feEmptyRow('No folders here'));
+  box.querySelector('.oc-browse-use').textContent = 'Use ' + (d.path.split('/').pop() || d.path);
+}
+function _ocBrowseToggle() {
+  const box = document.getElementById('outcome-browse');
+  if (box && !box.hidden) { _ocBrowseClose(); return; }
+  _ocBrowseOpen();
+}
+function _ocBrowseClose() {
+  const box = document.getElementById('outcome-browse');
+  if (box) box.hidden = true;
+  document.getElementById('outcome-browse-btn')?.setAttribute('aria-expanded', 'false');
+}
+function _ocBrowseUse() {
+  if (!_ocBrowsePath) return;
+  document.getElementById('outcome-dir').value = _ocBrowsePath;
+  _ocBrowseClose();
+}
+
+function _outcomePresetPick(name) {
+  const p = _outcomePresetList.find(x => x.name === name) || _outcomeBaseDefaults();
+  const set = (id, v) => { const el = document.getElementById(id); if (el) el.value = v; };
+  const provSel = document.getElementById('outcome-provider');
+  const prov = p.provider || 'claude';
+  if (provSel && ![...provSel.options].some(o => o.value === prov)) provSel.add(new Option(prov, prov));
+  const provChanged = provSel && provSel.value !== prov;
+  set('outcome-provider', prov);
+  if (provChanged || _ocModels.provider !== prov) _ocLoadModels(prov);
+  set('outcome-dir', p.dir); set('outcome-model', p.model); set('outcome-constraints', p.constraints);
+  const m = document.getElementById('outcome-model');
+  if (m) m.placeholder = prov === 'claude' ? (window._AMUX_DEFAULT_MODEL || 'Default') : 'Provider default';
+  set('outcome-group', '');
+  _ocGroupsSet(p.group);
+  const iso = document.getElementById('outcome-isolated'); if (iso) iso.checked = !!p.isolated;
+  set('outcome-preset-name', name || '');
+  const del = document.getElementById('outcome-preset-delete');
+  if (del) { del.hidden = !name; del.textContent = 'Delete'; delete del.dataset.armed; }
+}
+function _outcomePresetSaveToggle() {
+  const on = !!document.getElementById('outcome-save-preset')?.checked;
+  const f = document.getElementById('outcome-preset-name-field');
+  if (f) f.hidden = !on;
+  if (on) document.getElementById('outcome-preset-name')?.focus();
+}
+// Delete asks twice on the same button (a second dialog would close this one).
+async function _outcomePresetDelete(btn) {
+  const sel = document.getElementById('outcome-preset');
+  const name = sel?.value;
+  if (!name) return;
+  if (!btn.dataset.armed) { btn.dataset.armed = '1'; btn.textContent = 'Delete "' + name + '"?'; return; }
+  const saved = await _outcomePresetsEdit(list => list.filter(p => p.name !== name));
+  sel.querySelector('option[value="' + CSS.escape(name) + '"]')?.remove();
+  sel.value = '';
+  _outcomePresetPick('');
+  showToast(saved ? 'Preset "' + name + '" deleted' : 'Preset "' + name + '" deleted here; the server did not save it');
+}
+// The dialog's last state (owner, 2026-11-28): closing it keeps the preset,
+// every defaults-and-constraints field, the save-as-preset choice, whether the
+// section was open, and the attachments, as the description already was. It
+// all clears when a worker exists (_outcomeClearDraft) or on Clear.
+const _OC_FORM_KEY = 'amux_outcome_form';
+function _outcomeFormRead() {
+  try { const f = JSON.parse(localStorage.getItem(_OC_FORM_KEY) || 'null'); return f && typeof f === 'object' ? f : null; }
+  catch (e) { console.warn('[outcome] saved form state unreadable; opening on the preset', e); return null; }
+}
+function _outcomeFormSave(cfg, preset) {
+  const on = (id) => !!document.getElementById(id)?.checked;
+  const state = { preset, ...cfg, save_preset: on('outcome-save-preset'),
+    preset_name: document.getElementById('outcome-preset-name')?.value || '',
+    open: !!document.querySelector('#modal-msg .outcome-settings')?.open };
+  try { localStorage.setItem(_OC_FORM_KEY, JSON.stringify(state)); }
+  catch (e) { console.warn('[outcome] form state not saved', e); }
+}
+function _outcomeFormApply(f) {
+  const sel = document.getElementById('outcome-preset');
+  const preset = _outcomePresetList.some(p => p.name === f.preset) ? f.preset : '';
+  if (f.preset && !preset) console.info('[outcome] the saved form\'s preset "' + f.preset + '" is gone; its fields are kept');
+  if (sel) sel.value = preset;
+  _outcomePresetPick(preset);
+  const set = (id, v) => { const el = document.getElementById(id); if (el && typeof v === 'string') el.value = v; };
+  const provSel = document.getElementById('outcome-provider');
+  const prov = typeof f.provider === 'string' && f.provider ? f.provider : '';
+  if (provSel && prov && provSel.value !== prov) {
+    if (![...provSel.options].some(o => o.value === prov)) provSel.add(new Option(prov, prov));
+    provSel.value = prov;
+    _ocLoadModels(prov);
+    const m = document.getElementById('outcome-model');
+    if (m) m.placeholder = prov === 'claude' ? (window._AMUX_DEFAULT_MODEL || 'Default') : 'Provider default';
+  }
+  set('outcome-dir', f.dir); set('outcome-model', f.model); set('outcome-constraints', f.constraints);
+  if (typeof f.group === 'string') _ocGroupsSet(f.group);
+  const iso = document.getElementById('outcome-isolated'); if (iso && typeof f.isolated === 'boolean') iso.checked = f.isolated;
+  const sp = document.getElementById('outcome-save-preset');
+  if (sp) { sp.checked = !!f.save_preset; const nf = document.getElementById('outcome-preset-name-field'); if (nf) nf.hidden = !sp.checked; }
+  set('outcome-preset-name', f.preset_name);
+  const det = document.querySelector('#modal-msg .outcome-settings'); if (det) det.open = !!f.open;
+}
+// A worker exists (or the request was answered or queued): the next dialog
+// starts fresh.
+function _outcomeClearDraft() {
+  localStorage.removeItem('amux_outcome_draft');
+  localStorage.removeItem(_OC_FORM_KEY);
+  _outcomeFiles.forEach(_outcomeForget);
+  _outcomeFiles = [];
+}
+// Clear (owner, 2026-11-29): every value out. The description and attachments
+// go, the preset is None, and the groups are emptied too (None alone would
+// fill in the open tab's group). The constraints field keeps None's built-in
+// rules, so a worker started from a cleared form still has them.
+function _outcomeClearForm() {
+  _outcomeClearDraft();
+  _outcomeRenderFiles();
+  const t = document.getElementById('outcome-text'); if (t) t.value = '';
+  const sel = document.getElementById('outcome-preset'); if (sel) sel.value = '';
+  _outcomePresetPick('');
+  _ocGroupsSet('');
+  const sp = document.getElementById('outcome-save-preset'); if (sp) sp.checked = false;
+  const nf = document.getElementById('outcome-preset-name-field'); if (nf) nf.hidden = true;
+  _ocBrowseClose();
+  t?.focus();
+  showToast('Cleared');
+}
 async function openOutcome() {
-  const d = await _outcomeDefaults();
+  // Presets first: carrying old defaults over also sets the preset to open on.
+  const providersLoad = _ocProviders();
+  _outcomePresetList = await _outcomePresets();
+  const [, providers] = await Promise.all([_ocHistLoad(), providersLoad]);
+  // Opens on the preset last started with (shared across devices); None when
+  // that was None or the preset is gone.
+  const last = _outcomePresetList.some(p => p.name === _ocHist.last_preset) ? _ocHist.last_preset : '';
+  const d = _outcomeBaseDefaults();
   const draft = localStorage.getItem('amux_outcome_draft') || '';
-  const groups = [...new Set((sessions || []).flatMap(s => s.tags || []))].sort();
-  const chk = (id, on, label) => `<label class="outcome-check"><input type="checkbox" id="${id}"${on ? ' checked' : ''}> ${label}</label>`;
-  const html = `<div class="outcome-form">
+  const chk = (id, on, label, extra) => `<label class="outcome-check"><input type="checkbox" id="${id}"${on ? ' checked' : ''}${extra || ''}> ${label}</label>`;
+  const html = `<div class="outcome-form" onpaste="_outcomePaste(event)">
     <textarea id="outcome-text" class="input outcome-text" rows="4"
       placeholder="e.g. Add a dark mode toggle to settings and ship it"
       onkeydown="if(event.key==='Enter'&&(event.metaKey||event.ctrlKey)){event.preventDefault();_modalClose(true)}">${esc(draft)}</textarea>
     <div class="outcome-files">
-      <button type="button" class="btn" onclick="document.getElementById('outcome-file').click()">&#x1F4CE; Attach a recording or files</button>
+      <button type="button" class="btn" title="Or paste an image (Ctrl/Cmd+V)" onclick="document.getElementById('outcome-file').click()">&#x1F4CE; Attach a recording or files</button>
       <input type="file" id="outcome-file" multiple hidden onchange="_outcomeAttach(this.files);this.value=''">
-      <div id="outcome-file-list" class="ui-help" aria-live="polite"></div>
+      <div id="outcome-file-list" class="peek-attach-bar oc-file-list" aria-live="polite"></div>
     </div>
     <details class="outcome-settings">
-      <summary>Defaults and constraints</summary>
-      <label class="outcome-field">Group<input id="outcome-group" class="input" list="outcome-group-list" value="${esc(d.group)}" placeholder="none"></label>
-      <datalist id="outcome-group-list">${groups.map(g => '<option value="' + esc(g) + '"></option>').join('')}</datalist>
-      <label class="outcome-field">Working directory<input id="outcome-dir" class="input" value="${esc(d.dir)}" placeholder="Chosen from your description"></label>
-      <label class="outcome-field">Provider<select id="outcome-provider" class="input">
-        ${['claude', 'codex', 'gemini'].map(p => `<option value="${p}"${p === d.provider ? ' selected' : ''}>${p}</option>`).join('')}
-      </select></label>
-      <label class="outcome-field">Model<input id="outcome-model" class="input" value="${esc(d.model)}" placeholder="${esc(window._AMUX_DEFAULT_MODEL || 'default')}"></label>
+      <summary>Defaults and constraints${last ? '<span class="oc-summary-preset">· ' + esc(last) + '</span>' : ''}</summary>
+      <label class="outcome-field">Preset<span class="outcome-preset-row">
+        <select id="outcome-preset" class="input" onchange="_outcomePresetPick(this.value)">
+          <option value="">None</option>
+          ${_outcomePresetList.map(p => '<option value="' + esc(p.name) + '">' + esc(p.name) + '</option>').join('')}
+        </select>
+        <button type="button" class="btn" id="outcome-preset-delete" hidden onclick="_outcomePresetDelete(this)">Delete</button>
+      </span></label>
+      <div class="outcome-field"><label for="outcome-group">Groups</label>
+        <div class="oc-pills" id="outcome-groups" onclick="_ocGroupsClick(event)" onmousedown="_ocGroupsPress(event)">
+          <input id="outcome-group" class="oc-pill-input" autocomplete="off" placeholder="Add groups, comma-separated" onkeydown="_ocGroupKey(event)" onblur="_ocGroupsCommit()">
+        </div>
+        <div class="oc-chip-row" id="outcome-group-known" aria-label="Known groups" onclick="_ocGroupsClick(event)" onmousedown="_ocGroupsPress(event)" hidden></div>
+      </div>
+      <div class="outcome-field"><label for="outcome-dir">Working directory</label>
+        ${_ocComboHtml('dir', 'outcome-dir', d.dir, 'Chosen from your description',
+          '<button type="button" class="btn" id="outcome-browse-btn" aria-expanded="false" aria-controls="outcome-browse" onclick="_ocBrowseToggle()">Browse</button>')}
+        <div class="oc-browse" id="outcome-browse" hidden>
+          <div class="oc-browse-crumbs"></div>
+          <div class="oc-browse-rows"></div>
+          <div class="oc-browse-btns"><button type="button" class="btn primary oc-browse-use" onclick="_ocBrowseUse()">Use this folder</button>
+            <button type="button" class="btn" onclick="_ocBrowseClose()">Close</button></div>
+        </div>
+      </div>
+      <div class="outcome-row2">
+        <label class="outcome-field">Provider<select id="outcome-provider" class="input" onchange="_ocProviderChanged()">
+          ${providers.map(p => `<option value="${esc(p)}"${p === d.provider ? ' selected' : ''}>${esc(p)}</option>`).join('')}
+        </select></label>
+        <div class="outcome-field"><label for="outcome-model">Model</label>
+          ${_ocComboHtml('model', 'outcome-model', d.model, window._AMUX_DEFAULT_MODEL || 'Default')}
+        </div>
+      </div>
       <label class="outcome-field">Constraints<textarea id="outcome-constraints" class="input" rows="3">${esc(d.constraints)}</textarea></label>
       ${chk('outcome-isolated', d.isolated, 'Isolated (no board or harness prompts)')}
-      ${chk('outcome-remember', true, 'Remember these as my defaults')}
+      ${chk('outcome-save-preset', false, 'Save as a preset', ' onchange="_outcomePresetSaveToggle()"')}
+      <label class="outcome-field" id="outcome-preset-name-field" hidden>Preset name (optional)<input id="outcome-preset-name" class="input" placeholder="Named from the folder and group"></label>
     </details>
   </div>`;
-  _outcomeFiles = [];
   const shown = showFormModal('Describe what you want', html, 'Start');
+  const title = document.querySelector('#modal-msg > div');
+  if (title) {
+    title.classList.add('outcome-title');
+    title.insertAdjacentHTML('beforeend', '<button type="button" class="btn outcome-clear" id="outcome-clear" onclick="_outcomeClearForm()"'
+      + ' title="Clear every field: description, attachments, preset (None) and groups" aria-label="Clear all fields">'
+      + '<span aria-hidden="true">&#x2715;</span> Clear</button>');
+  }
+  document.querySelectorAll('#modal-msg .oc-combo-list').forEach(l => l.addEventListener('mousedown', _ocComboMouse));
+  document.getElementById('outcome-preset').value = last;
+  _outcomePresetPick(last);
+  const saved = _outcomeFormRead();
+  if (saved) _outcomeFormApply(saved);
+  _outcomeRenderFiles();   // attachments kept from the last close
   setTimeout(() => document.getElementById('outcome-text')?.focus(), 30);
   const ok = await shown;
   const v = (id) => (document.getElementById(id)?.value || '').trim();
   const on = (id) => !!document.getElementById(id)?.checked;
   const text = v('outcome-text');
   if (text) localStorage.setItem('amux_outcome_draft', text);   // kept until a worker exists
-  if (!ok || !text) return;
-  const cfg = { group: v('outcome-group'), dir: v('outcome-dir'), provider: v('outcome-provider') || 'claude',
+  const cfg = { group: _ocGroupsValue(), dir: v('outcome-dir'), provider: v('outcome-provider') || 'claude',
     model: v('outcome-model'), isolated: on('outcome-isolated'),
     constraints: document.getElementById('outcome-constraints')?.value ?? d.constraints };
+  let picked = v('outcome-preset');
+  // Saving a preset does not need a description: Start with an empty box
+  // saves the preset and starts nothing.
+  if (ok && on('outcome-save-preset')) {
+    const typed = v('outcome-preset-name');
+    const name = typed || _outcomePresetAutoName({ ...cfg, group: _createGroupsFrom(cfg.group).join(', ') }, new Set(_outcomePresetList.map(p => p.name)));
+    const replaced = _outcomePresetList.some(p => p.name === name);
+    const saved = await _outcomePresetsEdit(list => list.filter(p => p.name !== name).concat([_outcomePresetClean({ ...cfg, name })]));
+    showToast((saved ? '' : 'Saved on this device only: ') + 'Preset "' + name + '" ' + (replaced ? 'updated' : 'saved'));
+    picked = name;
+    // Saved: the next open shows it picked, with the checkbox off.
+    const sp = document.getElementById('outcome-save-preset'); if (sp) sp.checked = false;
+  }
+  _outcomeFormSave(cfg, picked);
+  if (!ok) return;
+  if (!text) { if (on('outcome-save-preset')) _ocHistRecord(cfg, picked); return; }
   const files = await _outcomeFilesReady();
   if (files === null) { showToast('Not started: an attachment did not upload. Your description is kept.'); return; }
-  if (on('outcome-remember')) {
-    const val = JSON.stringify(cfg);
-    localStorage.setItem('amux_outcome_defaults', val);
-    fetch(API + '/api/prefs', { method: 'POST', headers: _authHeaders({'Content-Type': 'application/json'}),
-      body: JSON.stringify({ key: 'outcome_defaults', value: val }) }).catch(() => {});
-  }
+  _ocHistRecord(cfg, picked);
   await _outcomeStart(text, cfg, files);
 }
 // Attachments upload as soon as they are picked (the same upload API voice
-// notes use), so Start only waits for the ones still in flight.
+// notes use), so Start only waits for the ones still in flight. Each shows as
+// the composer's attachment chip (.peek-attach-chip): an image shows itself, a
+// video its first frame under a play mark, anything else its file icon, and
+// the thumbnail opens the shared preview (_attachPreviewOpen).
 let _outcomeFiles = [];
 function _outcomeAttach(list) {
   for (const file of list || []) {
-    const it = { name: file.name, path: '', failed: false };
+    const kind = _attachKind(file.name, file.type);
+    const it = { name: file.name, file, kind, path: '', failed: false, thumb: '' };
+    if (kind === 'image' && file.size < 10 * 1024 * 1024) it.thumb = URL.createObjectURL(file);
+    if (kind === 'video') _videoFirstFrame(file).then(src => { it.thumb = src; it.frame = src ? 'captured' : 'none'; _outcomeRenderFiles(); });
     it.done = _cvUploadVoice(file).then(p => { it.path = p; it.failed = !p; _outcomeRenderFiles(); return p; });
     _outcomeFiles.push(it);
   }
   _outcomeRenderFiles();
 }
+// The first frame of a local video as a small JPEG data URL, or '' when the
+// browser cannot decode it (the chip then shows the play mark alone).
+function _videoFirstFrame(file) {
+  return new Promise(resolve => {
+    const url = URL.createObjectURL(file), v = document.createElement('video');
+    let settled = false;
+    const done = src => {
+      if (settled) return; settled = true;
+      clearTimeout(timer); v.removeAttribute('src'); v.load(); URL.revokeObjectURL(url);
+      if (window._clientDebug) window._clientDebug('outcome-video-frame', { verdict: src ? 'captured' : 'no_frame', measured: true, n_considered: 1 });
+      resolve(src);
+    };
+    const timer = setTimeout(() => done(''), 8000);
+    v.muted = true; v.playsInline = true; v.preload = 'auto';
+    v.onloadeddata = () => { v.currentTime = Math.min(0.1, (v.duration || 0) / 2); };
+    v.onseeked = () => {
+      try {
+        const w = 160, h = Math.round(w * (v.videoHeight || 9) / (v.videoWidth || 16)) || 90;
+        const c = document.createElement('canvas'); c.width = w; c.height = h;
+        c.getContext('2d').drawImage(v, 0, 0, w, h);
+        done(c.toDataURL('image/jpeg', 0.75));
+      } catch (_) { done(''); }
+    };
+    v.onerror = () => done('');
+    v.src = url;
+  });
+}
+// Ctrl/Cmd-V of an image (a screenshot) anywhere in the dialog attaches it
+// like a picked file. Clipboard images all arrive as "image.png", so each
+// gets a unique name. A text paste is left to the field.
+function _outcomePaste(e) {
+  const files = [...(e.clipboardData?.items || [])].filter(i => i.kind === 'file')
+    .map(i => i.getAsFile()).filter(Boolean)
+    .map(f => /^image\//.test(f.type) ? new File([f], _pasteImageName(f), { type: f.type }) : f);
+  if (!files.length) return;
+  e.preventDefault();
+  _outcomeAttach(files);
+  if (window._clientDebug) window._clientDebug('outcome-paste-attach', { verdict: 'attached', measured: true, n_considered: files.length });
+}
+function _outcomeThumb(f) {
+  if (f.kind === 'video') return '<span class="oc-video-thumb">' + (f.thumb ? '<img src="' + esc(f.thumb) + '" alt="">' : '')
+    + '<span class="oc-play" aria-hidden="true">&#x25B6;</span></span>';
+  if (f.kind === 'image' && f.thumb) return '<img src="' + esc(f.thumb) + '" alt="">';
+  return '<span class="chip-icon">' + (f.kind === 'audio' ? '&#x1F3B5;' : _fileIcon(f.name)) + '</span>';
+}
+// The preview shows the device's copy. It is given no path, because its
+// "Open in the file viewer" would open beneath this dialog.
+function _outcomePreview(i, opener) {
+  const f = _outcomeFiles[i];
+  if (f) _attachPreviewOpen({ name: f.name, file: f.file, path: '', state: f.failed ? 'upload failed' : f.path ? 'uploaded' : 'uploading' }, opener);
+}
+function _outcomeForget(f) {
+  if (f && f.thumb && f.thumb.startsWith('blob:')) URL.revokeObjectURL(f.thumb);
+}
+function _outcomeRemoveFile(i) {
+  _outcomeForget(_outcomeFiles[i]);
+  _outcomeFiles.splice(i, 1);
+  _outcomeRenderFiles();
+}
 function _outcomeRenderFiles() {
   const el = document.getElementById('outcome-file-list');
   if (!el) return;
-  el.innerHTML = _outcomeFiles.map((f, i) => '<span class="outcome-file">' + esc(f.name)
-    + (f.failed ? ' (did not upload)' : f.path ? '' : ' (uploading)')
-    + ' <button type="button" class="btn" aria-label="Remove ' + esc(f.name) + '" onclick="_outcomeFiles.splice(' + i + ',1);_outcomeRenderFiles()">&times;</button></span>').join(' ');
+  el.classList.toggle('has-files', _outcomeFiles.length > 0);
+  el.innerHTML = _outcomeFiles.map((f, i) => {
+    const status = f.failed ? '<span class="chip-err" title="did not upload">!</span><span class="oc-file-state">did not upload</span>'
+      : f.path ? '<span class="oc-file-ok" aria-label="uploaded">&#x2713;</span>' : '<span class="oc-file-state">uploading</span>';
+    return '<div class="peek-attach-chip outcome-file oc-kind-' + f.kind + (f.failed ? ' failed' : f.path ? '' : ' uploading') + '">'
+      + _attachThumbButton(_outcomeThumb(f), f.name, '_outcomePreview(' + i + ', this)')
+      + '<span class="chip-name" title="' + esc(f.name) + '">' + esc(f.name) + '</span>' + status
+      + '<button type="button" class="chip-remove" aria-label="Remove ' + esc(f.name) + '" title="Remove" onclick="_outcomeRemoveFile(' + i + ')">&times;</button></div>';
+  }).join('');
 }
 async function _outcomeFilesReady() {
   const paths = await Promise.all(_outcomeFiles.map(f => f.done));
@@ -12401,7 +14057,7 @@ async function _outcomeStart(text, cfg, files) {
   showToast('Reading your description' + (files.length ? ' and attachments' : '') + '...');
   const route = files.length || cfg.dir ? null : await _intentRoute(text);
   if (route?.action === 'answer' && route.answer) {
-    localStorage.removeItem('amux_outcome_draft');
+    _outcomeClearDraft();
     showFormModal(route.title || 'Answer', '<div class="outcome-answer">' + esc(route.answer).replace(/\n/g, '<br>') + '</div>', 'Done');
     return '';
   }
@@ -12409,7 +14065,7 @@ async function _outcomeStart(text, cfg, files) {
     const r = await fetch(API + '/api/sessions/' + encodeURIComponent(route.worker) + '/send', { method: 'POST',
       headers: _authHeaders({'Content-Type': 'application/json'}), body: JSON.stringify({ text, record_history: true }) }).catch(() => null);
     if (r && (r.ok || _isLocallyQueued(r))) {
-      localStorage.removeItem('amux_outcome_draft');
+      _outcomeClearDraft();
       showToast('Sent to ' + route.worker + (route.why ? ': ' + route.why : ''));
       return route.worker;
     }
@@ -12442,7 +14098,7 @@ async function _outcomeStart(text, cfg, files) {
   // The outbox holds this create durably and replays it once (a 5xx is queued
   // too). Keeping the draft here invited a second press: two workers, one goal.
   if (_isLocallyQueued(r)) {
-    localStorage.removeItem('amux_outcome_draft');
+    _outcomeClearDraft();
     showToast('Queued: ' + name + ' starts on its own when the server is reachable. See Pending operations.');
     return;
   }
@@ -12451,7 +14107,7 @@ async function _outcomeStart(text, cfg, files) {
     showToast('Not started: ' + (e || 'error ' + r.status) + '. Your description is kept.');
     return;
   }
-  localStorage.removeItem('amux_outcome_draft');
+  _outcomeClearDraft();
   showToast('Started ' + name + (dir ? ' in ' + dir : ''));
   await fetchSessions();
   document.querySelector('[data-session="' + CSS.escape(name) + '"]')?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
@@ -13137,6 +14793,8 @@ function _homeOutcomeIndexLoad(force) {
     const changed = JSON.stringify(Object.keys(by).map(k => [k, by[k].length])) !== JSON.stringify(Object.keys(_homeOutcomeIndex.by).map(k => [k, _homeOutcomeIndex.by[k].length]));
     _homeOutcomeIndex = { at: Date.now(), by, loading: false };
     if (changed && activeView === 'sessions') { try { render(); } catch (e) { console.warn('[home] card re-render failed', e); } }
+    // The worker view's Intent tab shows only when this worker has some.
+    if (peekSession) { try { _applyPeekTabVisibility(); } catch (e) { console.warn('[home] Intent tab repaint failed', e); } }
   }).catch(() => { _homeOutcomeIndex.loading = false; });
 }
 function _homeCardOutcomes(name) {
@@ -13146,9 +14804,20 @@ function _homeCardOutcomes(name) {
   const names = list.slice(0, 3).map(o => o.title).join(' · ');
   return '<div class="card-outcomes" title="Conversations from Intent routed to this worker">From Intent: ' + esc(names) + (list.length > 3 ? ' +' + (list.length - 3) : '') + '</div>';
 }
-// The conversations from Chat routed to this worker, at the top of its
-// Messages tab: conversations are organized by conversation, and a worker
-// shows the ones it owns where its messages already are. Empty shows nothing.
+// The conversations from Intent routed to this worker, in its own Intent tab
+// (owner, 2026-11-19: "These should be in a separate intent tab in the worker
+// details page"). They used to sit above the Messages list, where on a phone
+// they took the top third of the screen. The tab shows only for a worker that
+// has some (_peekIntentList), with their count.
+function _peekIntentList(name) {
+  _homeOutcomeIndexLoad(false);
+  return (_homeOutcomeIndex.by[name || peekSession] || []);
+}
+function _peekIntentTabPaint() {
+  const n = peekSession ? _peekIntentList().length : 0;
+  const c = document.getElementById('peek-tab-intent-count');
+  if (c) { c.textContent = n ? String(n) : ''; c.classList.toggle('has-count', n > 0); }
+}
 async function _peekConvsLoad() {
   const el = document.getElementById('peek-msg-convs');
   if (!el || !peekSession) return;
@@ -13157,7 +14826,7 @@ async function _peekConvsLoad() {
   try { const r = await fetch(API + '/api/intent/outcomes', { headers: _authHeaders() }); v = r.ok ? await r.json() : null; } catch (e) { console.warn('[home] conversations for the worker view did not load', e); }
   if (peekSession !== who) return;
   const mine = ((v && v.outcomes) || []).filter(o => o.worker === who);
-  el.innerHTML = !mine.length ? '' : '<div class="peek-msg-convs-head">Conversations from Intent</div><div class="home-list">'
+  el.innerHTML = !mine.length ? '<div class="dict-empty">No conversations from Intent for this worker.</div>' : '<div class="home-list">'
     + mine.slice(0, 8).map(o => '<button type="button" class="home-row" onclick="_homeOpenFromPeek(\'' + esc(o.id) + '\')">'
       + '<span class="home-row-top"><span class="home-row-title">' + esc(o.title) + '</span><span class="home-pill ' + (o.status === 'ready' ? 'ready' : 'working') + '">' + _homeStatusLabel(o.status) + '</span></span>'
       + '<span class="home-row-when">' + esc(_homeAgo(o.updated_ms)) + (o.overridden ? ' · moved here by Change' : '') + '</span></button>').join('') + '</div>';
@@ -13694,7 +15363,7 @@ async function shareSession(session) {
     }
     return;
   }
-  const perms = prompt('Share permissions:\n  output — terminal output only\n  output+files — output + working directory\n  output+files+notes — output + files + notes', 'output');
+  const perms = (await showPrompt('Share permissions:\n  output — terminal output only\n  output+files — output + working directory\n  output+files+notes — output + files + notes', '', 'output', { trim: false }));
   if (!perms) return;
   const r = await apiCall(API + '/api/sessions/' + session + '/share', {
     method: 'POST', headers: {'Content-Type':'application/json'},
@@ -13728,6 +15397,15 @@ async function deleteSession(session) {
   done();
   if (r) showToast('Worker "' + session + '" deleted');
   expanded.delete(session);
+  // The open peek is on a worker that no longer exists. Leave it for the
+  // workers overview; the list filters live in localStorage, so they stay.
+  if (r && peekSession === session) {
+    closePeek();
+    if (!peekSession) {
+      switchView('sessions');
+      amuxTrack('worker_deleted_from_peek', { verdict: 'returned_to_overview', measured: true, n_considered: 1 });
+    }
+  }
   await fetchSessions();
 }
 
@@ -13795,7 +15473,22 @@ async function _changeWorkerPaused(session, paused) {
 async function archiveSession(session) {
   closeAllMenus();
   const done = _cardBusy(session, 'Archiving');
-  const r = await apiCall(API + '/api/sessions/' + session + '/archive', { method: 'POST', headers: { 'X-Amux-UI-Token': (window._AMUX_UI_TOKEN || '') } });
+  const url = API + '/api/sessions/' + session + '/archive';
+  const post = body => fetch(url, { method: 'POST', body: JSON.stringify(body),
+    headers: _authHeaders({ 'Content-Type': 'application/json', 'X-Amux-UI-Token': (window._AMUX_UI_TOKEN || '') }) });
+  let r = null;
+  try {
+    let res = await post({});
+    let d = await res.json().catch(() => ({}));
+    // The worker Intent sends unmatched requests to: the server says what breaks, and asks.
+    if (res.status === 409 && d.code === 'intent_helper') {
+      if (!(await showConfirm(d.error, 'Archive anyway', true))) { done(); return; }
+      res = await post({ confirm_helper: true });
+      d = await res.json().catch(() => ({}));
+    }
+    if (res.ok && d.ok !== false) r = d;
+    else showToast((d && d.error) || ('Could not archive ' + session));
+  } catch (e) { showToast('Could not archive ' + session + ': ' + ((e && e.message) || e)); }
   done();
   if (r) {
     _expiredWorkerInventory.delete(session);
@@ -14856,6 +16549,32 @@ const _SCOPE_EDIT_HINT = {
   connectors: 'JSON object keyed by connector. Each value can set enabled, account, and mcp; omitted connectors inherit.',
 };
 
+// The environment registry (GET /api/scope, env capability `registry`): the
+// keys a scope file can set and the order each one resolves in. Collapsed
+// inside the hint line, so the dialog gains no row on a phone.
+function _scopeEnvRegistryRender(reg) {
+  const hint = document.getElementById('scope-edit-hint');
+  if (!hint || !Array.isArray(reg)) return;
+  const scoped = reg.filter(r => r && r.scopable);
+  if (!scoped.length) return;
+  const det = document.createElement('details');
+  det.id = 'scope-env-registry';
+  const sum = document.createElement('summary');
+  sum.textContent = scoped.length + ' keys can be set per worker or group';
+  det.appendChild(sum);
+  const list = document.createElement('div');
+  list.className = 'scope-env-registry-list';
+  scoped.forEach(r => {
+    const row = document.createElement('div');
+    row.className = 'scope-env-registry-row';
+    row.dataset.key = r.key;
+    row.textContent = r.key + '  (' + (r.order || []).join(' > ') + ')  ' + (r.doc || '');
+    list.appendChild(row);
+  });
+  det.appendChild(list);
+  hint.appendChild(det);
+}
+
 async function _scopeEditOpen(lvl, name, key) {
   const bd = document.getElementById('scope-edit-backdrop');
   const ta = document.getElementById('scope-edit-input');
@@ -14909,6 +16628,7 @@ async function _scopeEditOpen(lvl, name, key) {
       document.getElementById('scope-edit-msg').textContent = keys.length
         ? 'Values are hidden. Re-enter a value to change it, leave KEY= to preserve it, or remove the line to delete it.'
         : '';
+      _scopeEnvRegistryRender(cap.registry);
     } else {
       text = JSON.stringify(v && Object.keys(v).length ? v : (Array.isArray(v) ? v : {}), null, 2);
     }
@@ -15975,6 +17695,12 @@ function _peekChatMenuItem(s) {
 }
 
 function setPeekTab(tab) {
+  // A chat worker has no companion Chat tab (_applyPeekTabVisibility): a remembered or
+  // linked 'chat' opens its own chat, the first tab.
+  if (tab === 'chat' && peekSession && _workerRenderer(peekSession) === 'chat') {
+    console.info('[peek] verdict=chat_tab_folded_into_primary worker=' + peekSession);
+    tab = 'terminal';
+  }
   _peekTab = tab;
   // CSS reads this to drop chrome a tab does not use (phone real estate).
   const _po = document.getElementById('peek-overlay'); if (_po) _po.dataset.peekTab = tab;
@@ -16059,15 +17785,33 @@ function setPeekTab(tab) {
   const steering = document.getElementById('peek-steering-panel');
   if (tab === 'steering') { steering.classList.add('active'); _steerHistLoadedFor = null; _steeringRender(); loadPeekInstructions(); }
   else { steering.classList.remove('active'); }
+  document.getElementById('peek-tab-computer')?.classList.toggle('active', tab === 'computer');
+  const cuP = document.getElementById('peek-computer-panel');
+  if (cuP) {
+    if (tab === 'computer') { cuP.classList.add('active'); _peekComputerStart(); }
+    else { cuP.classList.remove('active'); _peekComputerStop(); }
+  }
   document.getElementById('peek-tab-tasks')?.classList.toggle('active', tab === 'tasks');
   const tasksP = document.getElementById('peek-tasks-panel');
   if (tasksP) {
     if (tab === 'tasks') { tasksP.classList.add('active'); _tasksLoad('peek', true); }
     else tasksP.classList.remove('active');
   }
+  document.getElementById('peek-tab-artifacts')?.classList.toggle('active', tab === 'artifacts');
+  const artP = document.getElementById('peek-artifacts-panel');
+  if (artP) {
+    if (tab === 'artifacts') { artP.classList.add('active'); _art.peek.retries = 0; _artLoad('peek'); }
+    else artP.classList.remove('active');
+  }
   const messages = document.getElementById('peek-messages-panel');
-  if (tab === 'messages') { messages.classList.add('active'); _peekMessagesLoad(); _peekConvsLoad(); }
+  if (tab === 'messages') { messages.classList.add('active'); _peekMessagesLoad(); }
   else { messages.classList.remove('active'); }
+  document.getElementById('peek-tab-intent')?.classList.toggle('active', tab === 'intent');
+  const intentP = document.getElementById('peek-intent-panel');
+  if (intentP) {
+    if (tab === 'intent') { intentP.classList.add('active'); _peekConvsLoad(); }
+    else intentP.classList.remove('active');
+  }
   const costPanel = document.getElementById('peek-cost-panel');
   if (tab === 'cost') { costPanel.classList.add('active'); _peekCostLoad(); }
   else { costPanel.classList.remove('active'); }
@@ -17249,6 +18993,7 @@ async function togglePeekBoardPolicy(field, on) {
 function _renderPeekIssuesBody() {
   // Don't rebuild mid-drag — a board SSE refresh would destroy the active Sortable.
   if (document.body.classList.contains('board-dragging')) return;
+  if (_deferForSortableDrag(_renderPeekIssuesBody, 'peek-board')) return;
   // NOT LOADED IS NOT EMPTY (Ethan, 2026-08-06 — screenshot of the amux worker's
   // Board tab reading "No issues for this worker yet." while that worker owned 29
   // cards). This panel renders from the global boardItems and never fetched: open
@@ -18030,6 +19775,14 @@ try {
   if (asked && asked !== APP_VER && asked.indexOf('__') !== 0)
     window._clientDebug('asset-version-mismatch', { verdict: 'html_and_app_js_builds_differ', measured: true, n_considered: 1, html_ver: asked });
 } catch (e) {}
+// The same for app.css (index.html: /app.css?v=<ver>): a sheet from another
+// build styles the new markup with old rules and nothing errors. The sheet
+// stamps its build into --amux-asset-ver.
+try {
+  const cssVer = getComputedStyle(document.documentElement).getPropertyValue('--amux-asset-ver').trim().replace(/^["']|["']$/g, '');
+  if (APP_VER.indexOf('__') !== 0 && cssVer.indexOf('__') !== 0 && cssVer !== APP_VER)
+    window._clientDebug('asset-version-mismatch', { verdict: 'app_css_and_app_js_builds_differ', measured: true, n_considered: 1, css_ver: cssVer || 'none' });
+} catch (e) { console.warn('asset version check: could not read the stylesheet build', e); }
 // The dashboard's code ran, so a cache-clear pass reached it: reset the landing
 // page's loop guard (api/static_files.rs clear_sw_landing, AMUX-5385).
 try { sessionStorage.removeItem('amux_clear_sw_n'); } catch (e) {}
@@ -18410,7 +20163,8 @@ function _workerRenderer(name) {
 // re-parsed (settled markdown blocks are frozen DOM). The finished message is
 // rendered from its full text, so it is what a full re-render produces.
 const _chat = { name: null, es: null, messages: [], streaming: null, loadedAt: 0, busy: false, queued: 0, gen: 0,
-  cursor: '', stick: true, unseen: false, raf: 0, onScroll: null, live: null, offlineNote: '' };
+  cursor: '', stick: true, unseen: false, raf: 0, onScroll: null, live: null, offlineNote: '',
+  holdUntil: 0, holdCap: 0, held: 0, onRelease: null, downSince: 0, retryTimer: 0, graceTimer: 0, attempts: 0 };
 
 // OFFLINE PARITY WITH CODING WORKERS (Ethan 2026-09-26: "make sure amux chat
 // has all the same offline capabilities as coding too"). A coding worker's
@@ -18458,9 +20212,13 @@ function _chatUnmount() {
   clearInterval(_chatWatchdog); _chatWatchdog = 0;
   const body = document.getElementById('peek-body');
   if (body && _chat.onScroll) body.removeEventListener('scroll', _chat.onScroll);
+  if (body && _chat.onRelease) for (const ev of ['touchstart', 'keydown', 'pointerdown']) body.removeEventListener(ev, _chat.onRelease);
+  _chat.onRelease = null; _chat.holdUntil = 0;
   _chat.es = null; _chat.name = null; _chat.messages = []; _chat.streaming = null; _chat.gen++;
   _chat.cursor = ''; _chat.stick = true; _chat.unseen = false; _chat.raf = 0; _chat.onScroll = null; _chat.live = null;
   _chat.loadedAt = 0; _chat.offlineNote = ''; _chat.pendingShown = 0;
+  clearTimeout(_chat.retryTimer); clearTimeout(_chat.graceTimer);
+  _chat.retryTimer = 0; _chat.graceTimer = 0; _chat.downSince = 0; _chat.attempts = 0;
   if (_peekChatPaintSkips && typeof _peekPollBeacon === 'function') {
     // Before the guard these ticks replaced the chat with terminal output.
     _peekPollBeacon('chat-terminal-paint-refused', _chat.name || peekSession, { n: _peekChatPaintSkips, verdict: 'chat_kept', measured: true });
@@ -18488,11 +20246,17 @@ async function _chatLoad(name) {
   } catch (e) {
     if (gen !== _chat.gen || _chat.name !== name) return;
     const why = (typeof online !== 'undefined' && !online) ? 'Offline.' : 'Could not reach the server (' + e.message + ').';
-    if (!(await _chatPaintCached(name, why))) _chatRender('Could not load the chat: ' + e.message);
+    // Scheduled first, so the render below knows a reconnect is under way
+    // and says so in one line instead of a raw fetch error.
+    _chatScheduleReconnect(name, 'load_failed');
+    if (!(await _chatPaintCached(name, why))) _chatRender();
     return;
   }
   if (gen !== _chat.gen || _chat.name !== name) return;
   hidePeekLoading();
+  // The history answered; the stream it opens below settles the outage
+  // (_chatRecovered on its first message) or reschedules it (onerror).
+  clearTimeout(_chat.retryTimer); _chat.retryTimer = 0;
   _chat.offlineNote = '';
   _chat.messages = d.messages || [];
   _chatCacheSave(name, _chat.messages);
@@ -18551,6 +20315,7 @@ function _chatConnect(name) {
   es.onmessage = (ev) => {
     if (_chat.es !== es || _chat.name !== name) return;
     _chatLastData = Date.now();
+    if (_chat.downSince) _chatRecovered(name);
     _chatRetries = 0;
     let m; try { m = JSON.parse(ev.data); } catch (e) { return; }
     _chatOnEvent(name, m);
@@ -18559,14 +20324,61 @@ function _chatConnect(name) {
     if (_chat.es !== es || _chat.name !== name) return;
     try { es.close(); } catch (e) {}
     if (_chat.es === es) _chat.es = null;
-    _chatRetries++;
-    const delay = Math.min(2000 * _chatRetries, 30000);
-    setTimeout(() => {
-      if (_chat.name === name && !_chat.es) {
-        _chatLoad(name);
-      }
-    }, delay);
+    _chatScheduleReconnect(name, 'stream_error');
   };
+}
+
+// INTERMITTENT CONNECTIVITY (Ethan, 2026-11-27: "We need better handling of
+// intermittent data connectivity", over a Chat tab stuck on "Stream
+// disconnected. Reconnect"). A dropped stream retried once: that retry
+// reloaded the history, and when the network was still down the failed reload
+// scheduled nothing, so the tab waited for a click forever. Every failure now
+// lands here and keeps retrying with backoff (1s doubling to 15s, jittered)
+// until the stream is back; coming back online, to the tab or to the window
+// retries at once (_chatResume). A blip shorter than the grace period shows
+// nothing; after it, one quiet line says what is happening and offers Retry now.
+const _CHAT_DOWN_GRACE_MS = 4000;
+function _chatScheduleReconnect(name, why) {
+  if (_chat.name !== name) return;
+  if (!_chat.downSince) {
+    _chat.downSince = Date.now();
+    clearTimeout(_chat.graceTimer);
+    _chat.graceTimer = setTimeout(() => { if (_chat.name === name && _chat.downSince && !_chat.es) _chatRender(); }, _CHAT_DOWN_GRACE_MS + 50);
+  }
+  _chat.attempts++;
+  _chatRetries = _chat.attempts;
+  const offline = (typeof online !== 'undefined' && !online) || navigator.onLine === false;
+  // Offline, the 'online' event retries at once; the timer is the backstop for
+  // a network that comes back without firing it.
+  const delay = offline ? 15000 : Math.min(1000 * 2 ** Math.min(_chat.attempts - 1, 4), 15000) + Math.random() * 500;
+  clearTimeout(_chat.retryTimer);
+  _chat.retryTimer = setTimeout(() => {
+    _chat.retryTimer = 0;
+    if (_chat.name === name && !_chat.es) _chatLoad(name);
+  }, delay);
+  if (_chat.attempts === 1 || _chat.attempts % 10 === 0) {
+    try { amuxTrack('chat_stream_down', { session: name, why, attempts: _chat.attempts, offline, down_ms: Date.now() - _chat.downSince, measured: true, n_considered: 1 }); } catch (e) { console.warn('[chat] down beacon failed', e); }
+  }
+}
+function _chatRecovered(name) {
+  clearTimeout(_chat.retryTimer); clearTimeout(_chat.graceTimer);
+  _chat.retryTimer = 0; _chat.graceTimer = 0;
+  if (_chat.downSince) {
+    try { amuxTrack('chat_stream_recovered', { session: name, attempts: _chat.attempts, down_ms: Date.now() - _chat.downSince, measured: true, n_considered: 1 }); } catch (e) { console.warn('[chat] recovered beacon failed', e); }
+  }
+  const shown = _chat.downSince && Date.now() - _chat.downSince >= _CHAT_DOWN_GRACE_MS;
+  _chat.downSince = 0; _chat.attempts = 0; _chatRetries = 0;
+  // The reconnecting line is drawn by a full render; take it down the same way.
+  if (shown) _chatRender();
+}
+// Back online, back to the tab, or the window refocused: retry now rather
+// than waiting out the backoff.
+function _chatResume() {
+  if (!_chat.name || _chat.es || document.hidden || !_chatShowing()) return;
+  if (!_chat.downSince && _chat.loadedAt) return;
+  clearTimeout(_chat.retryTimer); _chat.retryTimer = 0;
+  _chat.attempts = 0;
+  _chatLoad(_chat.name);
 }
 function _chatStartWatchdog(name) {
   clearInterval(_chatWatchdog);
@@ -18639,10 +20451,26 @@ function _chatMount(name) {
     // to read earlier output pins the view until they come back down.
     _chat.onScroll = () => {
       const atBottom = body.scrollHeight - body.scrollTop - body.clientHeight < 80;
+      // A JUMP HOLDS THE BOTTOM BRIEFLY (owner, 2026-11-23: "when I click jump
+      // to bottom it still doesnt do it"). A reply streaming in grows the page
+      // between the jump and the scroll events it causes, and a trackpad's
+      // momentum keeps scrolling after the click, so the first scroll event
+      // read "not at the bottom" and turned following off: the view fell
+      // further behind each second. While scroll events keep coming (a
+      // momentum tail of any length, up to 3 s after the jump) it stays at the
+      // bottom, until the reader touches, presses a key or grabs the scrollbar.
+      if (!atBottom && Date.now() < _chat.holdUntil) {
+        body.scrollTop = body.scrollHeight;
+        _chat.held++;
+        _chat.holdUntil = Math.min(_chat.holdCap, Date.now() + 400);
+        return;
+      }
       _chat.stick = atBottom;
       if (atBottom && _chat.unseen) { _chat.unseen = false; _chatJumpPill(); }
     };
     body.addEventListener('scroll', _chat.onScroll, { passive: true });
+    _chat.onRelease = () => { _chat.holdUntil = 0; };
+    for (const ev of ['touchstart', 'keydown', 'pointerdown']) body.addEventListener(ev, _chat.onRelease, { passive: true });
   }
   // Same as a coding worker's open-time cache paint: show the saved
   // conversation at once; the live snapshot replaces it when it arrives.
@@ -18654,6 +20482,9 @@ function _chatMount(name) {
 // carries live updates; the poll only re-syncs a view that has gone quiet.
 function _chatRefresh(name) {
   if (_chat.name !== name) { _chatMount(name); return Promise.resolve(); }
+  // During an outage the reconnect timer owns the retries. Loading here too
+  // repainted the chat on every poll tick, so Retry now moved under the tap.
+  if (_chat.downSince) return Promise.resolve();
   if (Date.now() - _chat.loadedAt > 15000 && !_chat.streaming) return _chatLoad(name);
   return Promise.resolve();
 }
@@ -18670,7 +20501,8 @@ function _chatReconnect() {
   const name = _chat.name;
   if (!name) return;
   if (_chat.es) { try { _chat.es.close(); } catch (e) {} _chat.es = null; }
-  _chatRetries = 0;
+  clearTimeout(_chat.retryTimer); _chat.retryTimer = 0;
+  _chat.attempts = 0; _chatRetries = 0;
   showToast('Reconnecting chat...');
   _chatLoad(name);
 }
@@ -18922,20 +20754,24 @@ function _chatRender(errorText) {
   const s = sessions.find(x => x.name === _chat.name) || {};
   const chatOf = _chatCompanionOf(_chat.name);
   let html = '';
-  if (_chat.offlineNote) html += '<div class="chat-offline-note" role="status">' + esc(_chat.offlineNote) + '</div>';
-  if (errorText) html += '<div class="chat-empty">' + esc(errorText)
-    + ' <button class="btn" style="margin-top:var(--space-2);font-size:var(--fs-base);" onclick="_chatReconnect()">Reconnect</button></div>';
-  if (!errorText && !_chat.es && _chat.name && !_chat.streaming) {
-    html += '<div class="chat-offline-note" role="status" style="cursor:pointer;" onclick="_chatReconnect()">'
-      + 'Stream disconnected. <u>Reconnect</u></div>';
-  }
+  const down = _chat.downSince && !_chat.es && Date.now() - _chat.downSince >= _CHAT_DOWN_GRACE_MS;
+  if (down) {
+    // One line for the whole outage, in place of the saved-copy note: the
+    // conversation below is still the saved one, and it says so.
+    const offline = (typeof online !== 'undefined' && !online) || navigator.onLine === false;
+    html += '<div class="chat-offline-note chat-reconnecting" role="status">'
+      + (offline ? 'Offline. The chat reconnects when the connection is back.' : 'Connection lost. Reconnecting…')
+      + ' <button type="button" class="chat-retry-now" onclick="_chatReconnect()">Retry now</button></div>';
+  } else if (_chat.offlineNote) html += '<div class="chat-offline-note" role="status">' + esc(_chat.offlineNote) + '</div>';
+  if (errorText && !_chat.downSince) html += '<div class="chat-empty">' + esc(errorText)
+    + ' <button class="btn" style="margin-top:var(--space-2);font-size:var(--fs-base);" onclick="_chatReconnect()">Retry now</button></div>';
   // A pending send the server has already recorded is the SAME message: drop
   // it BY msg_id (never by text). The outbox entry outlives the server's copy
   // while its response is in flight or awaiting a receipt, and the Chat tab
   // showed both (Ethan, 2026-10-01: "chat creates a duplicate message").
   const recordedIds = new Set(_chat.messages.filter(x => x.role === 'user' && x.msg_id).map(x => x.msg_id));
   const pendingSends = _pendingSendsFor(_chat.name).filter(p => !p.msg_id || !recordedIds.has(p.msg_id));
-  if (!_chat.messages.length && !_chat.streaming && !errorText && !pendingSends.length) {
+  if (!_chat.messages.length && !_chat.streaming && !errorText && !pendingSends.length && !_chat.downSince) {
     html += '<div class="chat-empty">' + (chatOf
       ? 'Ask anything about ' + esc(chatOf) + '\u2019s work below.'
       : s.running
@@ -18986,12 +20822,26 @@ async function _chatInterrupt(target) {
   }
 }
 
+// Every jump to the bottom of a chat comes here: the chat's own Latest pill and
+// the peek's Jump to bottom. It used to scroll smoothly, and during a streaming
+// reply each frame of that animation read "not at the bottom", so following
+// switched off and the view never arrived (2,400 px behind after 2 s, measured).
+// Now it lands at once and holds there while the scrolling settles (see _chat.onScroll).
 function _chatJumpToLatest() {
   const body = document.getElementById('peek-body');
   if (!body) return;
+  const gap = Math.round(body.scrollHeight - body.scrollTop - body.clientHeight);
   _chat.stick = true; _chat.unseen = false;
-  body.scrollTo({ top: body.scrollHeight, behavior: 'smooth' });
+  _chat.holdUntil = Date.now() + 1000; _chat.holdCap = Date.now() + 3000; _chat.held = 0;
+  body.scrollTop = body.scrollHeight;
   _chatJumpPill();
+  setTimeout(() => {
+    if (!document.contains(body)) return;
+    const left = Math.round(body.scrollHeight - body.scrollTop - body.clientHeight);
+    if (typeof _peekPollBeacon === 'function') _peekPollBeacon('chat-jump-to-latest', _chat.name || peekSession, {
+      gap_px: gap, left_px: left, held: _chat.held, streaming: !!_chat.live,
+      verdict: left < 80 ? 'chat_jump_landed' : 'chat_jump_fell_short', measured: true, n_considered: 1 });
+  }, 1100);
 }
 function _chatJumpPill() {
   const b = document.querySelector('#peek-body .chat-jump');
@@ -19169,7 +21019,18 @@ function _frozenWorker(next) {
   return true;
 }
 
+// A page opened on a #peek= address keeps the fleet hidden until the worker
+// opens (index.html adds boot-peek-pending): a tab returned to from a link
+// showed the Workers list first, then entered the worker (owner, 2026-11-23).
+function _peekBootReveal(verdict, name) {
+  const h = document.documentElement;
+  if (!h.classList.contains('boot-peek-pending')) return;
+  h.classList.remove('boot-peek-pending');
+  amuxTrack('peek_boot_reveal', { verdict, session: name || '', ms: Math.round(performance.now()), measured: true, n_considered: 1 });
+  if (verdict !== 'worker_opened') console.warn('[amux] peek_boot_reveal: ' + verdict + ', the Workers list shows instead of ' + (name || 'the worker'));
+}
 function openPeek(name, opts) {
+  _peekBootReveal('worker_opened', name);
   if (_frozenWorker(name)) return;
   _peekAgentsReset();
   _vxOnPeekOpen(name);   // switching worker ends another worker's live conversation
@@ -19194,6 +21055,7 @@ function openPeek(name, opts) {
     if (peekSession) _peekFilesStash(peekSession);
     _peekFilesRestore(name);
   }
+  _navVisit('worker', name, name);
   peekSession = name;
   _applyPeekTabVisibility();
   _syncComposerPending();
@@ -19954,6 +21816,202 @@ function _peekFileBrowser() {
   if (_splitPaneOpen('#path=' + encodeURIComponent(peekSessionDir || '/'), 'files')) return;
   openExplore(peekSessionDir, peekSession);
 }
+// ── Computer tab: what a worker did in this Mac's apps (Athena sends each
+// step's screenshot into the chat; amux shows them on the worker). The rows
+// come from GET /api/computer/mac/activity, which the server writes on every
+// call, refused or not. Polled every 2s while the tab is shown, never otherwise.
+let _peekComputerTimer = null;
+let _peekComputerSig = null;   // null: nothing rendered yet (an empty feed's signature is '')
+let _peekComputerTicks = 0;
+let _peekComputerStatus = null;   // GET /api/computer/mac/status?session= for peekSession
+function _peekComputerStart() {
+  _peekComputerStop();
+  _peekComputerSig = null;
+  _peekComputerTicks = 0;
+  _peekComputerHeadLoad();
+  _peekComputerLoad();
+  _peekComputerTimer = setInterval(() => {
+    if (document.hidden || _peekTab !== 'computer') return;
+    _peekComputerLoad();
+    // The status asks the driver for its permissions: every 16s is enough.
+    if (++_peekComputerTicks % 8 === 0) _peekComputerHeadLoad();
+  }, 2000);
+}
+
+// ── The Computer tab's head: is computer use on, what macOS granted, which
+// apps this worker may use, and what it is waiting on you for, with the
+// buttons to answer it right here (owner, 2026-11-25: "the stuff is in the
+// computer use tab, this needs to be richer"). Allow goes through the same
+// approval the Needs-you card does; an app added by hand is a scope write.
+async function _peekComputerHeadLoad() {
+  const w = peekSession;
+  const host = document.getElementById('peek-computer-head');
+  if (!host || !w) return;
+  let d = null;
+  try {
+    const r = await fetch(API + '/api/computer/mac/status?session=' + encodeURIComponent(w), { headers: _authHeaders(), signal: AbortSignal.timeout(8000) });
+    d = await r.json().catch(() => null);
+    if (!r.ok) d = { error: (d && d.error) || ('HTTP ' + r.status) };
+  } catch (e) { d = { error: 'amux is unreachable' }; }
+  if (w !== peekSession) return;
+  _peekComputerStatus = d;
+  _peekComputerHeadRender();
+  // Refused rows offer Allow only while the app is still not allowed.
+  _peekComputerSig = null;
+  _peekComputerLoad();
+}
+function _pcuApps() {
+  const sw = (_peekComputerStatus && _peekComputerStatus.switches) || {};
+  return Array.isArray(sw.apps) ? sw.apps.filter(Boolean) : [];
+}
+function _pcuAllowed(app) {
+  const sw = (_peekComputerStatus && _peekComputerStatus.switches) || {};
+  if (sw.any_app) return true;
+  const want = String(app || '').toLowerCase();
+  return _pcuApps().some(a => a === '*' || want.includes('(' + a.toLowerCase() + ')') || want.split(' (')[0] === a.toLowerCase());
+}
+// "Slack (com.tinyspeck.slackmacgap)" -> "com.tinyspeck.slackmacgap"; a bare name stays a name.
+function _pcuAppId(label) {
+  const m = String(label || '').match(/\(([^)]+)\)\s*$/);
+  return m ? m[1] : String(label || '').trim();
+}
+function _pcuAppName(label) { return String(label || '').split(' (')[0] || label; }
+function _peekComputerHeadRender() {
+  const host = document.getElementById('peek-computer-head');
+  if (!host) return;
+  const d = _peekComputerStatus;
+  const w = peekSession;
+  if (!d) { host.innerHTML = '<p class="ui-help">Reading computer use…</p>'; return; }
+  if (d.error && !('up' in d)) { host.innerHTML = '<p class="ui-error" role="alert">Computer use status: ' + esc(d.error) + '</p>'; return; }
+  const perms = d.permissions || {};
+  const perm = (on, name) => '<span class="pcu-perm" data-on="' + (on ? '1' : '0') + '">' + (on ? '✓ ' : '✗ ') + esc(name) + '</span>';
+  const inApp = typeof _macSettingsBridge === 'function' && _macSettingsBridge();
+  const state = d.up
+    ? '<span class="pcu-state" data-up="1">On</span>' + perm(perms.accessibility, 'Accessibility') + perm(perms.screen_recording, 'Screen Recording')
+    : '<span class="pcu-state" data-up="0">Off</span><span class="ui-help">' + esc(d.why || 'the amux Mac app is not running computer use') + '</span>'
+      + (inApp ? '<button type="button" class="btn" id="pcu-turn-on" onclick="_macSettingsOpen()">Open This Mac settings</button>'
+               : '<span class="ui-help">Turn it on in the amux Mac app: Settings, This Mac, Computer use.</span>');
+  const sw = d.switches || {};
+  const apps = _pcuApps();
+  const chips = sw.any_app
+    ? '<span class="pcu-chip">Any app that is not blocked</span>'
+    : apps.length ? apps.map(a => '<span class="pcu-chip">' + esc(a)
+        + '<button type="button" class="pcu-chip-x" aria-label="Stop ' + esc(w) + ' using ' + esc(a) + '" title="Stop this worker using ' + esc(a) + '" onclick="_pcuRemoveApp(\'' + escJs(a) + '\')">×</button></span>').join('')
+    : '<span class="ui-help">None yet</span>';
+  const ask = d.ask;
+  const askRow = ask ? '<div class="pcu-ask" role="group" aria-label="Waiting on you"><span class="pcu-ask-what"><b>Waiting on you:</b> ' + esc(w) + ' asked to use '
+      + esc(ask.resource || 'an app') + (ask.asked_at ? ' · ' + esc(timeAgo(ask.asked_at)) : '') + '</span>'
+      + '<span class="pcu-ask-btns"><button type="button" class="btn primary" id="pcu-ask-allow" onclick="_pcuDecide(\'approve\')">Allow</button>'
+      + '<button type="button" class="btn" id="pcu-ask-keep" onclick="_pcuDecide(\'reject\')">Keep refused</button></span></div>' : '';
+  host.innerHTML = '<div class="pcu-status">' + state + '</div>'
+    + '<div class="pcu-apps"><span class="pcu-apps-label">Apps ' + esc(w) + ' may use:</span>' + chips
+    + (sw.any_app ? '' : '<button type="button" class="btn" id="pcu-add-app" onclick="_pcuAddApp()">Add an app…</button>') + '</div>'
+    + askRow;
+}
+// The worker's own apps, written at its worker scope (the owner's dashboard may; a worker may not).
+async function _pcuWriteApps(list, why) {
+  const w = peekSession;
+  const r = await fetch(API + '/api/scope', { method: 'PUT', headers: _authHeaders({ 'Content-Type': 'application/json' }),
+    body: JSON.stringify({ level: 'worker', name: w, capability: 'env', value: { AMUX_MAC_APPS: list.join(',') } }), _skipOutbox: true });
+  const d = await r.json().catch(() => ({}));
+  if (!r.ok) { showToast('Not saved: ' + (d.error || ('HTTP ' + r.status))); return false; }
+  showToast(why);
+  await _peekComputerHeadLoad();
+  return true;
+}
+async function _pcuAllowApp(label) {
+  const id = _pcuAppId(label);
+  const d = _peekComputerStatus || {};
+  // The open ask for this same app: answer it, so its card closes and the worker is told.
+  if (d.ask && _pcuAppId(d.ask.resource) === id) return _pcuDecide('approve');
+  const apps = _pcuApps();
+  if (!apps.includes(id)) apps.push(id);
+  return _pcuWriteApps(apps, _pcuAppName(label) + ' allowed for ' + peekSession);
+}
+async function _pcuRemoveApp(app) {
+  return _pcuWriteApps(_pcuApps().filter(a => a !== app), peekSession + ' may no longer use ' + app);
+}
+async function _pcuAddApp() {
+  const v = await showPrompt('Let ' + peekSession + ' use an app (its name or bundle id). Terminals, password managers and System Settings stay off limits whatever you list.',
+    'e.g. Slack or com.tinyspeck.slackmacgap');
+  const id = (v || '').trim();
+  if (!id) return;
+  const apps = _pcuApps();
+  if (apps.includes(id)) { showToast(peekSession + ' may already use ' + id); return; }
+  apps.push(id);
+  return _pcuWriteApps(apps, id + ' allowed for ' + peekSession);
+}
+async function _pcuDecide(decision) {
+  const d = _peekComputerStatus || {};
+  if (!d.ask) return;
+  const w = peekSession;
+  const btns = document.querySelectorAll('#peek-computer-head .pcu-ask button');
+  btns.forEach(b => b.disabled = true);
+  try {
+    const r = await fetch(API + '/api/approvals/decide', { method: 'POST', headers: _authHeaders({ 'Content-Type': 'application/json' }),
+      body: JSON.stringify({ approval_ref: d.ask.approval_ref, decision }), _skipOutbox: true, signal: AbortSignal.timeout(15000) });
+    const out = await r.json().catch(() => ({}));
+    if (!r.ok) { showToast('Not saved: ' + (out.error || ('HTTP ' + r.status))); return; }
+    showToast(decision === 'approve' ? _pcuAppName(d.ask.resource) + ' allowed for ' + w + '; it was told to retry' : 'Kept refused: ' + w + ' still may not use ' + _pcuAppName(d.ask.resource));
+  } catch (e) {
+    showToast('Not saved: ' + (e && e.name === 'TimeoutError' ? 'amux did not answer in 15s' : 'amux is unreachable'));
+  } finally {
+    btns.forEach(b => b.disabled = false);
+    await _peekComputerHeadLoad();
+  }
+}
+function _peekComputerStop() {
+  if (_peekComputerTimer) { clearInterval(_peekComputerTimer); _peekComputerTimer = null; }
+}
+async function _peekComputerLoad() {
+  const list = document.getElementById('peek-computer-list');
+  const count = document.getElementById('peek-computer-count');
+  const w = peekSession;
+  if (!list || !w) return;
+  let d;
+  try {
+    const r = await fetch(API + '/api/computer/mac/activity?limit=40&session=' + encodeURIComponent(w), { headers: _authHeaders(), signal: AbortSignal.timeout(6000) });
+    d = r.ok ? await r.json() : null;
+  } catch (e) { d = null; }
+  if (w !== peekSession) return;
+  if (!d || !d.measured) {
+    if (!list.children.length) list.innerHTML = '<li class="pcu-empty">Could not read the activity feed.</li>';
+    return;
+  }
+  const rows = d.rows || [];
+  const sig = rows.map(x => x.ts + x.verdict).join('|') + '#' + _pcuApps().join(',') + (_peekComputerStatus ? '' : '?');
+  if (sig === _peekComputerSig) return;
+  _peekComputerSig = sig;
+  count.textContent = rows.length ? rows.length + (rows.length >= 40 ? '+' : '') + ' steps' : '';
+  const badge = document.getElementById('peek-tab-computer-count');
+  if (badge) badge.textContent = rows.length ? String(rows.length) : '';
+  if (!rows.length) {
+    list.innerHTML = '<li class="pcu-empty">No computer use yet. When this worker reads or acts in an app on this Mac (amux computer mac), each step shows here with what it saw.</li>';
+    return;
+  }
+  // The newest screenshot is what the worker sees now: large, above the steps.
+  const latest = rows.find(x => x.screenshot);
+  list.innerHTML = (latest ? '<li class="pcu-now"><span class="pcu-now-label">Latest view · ' + esc(latest.apps || '') + ' · '
+      + esc(timeAgo(latest.ts / 1000)) + '</span><button type="button" class="pcu-shot pcu-shot-big" data-path="' + esc(latest.screenshot) + '" title="Open this screenshot"><img alt="What the worker saw last" src="'
+      + esc(_authUrl(API + '/api/file/raw?path=' + encodeURIComponent(latest.screenshot))) + '"></button></li>' : '')
+    + rows.map(x => {
+    const t = new Date(x.ts).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+    const ok = x.verdict === 'called';
+    const what = ok ? 'done' : (x.code || x.verdict || 'refused').replace(/_/g, ' ');
+    const allow = x.code === 'app_not_allowed' && x.apps && _peekComputerStatus && !_pcuAllowed(x.apps)
+      ? '<button type="button" class="btn primary pcu-allow" onclick="_pcuAllowApp(\'' + escJs(x.apps) + '\')">Allow ' + esc(_pcuAppName(x.apps)) + '</button>' : '';
+    const detail = x.detail ? '<span class="pcu-detail">' + esc(x.detail) + '</span>' : '';
+    const ms = ok && x.ms ? '<span class="pcu-ms">' + (x.ms >= 1000 ? (x.ms / 1000).toFixed(1) + 's' : x.ms + 'ms') + '</span>' : '';
+    const shot = x.screenshot
+      ? '<button type="button" class="pcu-shot" data-path="' + esc(x.screenshot) + '" title="Open this screenshot"><img loading="lazy" alt="What the worker saw" src="' + esc(_authUrl(API + '/api/file/raw?path=' + encodeURIComponent(x.screenshot))) + '"></button>'
+      : '';
+    return '<li class="pcu-row' + (ok ? '' : ' pcu-refused') + '" data-verdict="' + esc(x.verdict || '') + '">'
+      + '<div class="pcu-line"><span class="pcu-time">' + esc(t) + '</span><code class="pcu-tool">' + esc(x.tool || '') + '</code>'
+      + '<span class="pcu-app">' + esc(x.apps || '') + '</span>' + detail + ms + '<span class="pcu-verdict">' + esc(what) + '</span>' + allow + '</div>' + shot + '</li>';
+  }).join('');
+  list.querySelectorAll('.pcu-shot').forEach(b => { b.onclick = () => openFilePreview(b.dataset.path); });
+}
+
 function togglePeekSplit() {
   if (_nativeSplit()) { _splitBeacon('split_pane_opened', { what: 'page' }); return; }
   _peekFileBrowser();
@@ -20302,7 +22360,7 @@ async function _psfViewFile(filePath) {
       content.appendChild(iframe);
       // Same as the file overlay: load from the file's own URL so in-page
       // anchors and relative links stay inside the document (see _htmlPreviewUrl).
-      const _pu = _htmlPreviewUrl(data.path || filePath);
+      const _pu = _htmlPreviewUrl(data.path || filePath, data.etag);
       _htmlSiteFrame(iframe, data.path || filePath, () => { if (_pu) iframe.src = _authUrl(_pu); else iframe.srcdoc = data.content; });
     } else if (data.content != null) {
       content.className = 'file-overlay-body file-code';
@@ -20831,13 +22889,68 @@ function _linkWrap(L, htmlText) {
   }
   const cls = /\.md(?::\d+)*$/i.test(L.value) ? 'md-link' : 'file-link';
   const title = typeof _resolveOutputPath === 'function' ? ' title="Open: ' + ea(_resolveOutputPath(L.value.replace(/(?::\d+){1,2}$/, ''))) + '"' : '';
-  return '<span class="' + cls + '" data-path="' + ea(L.value) + '"' + title + ' onclick="_openLinkedPath(this,event)">' + htmlText + '</span>';
+  return _outputFileLink(cls, L.value, title, htmlText);
 }
+// A PATH IN WORKER OUTPUT IS A REAL LINK (owner, 2026-11-21: "if there's a
+// relative path that is being sent back in a response, I can't
+// middle-mouse-button-click it to open a new tab"). It was a <span> with an
+// onclick, so a middle, ⌘ or ctrl click and "Open Link in New Tab" had no
+// address to open. It is an <a> whose href is this dashboard's #path= deep
+// link to the file. A plain click still opens it here (_openLinkedPath); any
+// other way of opening it is the browser's.
+//
+// A relative path names a file only against the worker's cwd, and the blind
+// join is wrong when the worker wrote it from an ancestor (AMUX-3511). So the
+// href starts as the blind join and is replaced with the server's answer
+// (/api/fs/resolve) when the pointer reaches the link, before any click can
+// land. Answers are kept per cwd, so a re-rendered link starts resolved.
+const _outputHrefCache = new Map();
+function _outputFileHref(p) {
+  // Guarded like _linkWrap's title: the render code is also loaded alone,
+  // without the resolver defined further down (e2e/peek-links.test.mjs).
+  if (typeof _resolveOutputPath !== 'function' || typeof _encodeHashPath !== 'function') return '';
+  const raw = String(p || '').replace(/(?::\d+){1,2}$/, '');
+  const cwd = (typeof peekSessionDir === 'string' && peekSessionDir) || '';
+  const full = _outputHrefCache.get(cwd + '\n' + raw) || _resolveOutputPath(raw);
+  if (!full.startsWith('/') && !full.startsWith('~/')) return '';
+  return location.origin + location.pathname + (typeof _linkViewerQuery === 'function' ? _linkViewerQuery() : '') + '#path=' + _encodeHashPath(full);
+}
+// labelHtml is already-escaped HTML (the visible path, possibly coloured).
+function _outputFileLink(cls, path, attrs, labelHtml) {
+  const ea = s => String(s).replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  const href = _outputFileHref(path);
+  return '<a class="' + cls + '"' + (href ? ' href="' + ea(href) + '"' : '') + ' data-path="' + ea(path) + '"'
+    + (attrs || '') + ' onclick="_openLinkedPath(this,event)">' + labelHtml + '</a>';
+}
+function _outputLinkResolve(e) {
+  const a = e.target && e.target.closest && e.target.closest('a.file-link[data-path], a.md-link[data-path]');
+  if (!a || a.dataset.resolved) return;
+  const raw = (a.dataset.path || '').replace(/(?::\d+){1,2}$/, '');
+  const cwd = (typeof peekSessionDir === 'string' && peekSessionDir) || '';
+  a.dataset.resolved = '1';
+  if (!raw || raw.startsWith('/') || raw.startsWith('~/') || !cwd) return;
+  const key = cwd + '\n' + raw;
+  if (_outputHrefCache.has(key)) { a.setAttribute('href', _outputFileHref(raw)); return; }
+  _resolveLinkedPath(raw).then(full => {
+    if (!full || (!full.startsWith('/') && !full.startsWith('~/'))) return;
+    const blind = _resolveOutputPath(raw);
+    if (_outputHrefCache.size > 2000) _outputHrefCache.clear();
+    _outputHrefCache.set(key, full);
+    a.setAttribute('href', _outputFileHref(raw));
+    if (full !== blind) console.info('[amux] output_link_href_resolved', { from: blind, to: full });
+  });
+}
+if (typeof document !== 'undefined') ['pointerover', 'pointerdown', 'focusin', 'contextmenu'].forEach(ev => document.addEventListener(ev, _outputLinkResolve, true));
 // Open a path from worker output through the one resolver every output link
 // uses (_openPathFromOutput: server-side resolve against the worker's cwd).
+// Only a plain primary click: a modifier click is the browser's new tab, and
+// the click must not reach a header or card toggle behind the link either.
 function _openLinkedPath(el, ev) {
-  if (window.getSelection && String(window.getSelection()) !== '') return;
+  if (ev.button || ev.metaKey || ev.ctrlKey || ev.shiftKey || ev.altKey) { ev.stopPropagation(); return; }
+  // A plain click never follows the href, even when it only ends a drag or
+  // double-click select (then it opens nothing): the link is an <a> now.
   ev.preventDefault(); ev.stopPropagation();
+  if (window.getSelection && String(window.getSelection()) !== '') return;
   const p = (el.dataset.path || '').replace(/(?::\d+){1,2}$/, '');
   if (p) _openPathFromOutput(p);
 }
@@ -21136,7 +23249,7 @@ async function _fileCtxRun(act) {
   if (act === 'window') {
     // Synchronous on purpose: after an await the browser no longer treats this
     // as the user's click and blocks the window.
-    window.open(location.origin + location.pathname + '#path=' + _encodeHashPath(c.full), '_blank');
+    window.open(location.origin + location.pathname + (c.output ? _linkViewerQuery() : '') + '#path=' + _encodeHashPath(c.full), '_blank');
     return;
   }
   if (c.ready) await c.ready;
@@ -21276,9 +23389,8 @@ function _linkifyPaths(safeHtml) {
       const cls = /\.md$/i.test(p) ? 'md-link' : 'file-link';
       const shown = p + (line || '');
       // data-path is what the right-click menu reads (_fileCtxMenu).
-      return pre + at + '<span class="' + cls + '" data-path="' + esc(p) + '" title="Open in the file browser: '
-        + esc(_resolveOutputPath(p)) + '" onclick="event.preventDefault();event.stopPropagation();'
-        + "_openPathFromOutput('" + escJs(p) + "')" + '">' + esc(shown) + '</span>'
+      // A real link (_outputFileLink): a middle or ⌘ click opens a tab.
+      return pre + at + _outputFileLink(cls, p, ' title="Open in the file browser: ' + esc(_resolveOutputPath(p)) + '"', esc(shown))
         + (dot ? '.' : '');
     });
   } catch (e) { return safeHtml; }
@@ -21490,8 +23602,21 @@ const _peekToolCollapsed = {};
 // does, and a single click toggles after a beat so a second click can cancel
 // it instead of collapsing the block under the selection.
 let _ptcClickTimer = 0;
+// A LINK IN THE HEADER IS A LINK, NOT A TOGGLE (owner, 2026-11-21: "if I
+// click a response that has a link in it, it collapses the response text").
+// A reply's first line is its header, so a URL, file path or card id on that
+// line bubbled its click here and folded the reply 250 ms after the link
+// opened. A click on a link or control inside the header does its own job.
+const _PTC_HEAD_OWN_CLICK = 'a[href], button, input, select, textarea, [role="link"], [onclick]';
 function _peekToggleTool(id, ev) {
-  const onCaret = !!(ev && ev.target && ev.target.closest && ev.target.closest('.ptc-caret'));
+  const t = ev && ev.target && ev.target.closest ? ev.target : null;
+  const own = t && t.closest(_PTC_HEAD_OWN_CLICK);
+  if (own && !own.classList.contains('ptc-head') && own.closest('.ptc-head')) {
+    clearTimeout(_ptcClickTimer);
+    console.info('[amux] ptc_toggle_skipped', { id, on: own.tagName.toLowerCase() });
+    return;
+  }
+  const onCaret = !!(t && t.closest('.ptc-caret'));
   if (ev && !onCaret) {
     clearTimeout(_ptcClickTimer);
     if (ev.detail > 1) return;
@@ -21514,13 +23639,37 @@ function _peekToggleToolNow(id) {
 let _peekToolSeq = 0;
 // Path-style URL for a previewed file (api/file_viewer.rs raw_path), so the
 // frame's own document URL is the file's and its links resolve normally.
-function _htmlPreviewUrl(filePath) {
+// `ver` is the etag /api/file answered with the content: the URL then names
+// that version, so reopening a file changed on disk loads it rather than a
+// copy the browser kept under the same path (owner, 2026-12-01: a regenerated
+// page under .worktrees/, which gets no site view, showed its first version
+// for over an hour). The query never reaches the file lookup (raw_path drops
+// it), and links in the page resolve against the path alone.
+function _htmlPreviewUrl(filePath, ver) {
   const p = String(filePath || '');
   if (!p.startsWith('/')) return null;
-  return '/api/file/raw-path' + p.split('/').map(encodeURIComponent).join('/');
+  const u = '/api/file/raw-path' + p.split('/').map(encodeURIComponent).join('/');
+  return ver ? u + '?v=' + encodeURIComponent(String(ver).replace(/"/g, '')) : u;
 }
+// THE BLINKING DOT IS STILL A BLOCK (owner, 2026-11-22: "that circle icon
+// that shows at the start of the message flickers in and out as an agent is
+// currently working. It causes the terminal to do a layout shift"). While a
+// tool runs, Claude Code blinks its ⏺ by drawing a coloured space in the same
+// cell, about twice a second. The terminal does not move, but a block head is
+// found by its ⏺, so on the blank frames the running line ("  Updating the
+// README…") read as a continuation of the block above: the running block
+// vanished into the previous one (hidden with it when that one was folded) and
+// came back on the next frame, shifting everything below. A coloured lone
+// space at column 0 followed by text is that blank frame; a real continuation
+// line starts with plain spaces. It is drawn as a steady ⏺.
+const _PTC_BLINK_OFF_HEAD = /^(<span\b[^>]*>) (<\/span> (?! ))/;
+let _ptcBlinkSeen = 0;
 function _wrapToolCalls(html) {
-  const lines = html.split('\n');
+  const lines = html.split('\n').map(l => {
+    if (!_PTC_BLINK_OFF_HEAD.test(l)) return l;
+    if (!_ptcBlinkSeen++) console.info('[amux] ptc_blink_head', { verdict: 'blank_frame_kept_as_block', worker: peekSession || null });
+    return l.replace(_PTC_BLINK_OFF_HEAD, '$1⏺$2');
+  });
   const strip = s => s.replace(/<[^>]*>/g, '');
   const out = [];
   _peekToolSeq = 0;
@@ -21784,6 +23933,13 @@ let _peekUnechoedReported = '';
 let _peekUnechoedEndedReported = '';
 function _peekUnechoedHtml(output, historyRaw) {
   if (!peekSession) return '';
+  // CLAUDE CODE ONLY (Ethan, 2026-11-28 11:04, "In red is a bug"): the list
+  // says Claude Code took a message into its running turn without printing
+  // it. Gemini draws its prompts in its own form, so on mixpeek-optimize-gemini
+  // three delivered messages from 5:35-8:37 were listed as taken under its
+  // status line hours later. Other providers have no such list.
+  const wp = (typeof sessions !== 'undefined' ? sessions : []).find(x => x.name === peekSession);
+  if (wp && wp.provider && wp.provider !== 'claude') return '';
   const canon = t => String(t || '').replace(/^\[\d{1,2}:\d{2}\s*(?:AM|PM)?\]\s*/i, '');
   // Letters and digits only. The recorded text and the drawn prompt differ in
   // markup: Ethan, 2026-10-22 11:47, mixpeek-ops-server printed "can you tell
@@ -22273,6 +24429,13 @@ function _peekScrollAffordance() {
   if (!overlay || !overlay.classList.contains('active')) return;
   if (_isScrolledToBottom(body)) { _hideScrollLockBadge(body); return; }
   _showScrollLockBadge(body, () => {
+    // A chat owns this body: its own follow state decides what happens next,
+    // so the jump has to go through it (a terminal-only jump left the chat
+    // not following, and the next streamed line left the view behind).
+    if (body.classList.contains('peek-chat') && typeof _chatJumpToLatest === 'function') {
+      _peekFollowBottom = true; _peekBufferedOutput = false; _peekScrollLocked = false;
+      _chatJumpToLatest(); _hideScrollLockBadge(body); return;
+    }
     _peekScrollLocked = false;
     _peekFollowBottom = true;
     _peekBufferedOutput = false;
@@ -23366,11 +25529,15 @@ function _peekHasBoardRef(text) {
 }
 // Both navigation and Find select message blocks with the same predicate.
 // Content filters inspect actual references, never guesses about task intent.
+// A web link that is not a file link. A file link's href is this page's own
+// https URL (`_outputFileHref`: origin + '#path='), so an https selector alone
+// counted every file path as a link once paths became real links (27807a7ef).
+const _PEEK_WEB_LINK = ['https://', 'http://'].map(p => `a[href^="${p}"]:not(.file-link):not(.md-link):not(.md-file-link)`).join(', ');
 function _peekPromptMatchesFilters(el) {
   if (!el || (_peekMsgNavKind !== 'all' && el.dataset.msgKind !== _peekMsgNavKind)) return false;
   if (_peekMsgNavContent === 'board') return _peekHasBoardRef(el.textContent);
   if (_peekMsgNavContent === 'files') return !!el.querySelector('.file-link, .md-link');
-  if (_peekMsgNavContent === 'links') return !!el.querySelector('a[href^="https://"], a[href^="http://"]');
+  if (_peekMsgNavContent === 'links') return !!el.querySelector(_PEEK_WEB_LINK);
   return true;
 }
 function _peekFilterSync() {
@@ -23725,11 +25892,12 @@ function peekMsgPrev(event) { _peekMsgMove(-1, event); }
 // are highlighted and up/down steps between them.
 const _PEEK_TAB_ITEMS = {
   chat: '.chat-msg', schedules: '.sx-row, .sx-fleet-run', messages: '.pm-row', logs: '.wlog-row',
-  commits: '.commits-item', shell: '.peek-shell-card', issues: '.peek-issue-item', dictation: '.dict-row',
+  commits: '.commits-item', shell: '.peek-shell-card', issues: '.peek-issue-item', dictation: '.dict-row', intent: '.home-row',
   scope: '.worker-config-row', cost: '.cost-row, .cost-day', tasks: '.board-card, .peek-issue-item',
+  artifacts: '.art-card',
 };
 const _PEEK_TAB_LABELS = { chat: 'chat', schedules: 'schedules and runs', messages: 'messages', logs: 'logs',
-  commits: 'commits', shell: 'shell runs', issues: 'board', dictation: 'dictation', scope: 'settings', tasks: 'tasks' };
+  commits: 'commits', shell: 'shell runs', issues: 'board', dictation: 'dictation', scope: 'settings', tasks: 'tasks', intent: 'conversations', computer: 'computer use', artifacts: 'artifacts' };
 let _peekTabIdx = -1, _peekTabObs = null, _peekTabObsRoot = null, _peekTabApplying = false, _peekTabTimer = 0;
 function _peekTabName() { return document.getElementById('peek-overlay')?.dataset.peekTab || 'terminal'; }
 function _peekTabRoot(tab = _peekTabName()) {
@@ -23750,7 +25918,7 @@ function _peekTabItemKeeps(el, q) {
   if (_peekMsgNavKind !== 'all' && el.dataset.msgKind && el.dataset.msgKind !== _peekMsgNavKind) return false;
   if (_peekMsgNavContent === 'board') return _peekHasBoardRef(el.textContent);
   if (_peekMsgNavContent === 'files') return !!el.querySelector('.file-link, .md-link, .md-file-link');
-  if (_peekMsgNavContent === 'links') return !!el.querySelector('a[href^="https://"], a[href^="http://"]');
+  if (_peekMsgNavContent === 'links') return !!el.querySelector(_PEEK_WEB_LINK);
   return true;
 }
 function _peekTabHighlight(root, q) {
@@ -25393,7 +27561,7 @@ async function peekLoadLogIntoSession() {
       if (d && typeof d.size === 'number') {
         const mb = d.size / (1024 * 1024);
         sizeNote = mb >= 1 ? ` (~${mb.toFixed(1)} MB)` : ` (~${Math.round(d.size/1024)} KB)`;
-        if (mb > 5 && !confirm('Your worker log is ' + mb.toFixed(1) + ' MB. Loading it will eat a lot of context. Continue?')) return;
+        if (mb > 5 && !(await showConfirm('Your worker log is ' + mb.toFixed(1) + ' MB. Loading it will eat a lot of context. Continue?'))) return;
       }
     }
   } catch(e) {}
@@ -25445,140 +27613,25 @@ async function peekShowTranscripts() {
   document.getElementById('modal-backdrop').classList.add('open');
 }
 
-// ── Channel drawer (session-to-session DM) ──
-let _channelMe = null;
-let _channelOther = null;
-let _channelPollTimer = null;
-let _channelLastTs = 0;
-
+// ── Two workers' direct message (was the channel drawer) ──
+// An @mention at the start of a worker's composer opens the Messages direct
+// message between that worker and the one named (`ww:<a>|<b>`), with the
+// drafted text in the composer, addressed to the worker named. The channel
+// drawer kept its own transcript files (api/channels.rs) beside Messages;
+// the primitive integrity audit (2026-11-26) folded it in.
+function _cvPairKey(a, b) { return 'ww:' + (a <= b ? a + '|' + b : b + '|' + a); }
 function channelOpen(me, other, prefillText) {
   if (!me || !other || me === other) {
-    showToast('Cannot open channel: ' + (!me?'no source':!other?'no target':'same worker'));
+    showToast('Cannot open a direct message: ' + (!me?'no source':!other?'no target':'same worker'));
     return;
   }
-  _channelMe = me;
-  _channelOther = other;
-  // Restore any offline-typed draft for this pair (AMUX-2209)
-  try {
-    const _cd = localStorage.getItem('amux_draft_channel_' + me + '_' + other);
-    const _ci = document.getElementById('channel-input');
-    if (_cd && _ci && !prefillText) setTimeout(() => { if (!_ci.value) _ci.value = _cd; }, 50);
-  } catch (e) {}
-  _channelLastTs = 0;
-  document.getElementById('channel-header-pair').textContent = me + ' ↔ ' + other;
-  document.getElementById('channel-thread').innerHTML =
-    '<div class="channel-empty">Loading…</div>';
-  const drawer = document.getElementById('channel-drawer');
-  drawer.classList.add('open');
-  // Suppress backdrop-close from the click that opened us — the original
-  // mousedown was on a card-input dropdown item, but the click event that
-  // follows may now land on this drawer's backdrop (since we're on top).
-  drawer.dataset.justOpened = '1';
-  drawer.dataset.bdMousedown = '';
-  setTimeout(() => { delete drawer.dataset.justOpened; }, 400);
-  const inp = document.getElementById('channel-input');
-  inp.value = prefillText || '';
-  setTimeout(() => inp.focus(), 100);
-  channelRefresh();
-  if (_channelPollTimer) clearInterval(_channelPollTimer);
-  _channelPollTimer = setInterval(channelRefresh, 2500);
-}
-
-function channelClose() {
-  const drawer = document.getElementById('channel-drawer');
-  drawer.classList.remove('open');
-  delete drawer.dataset.justOpened;
-  drawer.dataset.bdMousedown = '';
-  if (_channelPollTimer) { clearInterval(_channelPollTimer); _channelPollTimer = null; }
-  _channelMe = null; _channelOther = null;
-}
-
-async function channelRefresh() {
-  if (!_channelMe || !_channelOther) return;
-  try {
-    const r = await fetch(API + '/api/channels/' + encodeURIComponent(_channelMe) +
-      '/' + encodeURIComponent(_channelOther) + '/messages');
-    if (!r.ok) return;
-    const d = await r.json();
-    channelRender(d.messages || []);
-  } catch (e) { /* network blip — keep polling */ }
-}
-
-function channelRender(messages) {
-  const thread = document.getElementById('channel-thread');
-  if (!messages.length) {
-    thread.innerHTML =
-      '<div class="channel-empty">No messages yet.<br>Say hi to <b>@' +
-      esc(_channelOther) + '</b> — they will see your message in their terminal.</div>';
-    return;
-  }
-  // Skip re-render if nothing new
-  const newest = messages[messages.length - 1];
-  if (newest.ts === _channelLastTs && thread.children.length === messages.length) return;
-  _channelLastTs = newest.ts;
-  const html = messages.map(m => {
-    const mine = m.from === _channelMe;
-    const when = new Date((m.ts || 0) * 1000).toLocaleTimeString([],
-      { hour: 'numeric', minute: '2-digit' });
-    return '<div class="channel-msg ' + (mine ? 'mine' : 'theirs') + '">' +
-      '<div class="channel-msg-meta">' + esc(m.from) + ' · ' + when + '</div>' +
-      '<div class="channel-msg-bubble">' + esc(m.text || '') + '</div>' +
-      '</div>';
-  }).join('');
-  thread.innerHTML = html;
-  thread.scrollTop = thread.scrollHeight;
-}
-
-async function channelEnd() {
-  if (!_channelMe || !_channelOther) return;
-  const me = _channelMe, other = _channelOther;
-  const ok = await showConfirm(
-    `End channel with @${other}?\n\nThis clears the history and notifies @${other} that the conversation is over.`,
-    'End channel', true);
-  if (!ok) return;
-  try {
-    const r = await fetch(API + '/api/channels/' + encodeURIComponent(me) +
-      '/' + encodeURIComponent(other) + '/messages', { method: 'DELETE' });
-    const d = await r.json();
-    if (r.ok && d.ok) {
-      showToast('Channel with @' + other + ' ended');
-      channelClose();
-    } else {
-      showToast('End failed: ' + (d.error || r.status));
-    }
-  } catch (e) {
-    showToast('End error: ' + e.message);
-  }
-}
-
-async function channelSend() {
-  if (!_channelMe || !_channelOther) return;
-  const inp = document.getElementById('channel-input');
-  const text = inp.value.trim();
-  if (!text) return;
-  inp.value = '';
-  try { localStorage.removeItem('amux_draft_channel_' + (_channelMe||'') + '_' + (_channelOther||'')); } catch (e) {}
-  inp.style.height = 'auto';
-  const btn = document.getElementById('channel-send-btn');
-  btn.disabled = true;
-  try {
-    const r = await apiCall(API + '/api/channels/' + encodeURIComponent(_channelMe) +
-      '/' + encodeURIComponent(_channelOther) + '/messages',
-      { method: 'POST', headers: {'Content-Type':'application/json'},
-        body: JSON.stringify({ text }) });
-    if (!r) { await channelRefresh(); return; }  // offline-queued (or error) — apiCall already toasted
-    const d = await r.json();
-    if (!d.ok) {
-      showToast('Send failed: ' + (d.error || r.status));
-    } else if (!d.delivered) {
-      showToast('Saved, but ' + _channelOther + ' is not running');
-    }
-    await channelRefresh();
-  } catch (e) {
-    showToast('Send error: ' + e.message);
-  } finally {
-    btn.disabled = false;
-    inp.focus();
+  const conv = _cvPairKey(me, other);
+  if (!_cvViewOn()) switchView('messages');
+  _cvSelect(conv);
+  const inp = document.getElementById('cv-input');
+  if (inp) {
+    inp.value = '@' + other + ' ' + (prefillText || '');
+    setTimeout(() => { inp.focus(); try { inp.setSelectionRange(inp.value.length, inp.value.length); } catch (e) {} }, 60);
   }
 }
 
@@ -26153,6 +28206,12 @@ async function _approvalsRefresh() {
       if (gr.ok) { const gd = await gr.json(); grants = Array.isArray(gd.pending) ? gd.pending : []; }
     } catch (e) { /* the email queue still renders if grants are unreachable */ }
     if (!pending.length && !grants.length) { el.style.display = 'none'; el.innerHTML = ''; return; }
+    // DISMISSED WITH ITS X (Ethan, 2026-12-02: "Add an X ... saved in the client
+    // so it stays hidden"). Saved per device as the ids it was showing, so it
+    // stays hidden across reloads for those, and comes back when something new
+    // is held: a hidden banner must not hide a send it never showed. The
+    // Outbound tab still counts and lists every one.
+    if (_apprDismissedCovers(_apprIds(pending, grants))) { el.style.display = 'none'; el.innerHTML = ''; return; }
     // COLLAPSIBLE (Ethan, 2026-08-25: "i should be able to collapse this").
     //
     // This is a full-width block at the top of a mobile-first dashboard, and it
@@ -26187,7 +28246,13 @@ async function _approvalsRefresh() {
       + 'title="' + (collapsed ? 'Show the drafts' : 'Collapse') + '">'
       + '<span style="display:inline-block;width:1em;transition:transform .12s;'
       + 'transform:rotate(' + (collapsed ? '-90' : '0') + 'deg);">&#x25BE;</span>'
-      + '<span>' + _apprHeadline(pending.length, grants.length) + '</span></div>';
+      + '<span>' + _apprHeadline(pending.length, grants.length) + '</span>'
+      // Every channel's held messages, emails among them, in one tab.
+      + (pending.length ? '<button class="appr-btn-outline appr-open-outbound" onclick="event.stopPropagation();switchView(\'outbound\')">Open in Outbound</button>' : '')
+      + '<button class="appr-dismiss' + (pending.length ? '' : ' appr-dismiss-solo') + '" onclick="event.stopPropagation();_apprDismiss()" '
+      + 'aria-label="Hide this banner" title="Hide until something new is held">&#x2715;</button>'
+      + '</div>';
+    _apprShownIds = _apprIds(pending, grants);
     if (collapsed) {
       el.innerHTML = html + '</div>';
       el.style.display = 'block';
@@ -26216,6 +28281,7 @@ async function _approvalsRefresh() {
     }
     for (const p of pending) {
       const pv = p.preview || {};
+      _apprRevs.set(p.id, p.rev || 0);
       // THE FULL DRAFT, NOT THE PREVIEW (Ethan, 2026-10-12: "did this get cut
       // off"). preview.body is capped at 2000 characters server-side, so a
       // 4510-character reply showed its first half and the pricing never
@@ -26281,11 +28347,15 @@ async function _approvalsRefresh() {
         // only "(reply)", while the server already records the resolved thread
         // recipients and subject.
         + _apprHeaders(pv)
+        + _apprWorkerEditHtml(p)
         + '<div id="appr-body-' + esc(p.id) + '" '
         + 'style="white-space:pre-wrap;word-break:break-word;background:color-mix(in srgb, var(--shade) 25%, transparent);'
         + 'border-radius:var(--radius-md);padding:var(--space-2) var(--space-2-5);margin:var(--space-1-5) 0;font-size:var(--fs-md);max-height:320px;overflow:auto;">'
         + esc(_bodyText) + '</div>'
         + _apprAttachHtml(p)
+        + _apprLinksHtml(pv)
+        + _apprSentBeforeHtml(pv)
+        + _apprVoiceHtml(pv)
         + '<div id="appr-sched-' + esc(p.id) + '" class="appr-sched-row" data-send-at="' + (_sched ? _sched.send_at : '') + '" hidden></div>'
         + (p.schedule_failed ? '<div class="appr-sched-failed">'
           + 'It was scheduled for ' + esc(_apprWhenText(p.schedule_failed.send_at)) + ' and did not send. It is waiting for you again.</div>' : '')
@@ -26299,6 +28369,62 @@ async function _approvalsRefresh() {
     el.innerHTML = html;
     el.style.display = 'block';
   } catch (e) {}
+}
+// THE LINKS WERE CHECKED (Ethan, 2026-11-24: "make sure links are always
+// checked"). The server fetched every URL in the draft when it was held
+// (api/email_links.rs) and refused it on a dead one; this line says what it
+// found, so a bot-walled or slow link is seen before Approve.
+// The owner's voice and the /slop pass (Ethan, 2026-11-24: "everything should
+// use my founder voice and be run thru anti slop skill"): what the voice check
+// found when the draft was held, the worker's reason if it broke a rule, and
+// whether the drafter attested the /slop pass.
+// The worker that queued the draft changed it after parking it (Ethan,
+// 2026-12-02): say so above the body, which already shows the new words.
+function _apprWorkerEditHtml(p) {
+  const n = Array.isArray(p.edits) ? p.edits.length : 0;
+  if (!n) return '';
+  const last = p.edits[n - 1] || {};
+  const ago = last.at ? Math.max(1, Math.round((Date.now() / 1000 - last.at) / 60)) : 0;
+  return '<div class="appr-worker-edited">'
+    + esc(last.by || p.session || 'The worker') + ' edited this draft'
+    + (n > 1 ? ' ' + n + ' times' : '') + (ago ? ', last ' + (ago < 120 ? ago + 'm' : Math.round(ago / 60) + 'h') + ' ago' : '')
+    + '</div>';
+}
+function _apprVoiceHtml(pv) {
+  const v = pv.voice;
+  if (!v) return '';
+  let text;
+  if (v.measured !== true) text = 'Voice not checked (' + (v.why_unmeasured || 'unknown') + ')';
+  else if (!v.voice) text = 'Voice: none set';
+  else text = v.ok ? 'Voice: fits ' + v.voice : 'Voice: ' + (v.problems || []).join('; ');
+  if (v.override) text += ' (sent as written because: ' + v.override + ')';
+  text += v.slop === true ? ' · slop pass attested' : ' · slop pass NOT attested';
+  const bad = v.measured !== true || v.ok === false || v.slop !== true;
+  return '<div class="appr-links' + (bad ? ' appr-links-warn' : '') + '">' + esc(text) + '</div>';
+}
+function _apprLinksHtml(pv) {
+  const l = pv.links;
+  if (!l) return '';
+  const warn = l.measured === true && (l.warn || []).length;
+  const text = l.measured === true ? 'Links: ' + (l.summary || (l.checked + ' checked'))
+    : 'Links not checked (' + (l.why_unmeasured || 'unknown') + ')';
+  return '<div class="appr-links' + (warn || l.measured !== true ? ' appr-links-warn' : '') + '">' + esc(text) + '</div>';
+}
+// WHAT ALREADY WENT OUT (Ethan, 2026-11-30: "always check sent emails when
+// you draft emails thru the outbound flow"). The server read the send ledger
+// when it held the draft (api/email_prior.rs) and refused a same-thread repeat
+// inside the resend window unless the worker gave a reason; this lists the
+// last sends to these people so a repeat is seen before Approve.
+function _apprSentBeforeHtml(pv) {
+  const list = pv.sent_before;
+  if (!Array.isArray(list)) return '';
+  if (!list.length) return '<div class="appr-links">Sent before: nothing to these recipients in 30 days</div>';
+  const rows = list.map(r => {
+    const when = r.ts ? new Date(r.ts).toLocaleString([], {month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit'}) : '';
+    return '<li>' + esc(when) + ' · ' + esc(r.subject || '(no subject)') + (r.session ? ' · ' + esc(r.session) : '') + '</li>';
+  }).join('');
+  const why = pv.resend_reason ? '<div>Sending again because: ' + esc(pv.resend_reason) + '</div>' : '';
+  return '<div class="appr-links appr-links-warn">Sent before to these recipients (' + list.length + '):' + why + '<ul>' + rows + '</ul></div>';
 }
 // THE FILES GO OUT TOO (Ethan, 2026-11-09: "make sure amux supports
 // attachments too in the approval flow"). Each held attachment is a chip with
@@ -26374,6 +28500,23 @@ async function _grantReject(id, btn) {
   _approvalsRefresh();
 }
 
+// What the banner is showing, as the ids its X hides (see _approvalsRefresh).
+let _apprShownIds = [];
+function _apprIds(pending, grants) {
+  return [...pending, ...grants].map(x => String(x.id || x.approval_id || '')).filter(Boolean);
+}
+function _apprDismissedCovers(ids) {
+  let hidden = [];
+  try { hidden = JSON.parse(localStorage.getItem('amuxApprDismissed') || '[]'); } catch (e) { hidden = []; }
+  return ids.length > 0 && ids.every(id => hidden.includes(id));
+}
+function _apprDismiss() {
+  try { localStorage.setItem('amuxApprDismissed', JSON.stringify(_apprShownIds)); } catch (e) { /* private mode: hidden for this page only */ }
+  const el = document.getElementById('email-approvals-banner');
+  if (el) { el.style.display = 'none'; el.innerHTML = ''; }
+  showToast('Hidden until something new is held. Outbound still lists them.');
+}
+
 function _apprToggle() {
   const now = localStorage.getItem('amuxApprCollapsed') === '1' ? '0' : '1';
   localStorage.setItem('amuxApprCollapsed', now);
@@ -26443,6 +28586,8 @@ function _apprEditCancel(id) {
 /// Ids currently under edit. `_approvalsRefresh` refuses to repaint while this
 /// is non-empty, so a poll cannot discard what someone is typing.
 const _apprEditing = new Set();
+/// Revision of each held draft as last painted, sent back with Approve.
+const _apprRevs = new Map();
 
 async function _apprApprove(id, btn, opts) {
   if (btn) { btn.disabled = true; btn.textContent = 'Sending…'; }
@@ -26458,9 +28603,14 @@ async function _apprApprove(id, btn, opts) {
     const init = {
       method: 'POST', headers: { ..._authHeaders(), 'X-Amux-Approver': 'dashboard' },
     };
-    if (ta) {
+    // The revision on screen goes too: a draft its worker edited after this
+    // paint is refused (409) instead of sent unseen.
+    const send = {};
+    if (ta) send.body = ta.value;
+    if (_apprRevs.has(id)) send.rev = _apprRevs.get(id);
+    if (Object.keys(send).length) {
       init.headers['Content-Type'] = 'application/json';
-      init.body = JSON.stringify({ body: ta.value });
+      init.body = JSON.stringify(send);
     }
     const r = await fetch(API + '/api/email/approve/' + encodeURIComponent(id), init);
     _apprEditing.delete(id);
@@ -26522,6 +28672,7 @@ async function _apprScheduleConfirm(id, btn) {
     const body = { send_at: when.getTime() / 1000 };
     const ta = document.getElementById('appr-edit-' + id);
     if (ta) body.body = ta.value;
+    if (_apprRevs.has(id)) body.rev = _apprRevs.get(id);
     const r = await fetch(API + '/api/email/approve/' + encodeURIComponent(id), {
       method: 'POST', headers: { ..._authHeaders(), 'X-Amux-Approver': 'dashboard', 'Content-Type': 'application/json' },
       body: JSON.stringify(body),
@@ -29739,17 +31890,75 @@ async function _dictMicReveal() {
   } catch (e) { showToast('The microphone was not allowed, so its name cannot be shown.'); return; }
   _dictRenderSettings();
 }
-// getUserMedia's audio constraint for the chosen microphone, matched by name. Not
-// connected here: the default microphone, said once rather than silently.
-async function _dictMicConstraint() {
-  const want = ((_dictSettings || {}).mic || '').trim();
-  if (!want || !navigator.mediaDevices || !navigator.mediaDevices.enumerateDevices) return {};
+// The microphone is this device's own choice (owner, 2026-11-20: "dictation mic
+// settings should be client specific not server saved"): a phone, a laptop and
+// the Mac app each keep theirs in localStorage. A device that never chose one
+// starts from the server's old shared value, so nobody's pick is lost.
+const _DICT_MIC_KEY = 'amux_dict_mic';
+function _dictMic() {
   try {
-    const dev = (await navigator.mediaDevices.enumerateDevices()).find(d => d.kind === 'audioinput' && d.label === want);
-    if (dev) return { deviceId: { exact: dev.deviceId } };
-  } catch (e) { console.warn('dictation: could not list microphones', e); }
-  _dictMicMissing(want);
-  return {};
+    const own = localStorage.getItem(_DICT_MIC_KEY);
+    if (own !== null) return own;
+  } catch (e) { console.warn('dictation: could not read this device\'s microphone', e); }
+  return ((_dictSettings || {}).mic || '');
+}
+function _dictSetMic(name) {
+  const was = _dictMic();
+  try { localStorage.setItem(_DICT_MIC_KEY, name || ''); }
+  catch (e) { showToast('This browser would not save the microphone'); return; }
+  // A warm stream is the old microphone: the next take opens the new one.
+  if (was !== (name || '') && _dictStream) {
+    try { _dictStream.getTracks().forEach(t => t.stop()); } catch (e) { console.warn('dictation: could not release the previous microphone', e); }
+    _dictStream = null;
+  }
+  _dictMicWarned = '';
+  showToast(name ? 'This device dictates with ' + name : 'This device dictates with its default microphone');
+}
+// One microphone under two spellings: the Mac app's input name, Chrome's label
+// with its "(0909:001a)" USB id, or the "Default - " entry.
+function _dictMicSame(label, want) {
+  const n = s => String(s || '').toLowerCase().replace(/^default\s*-\s*/, '').replace(/\s*\([0-9a-f]{4}:[0-9a-f]{4}\)\s*$/, '').trim();
+  return !!n(label) && n(label) === n(want);
+}
+async function _dictMicFind(want) {
+  try {
+    return (await navigator.mediaDevices.enumerateDevices()).find(d => d.kind === 'audioinput'
+      && d.deviceId !== 'default' && d.deviceId !== 'communications' && _dictMicSame(d.label, want)) || null;
+  } catch (e) { console.warn('dictation: could not list microphones', e); return null; }
+}
+// getUserMedia's audio constraint for the chosen microphone, matched by name. No
+// match yet is not "not connected": a page that has not opened the microphone
+// sees no names at all (the Mac app, 2026-11-25: the owner's connected
+// ATR2500x-USB was reported missing every take). _dictMicSettle decides once the
+// stream is open and the names can be read.
+async function _dictMicConstraint() {
+  const want = _dictMic().trim();
+  if (!want || !navigator.mediaDevices || !navigator.mediaDevices.enumerateDevices) return {};
+  const dev = await _dictMicFind(want);
+  return dev ? { deviceId: { exact: dev.deviceId } } : {};
+}
+// After the default microphone opened: it may BE the chosen one; else the names
+// are readable now, so open the chosen one if it is here, and only when it is
+// not, say so once.
+async function _dictMicSettle(stream, audio) {
+  const want = _dictMic().trim();
+  if (!want || !stream || audio.deviceId) return stream;
+  const track = stream.getAudioTracks ? stream.getAudioTracks()[0] : null;
+  if (track && _dictMicSame(track.label, want)) return stream;
+  const dev = await _dictMicFind(want);
+  if (!dev) { _dictMicMissing(want); return stream; }
+  const on = track && track.getSettings ? track.getSettings().deviceId : '';
+  if (on && on === dev.deviceId) return stream;
+  try {
+    const chosen = await navigator.mediaDevices.getUserMedia({ audio: Object.assign({}, audio, { deviceId: { exact: dev.deviceId } }) });
+    stream.getTracks().forEach(t => t.stop());
+    _dictBeacon('dict_mic_reopened', { native: false });
+    return chosen;
+  } catch (e) {
+    console.warn('dictation: could not open the chosen microphone', e);
+    _dictMicMissing(want);
+    return stream;
+  }
 }
 function _dictMicMissing(name) {
   _dictBeacon('dict_mic_missing', { native: false });
@@ -29772,12 +31981,13 @@ function _dictRenderGlobal() {
 // The Dictation tab opened: the dictionary, key source and settings, fresh.
 async function _dictGlobalLoad() {
   try {
-    const [d, c] = await Promise.all([
+    const [d, c, tx] = await Promise.all([
       fetch(API + '/api/dictation/dict', { headers: _authHeaders() }).then(r => r.json()),
       fetch(API + '/api/dictation/config', { headers: _authHeaders() }).then(r => r.json()),
+      fetch(API + '/api/transcription', { headers: _authHeaders() }).then(r => r.json()).catch(() => null),
       _dictSettingsLoad(),
     ]);
-    _dictWords = Array.isArray(d) ? d : []; _dictCfg = c || {};
+    _dictWords = Array.isArray(d) ? d : []; _dictCfg = c || {}; _dictTx = tx;
   } catch (e) { console.warn('dictation: the dictionary did not load', e); }
   _dictRenderDict();
   _dictRenderSettings();
@@ -29848,7 +32058,10 @@ async function _dictStartRec() {
   if (_dictRecording) return;
   try { _dictBus?.postMessage({ op: 'start', tab: _dictTabId }); } catch (e) { console.warn('dictation: could not tell other tabs', e); }
   const nat = _dictNativeBridge();
-  if (nat && !_dictSettings) await _dictSettingsEnsure();
+  // Never wait on the settings read here: a take that started late let a quick
+  // hold-and-release of the Globe key land before its start, so the take ran on.
+  // They load at boot (below); a first take before that uses the default mic.
+  if (nat && !_dictSettings) _dictSettingsEnsure();
   if (nat) { _dictNativeStart(nat); return; }
   if (!navigator.mediaDevices || !window.MediaRecorder) { showToast('Recording not supported in this browser'); return; }
   _dictCancelled = false;
@@ -29870,8 +32083,8 @@ async function _dictStartRec() {
     try {
       await _dictSettingsEnsure();
       const mic = await _dictMicConstraint();
-      _dictStream = await navigator.mediaDevices.getUserMedia({
-        audio: Object.assign({ echoCancellation: true, noiseSuppression: true, channelCount: 1, sampleRate: { ideal: 16000 } }, mic) });
+      const audio = Object.assign({ echoCancellation: true, noiseSuppression: true, channelCount: 1, sampleRate: { ideal: 16000 } }, mic);
+      _dictStream = await _dictMicSettle(await navigator.mediaDevices.getUserMedia({ audio }), audio);
     } catch(e) {
       showToast(mac ? 'The microphone is off for amux. Turn it on in System Settings → Privacy & Security → Microphone.' : 'Microphone access denied');
       _dictBeacon('mic_permission_refused', { mac, error: String(e && e.name || e).slice(0, 80) });
@@ -29895,7 +32108,8 @@ async function _dictStartRec() {
   // 2026-11-03). Storage runs its writes in order, so this clear still lands
   // before the first second is saved.
   _dictLiveClear();
-  _dictRecorder.ondataavailable = e => { if (e.data && e.data.size) { _dictChunks.push(e.data); _dictLiveSave(e.data); } };
+  const take = ++_dictTake;
+  _dictRecorder.ondataavailable = e => { if (e.data && e.data.size) { const first = !_dictChunks.length; _dictChunks.push(e.data); _dictLiveSave(e.data, take, first); } };
   _dictRecorder.onstop = () => { _dictStopMeter(); if (_dictCancelled) { _dictChunks = []; _dictLiveClear(); _dictStatus('Cancelled'); } else _dictUpload(); };
   // 1 s slices: each second reaches IndexedDB as it is spoken (see _dictLiveSave).
   _dictRecorder.start(1000);
@@ -30006,7 +32220,7 @@ function _dictNativeStart(bridge) {
   _dictRecording = true; _dictStartedAt = Date.now();
   document.getElementById('dict-rec-btn')?.classList.add('recording');
   _dictTick();
-  bridge.postMessage({ op: 'start', hints: _dictNativeHints(), input: ((_dictSettings || {}).mic || '') });
+  bridge.postMessage({ op: 'start', hints: _dictNativeHints(), input: _dictMic() });
   if (_dictSettings && _dictSettings.mic) _dictSettingsEnsure();
 }
 function _dictNativeStop() {
@@ -30057,6 +32271,27 @@ window._dictNativeEvent = function (ev) {
   }
   _dictBeacon('dict_native_error', { error: String(ev.why || '').slice(0, 160) });
   _dictPillSays(ev.why || 'Dictation failed');
+};
+// A microphone was plugged in or unplugged (the Mac app tells the page you are in:
+// MicWatch in desktop/amux-dictation.swift). The toast says whether dictation uses it:
+// the one chosen in Dictation settings when it is connected, else the system default.
+window._dictMicsChanged = function (ev) {
+  if (!ev) return;
+  const chosen = _dictMic(), inputs = ev.inputs || [], def = ev.default || 'the default microphone';
+  const using = chosen && inputs.includes(chosen) ? chosen : def;
+  const lines = [];
+  for (const m of ev.added || []) {
+    if (m === using) lines.push(m + ' connected. Dictation uses it.');
+    else lines.push(m + ' connected. Dictation keeps using ' + using + '.');
+  }
+  for (const m of ev.removed || []) {
+    if (m === chosen) lines.push(m + ' disconnected. Dictation uses ' + def + ' until it is back.');
+    else if (!chosen && m === ev.was_default) lines.push(m + ' disconnected. Dictation now uses ' + def + '.');
+    else lines.push(m + ' disconnected. Dictation did not use it.');
+  }
+  if (!lines.length) return;
+  _dictBeacon('dict_mic_changed', { added: (ev.added || []).length, removed: (ev.removed || []).length, uses_new: (ev.added || []).includes(using) });
+  showToast(lines.join(' '));
 };
 async function _dictNativeDone(ev, take) {
   _dictRecording = false;
@@ -30140,11 +32375,23 @@ function _dictStoreHung(why) {
   _dictBeacon('dict_storage_hung', { why });
 }
 const _dictStoreDown = () => Date.now() < _dictStoreDownUntil;
-async function _dictLiveSave(chunk) {
+// The live copy belongs to ONE take. A chunk that finds no record of its take
+// starts one only if it is the take's first chunk: a later chunk alone has no
+// header, so a record made from it can never be decoded. And `last` dates the
+// final chunk, so a take recovered a day later says how long it really was
+// (AF-1361: 6.6 KB clips recovered as 24.8 h long, each refused as corrupt).
+let _dictTake = 0;
+async function _dictLiveSave(chunk, take, first) {
   if (_dictStoreDown()) return;
   try {
-    const live = (await _idb.get('dict_live')) || {started: _dictStartedAt, mime: chunk.type || 'audio/webm', session: peekSession || '', chunks: []};
+    const stored = await _idb.get('dict_live');
+    let live = stored && stored.take === take ? stored : null;
+    if (!live) {
+      if (!first || take !== _dictTake) { _dictBeacon('dict_live_orphan_chunk_dropped', { bytes: chunk.size || 0 }); return; }
+      live = {take, started: _dictStartedAt, mime: chunk.type || 'audio/webm', session: peekSession || '', chunks: []};
+    }
     live.chunks.push(chunk);
+    live.last = Date.now();
     await _idb.set('dict_live', live);
   } catch(e) {}
 }
@@ -30166,8 +32413,35 @@ async function _dictRecoverLive() {
   const blob = new Blob(live.chunks, {type: live.mime || 'audio/webm'});
   await _dictLiveClear();
   if (blob.size < 1200) return;
-  const id = await _dictOutboxAdd(blob, (live.mime || 'audio/webm').split(';')[0], Date.now() - (live.started || Date.now()));
-  await _dictOutboxPatch(id, {recovered: true, session: live.session || ''});
+  // RECOVERED ONCE, NOT ONCE PER WINDOW OR PER LOAD (AF-1361). Every window of
+  // the Mac app ran this on load, and a clear that timed out left the take to
+  // be recovered again on the next one: one take became clips in ten workers,
+  // each stamped with the time since it began (24.8 h). The take's start is
+  // its key, checked in this device's shared storage and in the outbox's own
+  // transaction; the length is the take's, from its last chunk.
+  const started = live.started || 0;
+  const key = 'amux_dict_recovered';
+  let seen = [];
+  try { seen = JSON.parse(localStorage.getItem(key) || '[]'); } catch (e) { seen = []; }
+  if (started && seen.includes(started)) { _dictBeacon('dict_live_recovered_again', { age_ms: Date.now() - started, where: 'device' }); return; }
+  try { localStorage.setItem(key, JSON.stringify(seen.concat([started]).slice(-20))); } catch (e) { console.warn('dictation: could not note the recovered take', e); }
+  const ms = Math.max(0, (live.last || (started + live.chunks.length * 1000)) - started);
+  const id = 'd' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
+  let dup = false;
+  try {
+    const bytes = await blob.arrayBuffer();
+    await _dictUpdate(q => {
+      dup = !!started && q.some(x => x.live_started === started);
+      return dup ? q : q.concat([{ id, bytes, mime: (live.mime || 'audio/webm').split(';')[0], ms, ts: Date.now(),
+        session: live.session || '', live_started: started, recovered: true,
+        state: 'pending', attempts: 0, last: 0, error: '', text: '' }]);
+    });
+  } catch (e) {
+    if (e && e.message === 'dict_write_timeout') _dictStoreHung('dict_write_timeout');
+    _dictBeacon('dict_live_recover_failed', { error: String((e && e.message) || e).slice(0, 120), bytes: blob.size });
+    return;
+  }
+  if (dup) { _dictBeacon('dict_live_recovered_again', { age_ms: Date.now() - started, where: 'outbox' }); return; }
   showToast('A dictation interrupted by a reload was saved; it will be transcribed');
   setTimeout(_dictFlushOffline, 1500);
 }
@@ -30261,6 +32535,11 @@ async function _dictSendDirect(blob, mime, ms) {
     const r = await fetch(url, { method: 'POST', headers: _authHeaders({ 'Content-Type': mime || 'audio/webm' }),
       body: blob, signal: AbortSignal.timeout(120000) });
     const d = await r.json();
+    if (d.code === 'audio_unreadable') {
+      _dictStatus('The transcriber found no audio it could read in this recording.');
+      _dictBeacon('dict_clip_refused', { bytes: blob.size || 0, ms: ms || 0, unsaved: true });
+      return null;
+    }
     if (d.error) throw new Error(d.error);
     _dictStatus('Added to the composer — review, then send');
     _dictInsert(d.text);
@@ -30274,7 +32553,23 @@ async function _dictSendDirect(blob, mime, ms) {
 // One attempt against a stored clip. Never discards audio: a failure of ANY kind
 // leaves the item in the outbox with its error, so Retry re-sends the same
 // recording instead of asking you to say it again.
-async function _dictTrySend(id, interactive) {
+// One send per clip at a time. The background pass, the sync banner and a
+// Retry can each reach the same clip; a second caller joins the send already
+// in flight, so a clip is uploaded and transcribed once (AF-1289: the stored
+// clip went out twice, [3000, 3000]). dictation_send_joined counts the joins.
+const _dictInflight = new Map();
+function _dictTrySend(id, interactive) {
+  const running = _dictInflight.get(id);
+  if (running) {
+    try { amuxTrack('dictation_send_joined', {id, interactive: !!interactive, measured: true, n_considered: 1}); }
+    catch (e) { console.warn('dictation_send_joined not tracked', e); }
+    return running;
+  }
+  const p = _dictTrySendOnce(id, interactive).finally(() => _dictInflight.delete(id));
+  _dictInflight.set(id, p);
+  return p;
+}
+async function _dictTrySendOnce(id, interactive) {
   const q = await _dictOutbox();
   const it = q.find(x => x.id === id);
   if (!it || !it.blob) return null;
@@ -30302,7 +32597,26 @@ async function _dictTrySend(id, interactive) {
     if (_peekTab === 'dictation') _dictRender();
     return null;
   } finally { clearTimeout(readTimer); }
-  await _dictOutboxPatch(id, { state: 'sending', sending_at: Date.now() });
+  // One window sends a clip. Each window of the Mac app runs its own send
+  // pass, and both sent the same clip in the same second (AF-1361: every
+  // refused clip on 2026-11-23 reached the server twice). The claim is made in
+  // the outbox's own transaction; a window that finds a fresh claim leaves it.
+  // A store that cannot record the claim sends anyway, as before.
+  let claimed = true;
+  try {
+    await _dictUpdate(q => { claimed = true; return q.map(x => {
+      if (x.id !== id) return x;
+      if (x.state === 'sending' && !_dictSendingStale(x)) { claimed = false; return x; }
+      return Object.assign({}, x, { state: 'sending', sending_at: Date.now() });
+    }); });
+  } catch (e) {
+    if (e && e.message === 'dict_write_timeout') _dictStoreHung('dict_write_timeout');
+  }
+  if (!claimed) {
+    _dictBeacon('dict_send_claimed_elsewhere', { id });
+    if (interactive) _dictStatus('Another window is sending this recording');
+    return null;
+  }
   if (interactive) _dictStatus('Transcribing… (' + _dictKB(it.blob.size) + ')');
   if (_peekTab === 'dictation') _dictRender();
   const url = API + '/api/dictate?session=' + encodeURIComponent(it.session || peekSession || '')
@@ -30314,6 +32628,17 @@ async function _dictTrySend(id, interactive) {
                                  body, signal: ctl.signal });
     clearTimeout(timer);
     const d = await r.json();
+    // The transcriber refused the audio itself; a retry sends the same bytes
+    // and is refused again (AF-1361: 24 refusals in 4 h from two clips). The
+    // clip is kept to play or delete, and nothing sends it again on its own.
+    if (d.code === 'audio_unreadable') {
+      await _dictOutboxPatch(id, { state: 'refused', last: Date.now(),
+        error: 'The transcriber found no audio it could read in this recording' });
+      _dictBeacon('dict_clip_refused', { id, bytes: it.blob.size || 0, ms: it.ms || 0, recovered: !!it.recovered });
+      if (interactive) _dictStatus('The transcriber found no audio it could read in this recording. Play it, or delete it.');
+      if (_peekTab === 'dictation') _dictRender();
+      return null;
+    }
     if (d.error) throw new Error(d.error);
     await _dictOutboxPatch(id, { state: 'done', text: d.text || '', error: '', last: Date.now() });
     await _dictPruneDone();
@@ -30394,6 +32719,32 @@ async function _dictRetry(id) {
   await _dictPendingBadge();
 }
 
+// Try every clip that can still be sent, now, ignoring its backoff.
+async function _dictRetryAll() {
+  await _dictPendingBadge();
+  const ids = new Set(_dictPendingRows.filter(x => !_dictNoResend(x)).map(x => x.id));
+  if (!ids.size) return;
+  try { await _dictUpdate(q => q.map(x => ids.has(x.id) ? Object.assign({}, x, { attempts: 0, last: 0 }) : x)); }
+  catch (e) { showToast('This device could not update the recordings yet; try again'); return; }
+  _dictBeacon('dict_retry_all', { n: ids.size });
+  if (_dictFlushing) { showToast('Already sending queued recordings; these go next'); return; }
+  showToast('Sending ' + ids.size + ' recording' + (ids.size === 1 ? '' : 's') + '…');
+  await _dictFlushOffline();
+  if (_peekTab === 'dictation') _dictRender();
+}
+// Delete every clip that has not been transcribed, after one confirm.
+async function _dictClearAll() {
+  await _dictPendingBadge();
+  const n = _dictPendingRows.length;
+  if (!n) return;
+  const ok = await showConfirm('Delete the ' + n + ' recording' + (n === 1 ? '' : 's') + ' that ' + (n === 1 ? 'was' : 'were')
+    + ' not transcribed? The audio is removed from this device.', 'Delete ' + n, true);
+  if (!ok) return;
+  try { await _dictUpdate(q => q.filter(x => x.state === 'done')); _dictBeacon('dict_clear_all', { n }); }
+  catch (e) { showToast('This device could not delete the recordings yet; try again'); }
+  if (_peekTab === 'dictation') _dictRender();
+}
+
 // Play the stored audio back. You asked for it to feel like a recording — so the
 // clip is a thing you can hear before deciding to retry or bin it.
 async function _dictPlay(id) {
@@ -30410,6 +32761,9 @@ async function _dictPlay(id) {
 // synchronously by the connection pill and its modal. `var`, because the pill
 // can render before this part of the file has run.
 var _dictPendingN = 0, _dictAttentionN = 0, _dictSyncPending = false, _dictPendingRows = [];
+// A clip nothing can send again: its stored copy is unreadable, or the
+// transcriber refused the audio itself, which a retry would send unchanged.
+const _dictNoResend = c => c.state === 'unreadable' || c.state === 'refused';
 function _dictClipLabel(c) {
   const secs = Math.round((c.ms || 0) / 1000);
   return 'Transcribe recording (' + secs + 's' + (c.session ? ', ' + c.session : '') + ')';
@@ -30419,7 +32773,7 @@ function _dictClipLabel(c) {
 async function _dictSyncClips(forced) {
   const out = [];
   for (const it of (await _dictOutbox())) {
-    if (it.state === 'done' || it.state === 'unreadable' || !it.blob) continue;
+    if (it.state === 'done' || _dictNoResend(it) || !it.blob) continue;
     if (it.state === 'sending' && !_dictSendingStale(it)) continue;
     if (!forced && !_dictReady(it)) continue;
     if (it.state === 'sending') {
@@ -30434,7 +32788,8 @@ async function _dictPendingBadge() {
   let q = [];
   try { q = (await _idb.get('dict_pending')) || []; } catch(e) {}
   const n = q.filter(x => x.state !== 'done').length;
-  _dictPendingRows = q.filter(x => x.state !== 'done').map(({blob, bytes, ...rest}) => rest);
+  _dictPendingRows = q.filter(x => x.state !== 'done')
+    .map(({blob, bytes, ...rest}) => Object.assign(rest, { size: (bytes && bytes.byteLength) || (blob && blob.size) || 0 }));
   _dictPendingN = n;
   _dictSyncPending = n > 0;
   _dictAttentionN = _dictPendingRows.filter(x => x.error || (x.attempts || 0) >= _DICT_MAX_AUTO || _dictSendingStale(x)).length;
@@ -30469,21 +32824,26 @@ function _dictTabBadge(pending) {
 function _dictOutboxHTML(q) {
   const live = q.filter(x => x.state !== 'done');
   if (!live.length) return '';
-  let h = '<div class="dict-day">PENDING</div>';
+  // Every clip at once (owner, 2026-11-19: "I should have a way to clear, try
+  // again or whatever these"), on the heading's own row so a phone gets no new row.
+  const resend = live.filter(x => !_dictNoResend(x)).length;
+  let h = '<div class="dict-day dict-pending-head"><span>PENDING</span><span class="dict-pending-acts">'
+    + (resend ? '<button class="btn small" onclick="_dictRetryAll()">Try all again</button>' : '')
+    + '<button class="btn small" onclick="_dictClearAll()">Clear all</button></span></div>';
   for (const it of live.slice().reverse()) {
     const secs = Math.round((it.ms || 0) / 1000);
     const label = { sending: 'Sending…', offline: 'Waiting for connection', failed: 'Failed', pending: 'Queued',
-      unreadable: 'Can no longer be read' }[it.state] || it.state;
+      unreadable: 'Can no longer be read', refused: 'No audio the transcriber can read' }[it.state] || it.state;
     const gone = it.state === 'unreadable';   // nothing to play or re-send; only Delete helps
     const err = it.error ? '<div class="dict-err">' + esc(it.error) + '</div>' : '';
     const attempts = (it.attempts || 0) > 1 ? ' · ' + it.attempts + ' tries' : '';
     h += '<div class="dict-item dict-item-pending">'
       +  '<div class="dict-item-head"><span class="dict-state dict-state-' + esc(it.state) + '">' + label + '</span>'
-      +  '<span class="dict-meta">' + secs + 's · ' + _dictKB((it.blob && it.blob.size) || 0) + attempts + '</span></div>'
+      +  '<span class="dict-meta">' + secs + 's · ' + _dictKB(it.size || (it.blob && it.blob.size) || 0) + attempts + '</span></div>'
       +  err
       +  '<div class="dict-actions">'
       +    (gone ? '' : '<button class="btn small" onclick="_dictPlay(\'' + it.id + '\')">▶ Play</button>'
-      +      '<button class="btn small primary" onclick="_dictRetry(\'' + it.id + '\')">Retry</button>')
+      +      (_dictNoResend(it) ? '' : '<button class="btn small primary" onclick="_dictRetry(\'' + it.id + '\')">Retry</button>'))
       +    '<button class="btn small" onclick="_dictOutboxDel(\'' + it.id + '\')">Delete</button>'
       +  '</div></div>';
   }
@@ -30494,6 +32854,9 @@ function _dictOutboxHTML(q) {
 // runs on reconnect and on its backoff timer; this tick only wakes it for clips.
 window.addEventListener('online', () => { setTimeout(() => { if (_dictPendingN) runSyncBanner(true); }, 1500); });
 setInterval(() => { if ((typeof online === 'undefined' || online) && _dictPendingN) runSyncBanner(true); }, 45000);
+// The Mac app is told the saved microphone on each take's start; read it now so
+// the first take has it without waiting.
+if (typeof _dictNativeBridge === 'function' && _dictNativeBridge()) setTimeout(() => { _dictSettingsLoad(); }, 0);
 // A clip queued before this page loaded counts from the start, not from the first Dictation open.
 setTimeout(() => { _dictPendingBadge().then(() => { if (_dictPendingN && (typeof online === 'undefined' || online)) runSyncBanner(true); }); }, 2000);
 
@@ -30613,10 +32976,13 @@ function _dictRenderHistory() {
   if (!body) return;
   // Pending clips render first and out-of-band: they are the ones needing a
   // decision (retry / play / bin), and they must show even when history is empty.
-  _dictOutbox().then(ob => {
-    const strip = _dictOutboxHTML(ob);
+  // From the rows the pending count read, not a second read: on the Mac app a
+  // slow store let the count answer "4 pending" while _dictOutbox() gave up
+  // after 5 s and the list showed none (owner, 2026-11-19, with
+  // dict_storage_hung beacons from that device).
+  _dictPendingBadge().then(() => {
     const host = document.getElementById('dict-outbox-strip');
-    if (host) host.innerHTML = strip;
+    if (host) host.innerHTML = _dictOutboxHTML(_dictPendingRows);
   });
   const q = (document.getElementById('dict-search')?.value || '').trim().toLowerCase();
   const items = q ? _dictItems.filter(i => (i.text||'').toLowerCase().includes(q)) : _dictItems;
@@ -30746,12 +33112,42 @@ async function _dictDelWord(id) {
 }
 
 // ── Settings (BYO key) ──
+// What actually transcribes, from GET /api/transcription (the same status the
+// server's engine choice reads), so the page cannot claim an engine that is
+// not the one running (owner, 2026-11-18: "make sure the dictation tab ... is
+// accurate").
+var _dictTx = null;
+function _dictEngineLabel(engine, model) {
+  const m = String(model || '').replace(/^mlx-community\//, '').replace(/ \(MLX\)$/, '');
+  if (engine === 'mlx-whisper') return 'Whisper ' + m.replace(/^whisper-/, '') + ' on this Mac (MLX, GPU)';
+  if (engine === 'whisper') return 'Whisper ' + m + ' on this Mac (CPU)';
+  if (engine === 'gemini') return 'Gemini (' + (_dictTx?.gemini?.model || 'cloud') + ')';
+  return '';
+}
+function _dictEngineRows() {
+  const tx = _dictTx;
+  if (!tx || !tx.dictate) return '<div class="dict-set-row"><b>Engine</b><span>Could not read the engine status</span></div>';
+  const uses = tx.dictate.uses || {}, local = tx.dictate.local || {}, gem = tx.gemini || {};
+  const keyFrom = gem.source === 'byo' ? 'your own key' : gem.source === 'server' ? "this server's key" : '';
+  const now = uses.available
+    ? (uses.engine === 'gemini' ? 'Gemini (' + esc(gem.model || '') + ', ' + keyFrom + ')' : esc(_dictEngineLabel(uses.engine, local.model)))
+    : 'Nothing can transcribe: ' + esc(uses.why_unavailable || 'no engine');
+  let fallback = '';
+  if (uses.engine !== 'gemini' && uses.available) {
+    fallback = tx.engine === 'local' ? 'None: the setting is Local only'
+      : gem.configured ? 'Gemini (' + esc(gem.model || '') + ', ' + keyFrom + ') when the local engine cannot answer'
+      : 'None: no Gemini key is set';
+  } else if (!local.available && local.why) {
+    fallback = 'Local engine unavailable: ' + esc(local.why);
+  }
+  return '<div class="dict-set-row dict-set-gap"><b>Browser and phone</b><span id="dict-engine-now">' + now + '</span></div>'
+    + (fallback ? '<div class="dict-set-row"><b>' + (uses.engine === 'gemini' ? 'Local' : 'Fallback') + '</b><span id="dict-engine-fallback">' + fallback + '</span></div>' : '')
+    + '<div class="dict-set-row"><b>Mac app</b><span>Apple on-device speech, then the same name and dictionary pass</span></div>';
+}
 function _dictRenderSettings() {
   const body = document.getElementById('dict-set-body');
   if (!body) return;
   const c = _dictCfg || {};
-  const using = c.source === 'byo' ? 'your own Gemini key'
-    : c.source === 'server' ? "this amux server's Gemini key" : 'nothing configured';
   const ds = _dictSettings || { mic: '', context: '', workers: true, contacts: false };
   const src = _dictSources || {};
   // A repaint (the tab's background reload) keeps context typed but not saved yet.
@@ -30761,7 +33157,7 @@ function _dictRenderSettings() {
   body.innerHTML =
     '<div class="dict-settings">'
     + '<div class="dict-set-row"><b>Microphone</b><span id="dict-mic-host"><select id="dict-mic" class="input" disabled><option>Loading…</option></select></span></div>'
-    + '<div class="dict-sethint" id="dict-mic-note">Saved on the server: every device that has this microphone dictates with it, and the others use their default.</div>'
+    + '<div class="dict-sethint" id="dict-mic-note">Saved on this device only: each phone, laptop and Mac app keeps its own microphone.</div>'
     + '<div class="dict-set-row"><b>What dictation knows</b><span></span></div>'
     + '<label class="dict-set-row"><span><input type="checkbox" id="dict-src-workers"' + (ds.workers !== false ? ' checked' : '') + ' onchange="_dictSettingsSave({workers:this.checked})"> Worker names' + count(src.workers, 'worker', 'workers') + '</span></label>'
     + '<label class="dict-set-row"><span><input type="checkbox" id="dict-src-contacts"' + (ds.contacts ? ' checked' : '') + ' onchange="_dictSettingsSave({contacts:this.checked})"> CRM contact names' + count(src.contacts, 'contact', 'contacts') + '</span></label>'
@@ -30770,11 +33166,10 @@ function _dictRenderSettings() {
     + '<div class="dict-sethint">About you and what you talk about: names, products, jargon. Dictation uses it to settle unclear words.</div>'
     + '<textarea id="dict-context" class="input dict-context" rows="4" maxlength="4000" placeholder="e.g. I run Mixpeek; I talk about amux workers, Rust, GKE and our customers TubeScience and Wexus.">' + esc(ds.context || '') + '</textarea>'
     + '<div class="dict-set-actions"><button class="btn primary" id="dict-context-save" onclick="_dictSettingsSave({context:(document.getElementById(\'dict-context\')||{}).value||\'\'})">Save context</button></div>'
-    + '<div class="dict-set-row dict-set-gap"><b>Transcription</b><span>' + esc(c.model || '') + '</span></div>'
-    + '<div class="dict-set-row"><b>Currently using</b><span>' + using + '</span></div>'
+    + _dictEngineRows()
     + '<div class="dict-sethint">Which engine Dictate and Recordings use is one setting: '
     + '<button type="button" class="btn" onclick="_transcriptionOpenSettings()">Transcription settings</button></div>'
-    + '<div class="dict-sethint">Bring your own Gemini API key (optional). If set, amux uses it instead of the '
+    + '<div class="dict-sethint">Bring your own Gemini API key for the Gemini engine (optional). If set, amux uses it instead of the '
     + 'server\'s key. It is stored on the amux server and is <b>never sent back to any browser</b>. '
     + 'Get one at <span style="color:var(--accent)">aistudio.google.com/apikey</span>.</div>'
     + '<div style="display:flex;gap:var(--space-2);margin-top:var(--space-2);">'
@@ -30784,7 +33179,7 @@ function _dictRenderSettings() {
     + (c.source === 'byo' ? '<button class="btn" onclick="_dictClearKey()">Remove</button>' : '')
     + '</div>'
     + '<div class="dict-sethint" style="margin-top:var(--space-3-5);">Audio never touches this page’s JavaScript beyond the '
-    + 'recording itself — it is uploaded to your amux server, which calls Gemini and returns only text.</div>'
+    + 'recording itself: it is uploaded to your amux server, which transcribes it on this Mac (Gemini only when the engine above says so) and returns only text.</div>'
     + '</div>';
   if (typed !== null) { const ta = document.getElementById('dict-context'); if (ta) ta.value = typed; }
   _dictRenderMicPicker();
@@ -30792,11 +33187,11 @@ function _dictRenderSettings() {
 async function _dictRenderMicPicker() {
   const host = document.getElementById('dict-mic-host');
   if (!host) return;
-  const want = ((_dictSettings || {}).mic || '');
+  const want = _dictMic();
   const { names, hidden } = await _dictMicNames();
   const opts = [''].concat(names);
   if (want && !names.includes(want)) opts.push(want);
-  host.innerHTML = '<select id="dict-mic" class="input" onchange="_dictSettingsSave({mic:this.value})">'
+  host.innerHTML = '<select id="dict-mic" class="input" onchange="_dictSetMic(this.value)">'
     + opts.map(n => '<option value="' + esc(n) + '"' + (n === want ? ' selected' : '') + '>'
       + esc(n ? (names.includes(n) ? n : n + ' (not connected here)') : 'Default microphone') + '</option>').join('')
     + '</select>'
@@ -30839,7 +33234,9 @@ function _peekCostLoad() {
 // adds. Strip it when INSERTING back into a composer — resending would
 // otherwise stack a second timestamp onto the old one.
 function _msgStripPrefix(text) {
-  return String(text || '').replace(/^\[\d{1,2}:\d{2}\s?[AP]M[^\]]*\]\s*/i, '');
+  // 12- and 24-hour stamps, with or without seconds: the server's
+  // with_send_author keeps whichever form the sender's stamp used.
+  return String(text || '').replace(/^\[\s*\d{1,2}:\d{2}(?::\d{2})?\s*(?:[AP]\.?M\.?)?[^\]]*\]\s*/i, '');
 }
 // After inserting, GO TO the input: expand the send bar if collapsed, scroll the
 // composer into view, focus with the caret at the end — ready to edit/send.
@@ -30905,7 +33302,12 @@ function _cmdRecallBuild(session) {
     // sometimes lands in history alongside the same text without it, which made
     // recall show the identical prompt twice in a row. Only that glyph is
     // removed, never a leading '>' a person may have typed as a quote.
-    const t = (e.text || '').replace(/^\u276F\s*/, '').trim();
+    // Then the "[time author] " stamp the send path writes into the stored
+    // text (server with_send_author; the same shape _msgStripPrefix removes on
+    // edit). Without this, recall handed the stamp back to the composer, so a
+    // resend went out with the old timestamp still on it.
+    const t = (e.text || '').replace(/^\u276F\s*/, '')
+      .replace(/^\[\s*\d{1,2}:\d{2}(?::\d{2})?\s*(?:[AP]\.?M\.?)?[^\]]*\]\s*/i, '').trim();
     if (!t) continue;
     if (out.length && out[out.length - 1] === t) continue;   // collapse repeats
     out.push(t);
@@ -31097,6 +33499,7 @@ function resetGroupView() {
 function toggleTagFilter(tag) {
   const next = _nextTagState(tag, activeTag, hiddenTags);
   activeTag = next.active; hiddenTags = next.hidden;
+  if (activeTag === tag) _navVisit('group', tag, tag);
   render();
 }
 
@@ -31193,6 +33596,7 @@ function renderFilterOptions() {
     const n = live.filter(s => _modelClass(sessionConfiguredModel(s)) === m).length;
     return `<button class="filter-chip${on?' on':''}" onclick="toggleModelFilter('${escJs(m)}')">${esc(_mLabel(m))}<span class="filter-chip-n">${n}</span></button>`;
   }).join('') : '<span class="filter-hint">No workers.</span>';
+  renderListDefault();
 }
 function toggleProviderFilter(p) {
   if (filterProviders.has(p)) filterProviders.delete(p); else filterProviders.add(p);
@@ -31205,6 +33609,32 @@ function toggleStatusFilter(k) {
 function toggleModelFilter(m) {
   if (filterModels.has(m)) filterModels.delete(m); else filterModels.add(m);
   renderFilterOptions(); render(); renderActiveFilters();
+}
+// Save as default: this tab's filters become what new tabs start with. Pressed
+// again while they match the saved default, it clears the default. Clear all
+// empties this tab only, and never changes the default.
+function _listDefaultMatchesNow() {
+  const d = _listDefaultRead();
+  if (!d) return false;
+  return JSON.stringify(_listFiltersOf(d)) === JSON.stringify(_listFiltersOf(JSON.parse(_listViewSnapshot())));
+}
+function toggleListDefault() {
+  if (_listDefaultMatchesNow()) localStorage.removeItem(_LIST_DEFAULT_KEY);
+  else localStorage.setItem(_LIST_DEFAULT_KEY, JSON.stringify(_listFiltersOf(JSON.parse(_listViewSnapshot()))));
+  renderListDefault();
+}
+function renderListDefault() {
+  const btn = document.getElementById('filter-default-btn');
+  const hint = document.getElementById('filter-default-hint');
+  const has = !!_listDefaultRead();
+  const same = has && _listDefaultMatchesNow();
+  if (btn) {
+    btn.textContent = same ? 'Default ✓ (tap to clear)' : 'Save as default';
+    btn.classList.toggle('primary', !same);
+  }
+  if (hint) hint.textContent = same ? 'New tabs start with these filters.'
+    : has ? 'Another default is saved. Save as default replaces it.'
+    : 'No default. New tabs start with the filters of the tab you came from.';
 }
 function clearAllFilters() {
   filterProviders.clear(); filterModels.clear(); filterStatuses.clear();
@@ -31659,6 +34089,8 @@ function _fileMenuSync() {
   }
   const share = document.getElementById('file-tab-share');
   if (share) share.style.display = navigator.share ? '' : 'none';
+  const ask = document.getElementById('file-tab-askall'), mb = _mdAskBody();
+  if (ask) ask.hidden = !(mb && mb.querySelector('.md-worker-link'));
 }
 async function _fileRenameOpen() {
   const path = _fvNeedPath(); if (!path) return;
@@ -31800,6 +34232,227 @@ async function _fileOpenInWorker() {
   closeFilePreview();
   if (typeof openPeek === 'function') openPeek(opened);
   if (typeof _navSoon === 'function') _navSoon();
+}
+
+// ── Comments on a file, sent to workers (owner, 2026-11-29) ─────────────────
+// Select text in a file (rendered markdown, its source, HTML, code, plain
+// text) and comment on it. Each comment goes to a worker, by default the one
+// that made the file (/api/file/creator). Once there is a comment, "Send to
+// workers" sends one message per worker with every comment addressed to it.
+// Comments are kept per file in this browser until they are sent.
+let _fvAnn = { path: '', items: [], creator: null, creatorFor: '', listOpen: false };
+const _fvAnnHl = (typeof CSS !== 'undefined' && CSS.highlights && typeof Highlight === 'function') ? new Highlight() : null;
+if (_fvAnnHl) CSS.highlights.set('fv-ann', _fvAnnHl);
+function _fvAnnStoreKey(p) { return 'amux_fv_ann:' + p; }
+function _fvAnnSave() {
+  try {
+    const k = _fvAnnStoreKey(_fvAnn.path);
+    const keep = _fvAnn.items.map(({ id, text, comment, worker, at }) => ({ id, text, comment, worker, at }));
+    if (keep.length) localStorage.setItem(k, JSON.stringify(keep)); else localStorage.removeItem(k);
+  } catch (e) { console.warn('file comments not saved', e); }
+}
+function _fvAnnOpen(path) {
+  if (_fvAnn.path === path) { _fvAnnRender(); return; }
+  if (_fvAnnHl) _fvAnnHl.clear();
+  let items = [];
+  try { items = JSON.parse(localStorage.getItem(_fvAnnStoreKey(path)) || '[]'); } catch (e) { items = []; }
+  _fvAnn = { path, items: Array.isArray(items) ? items : [], creator: null, creatorFor: '', listOpen: false };
+  _fvAnnHidePop();
+  _fvAnnRender();
+}
+async function _fvAnnCreator(path) {
+  if (_fvAnn.creatorFor === path) return _fvAnn.creator;
+  let w = null;
+  try {
+    const r = await fetch(API + '/api/file/creator?path=' + encodeURIComponent(path), { signal: AbortSignal.timeout(8000) });
+    const d = await r.json();
+    w = (d && d.worker) || null;
+    _fvBeacon('comment_creator', w ? 'file_creator_found' : 'file_creator_unknown', { source: d && d.source, measured_server: d && d.measured });
+  } catch (e) { _fvBeacon('comment_creator', 'file_creator_unread', { err: String(e).slice(0, 120) }); }
+  if (_fvAnn.path === path) { _fvAnn.creator = w; _fvAnn.creatorFor = path; }
+  return w;
+}
+function _fvAnnWorkers() {
+  return (typeof sessions !== 'undefined' ? sessions : []).map(s => s.name).filter(n => n && !String(n).endsWith('@chat'));
+}
+// What is selected in the open file, and where: the page, the markdown
+// source textarea, or an HTML file's frame.
+function _fvAnnSelection() {
+  const ov = document.getElementById('file-overlay');
+  if (!ov || !ov.classList.contains('active') || !_fileData || !_fileData.path) return null;
+  const inBody = n => { const el = n && (n.nodeType === 1 ? n : n.parentElement); return !!el && ov.contains(el) && !el.closest('.file-overlay-header, #fv-ann-bar, #md-search-row, .mdx-bar, .mdx-status'); };
+  const ae = document.activeElement;
+  if (ae && ae.tagName === 'TEXTAREA' && ov.contains(ae) && ae.selectionEnd > ae.selectionStart) {
+    const text = ae.value.slice(ae.selectionStart, ae.selectionEnd).trim();
+    const r = ae.getBoundingClientRect();
+    return text ? { text, range: null, rect: { top: r.top + 8, bottom: r.top + 8, left: r.left, width: r.width } } : null;
+  }
+  const sel = window.getSelection && window.getSelection();
+  if (sel && sel.rangeCount && !sel.isCollapsed && inBody(sel.anchorNode) && inBody(sel.focusNode)) {
+    const text = sel.toString().trim();
+    const range = sel.getRangeAt(0);
+    if (text) return { text, range: range.cloneRange(), rect: range.getBoundingClientRect() };
+  }
+  for (const f of ov.querySelectorAll('iframe')) {
+    let s2 = null;
+    try { s2 = f.contentWindow && f.contentWindow.getSelection(); } catch (e) { continue; }   // another origin
+    if (!s2 || !s2.rangeCount || s2.isCollapsed) continue;
+    const text = s2.toString().trim();
+    if (!text) continue;
+    const rr = s2.getRangeAt(0).getBoundingClientRect(), fr = f.getBoundingClientRect();
+    return { text, range: null, rect: { top: fr.top + rr.top, bottom: fr.top + rr.bottom, left: fr.left + rr.left, width: rr.width } };
+  }
+  return null;
+}
+let _fvAnnPending = null, _fvAnnTimer = 0;
+function _fvAnnCheck() {
+  clearTimeout(_fvAnnTimer);
+  _fvAnnTimer = setTimeout(() => {
+    const s = _fvAnnSelection();
+    if (!s) { _fvAnnHidePop(); return; }
+    _fvAnnPending = s;
+    // Look up who made the file now, so the comment form opens with it.
+    if (_fvAnn.creatorFor !== _fvAnn.path) _fvAnnCreator(_fvAnn.path);
+    let pop = document.getElementById('fv-ann-pop');
+    if (!pop) {
+      pop = document.createElement('div');
+      pop.id = 'fv-ann-pop';
+      pop.className = 'fv-ann-pop';
+      pop.innerHTML = '<button type="button" class="btn">&#x1F4AC; Comment</button>';
+      pop.addEventListener('mousedown', e => e.preventDefault());   // keep the selection
+      pop.querySelector('button').onclick = e => { e.stopPropagation(); _fvAnnAdd(); };
+      document.body.appendChild(pop);
+    }
+    pop.style.display = 'flex';
+    const w = pop.offsetWidth || 120, h = pop.offsetHeight || 44;
+    // Below the selection: a phone's own Copy/Look up menu sits above it.
+    let top = s.rect.bottom + 8;
+    if (top + h > window.innerHeight - 8) top = Math.max(8, s.rect.top - h - 8);
+    const left = Math.max(8, Math.min(s.rect.left + s.rect.width / 2 - w / 2, window.innerWidth - w - 8));
+    pop.style.top = top + 'px';
+    pop.style.left = left + 'px';
+  }, 120);
+}
+function _fvAnnHidePop() { const p = document.getElementById('fv-ann-pop'); if (p) p.style.display = 'none'; }
+document.addEventListener('selectionchange', _fvAnnCheck);
+document.addEventListener('mouseup', _fvAnnCheck);
+document.addEventListener('touchend', _fvAnnCheck);
+document.addEventListener('keyup', e => { if (e.shiftKey || e.key === 'Shift') _fvAnnCheck(); });
+// An HTML file's frame: its selection changes are its own document's.
+document.getElementById('file-overlay')?.addEventListener('load', e => {
+  const f = e.target;
+  if (!f || f.tagName !== 'IFRAME') return;
+  try { const d = f.contentDocument; if (d) { d.addEventListener('selectionchange', _fvAnnCheck); d.addEventListener('mouseup', _fvAnnCheck); d.addEventListener('touchend', _fvAnnCheck); } } catch (e2) { /* another origin: nothing to read */ }
+}, true);
+
+function _fvAnnClip(t, n) { t = String(t || '').replace(/\s+/g, ' ').trim(); return t.length > n ? t.slice(0, n - 1) + '…' : t; }
+async function _fvAnnAdd() {
+  const s = _fvAnnPending;
+  _fvAnnHidePop();
+  if (!s || !_fileData || !_fileData.path) return;
+  const path = _fileData.path;
+  const names = _fvAnnWorkers();
+  const creator = await _fvAnnCreator(path);
+  const prev = _fvAnn.items.length ? _fvAnn.items[_fvAnn.items.length - 1].worker : '';
+  const def = creator || prev || '';
+  const html = '<blockquote class="fv-ann-quote">' + esc(_fvAnnClip(s.text, 400)) + '</blockquote>'
+    + '<label class="ui-field">Comment<textarea id="fv-ann-text" class="input" rows="3" placeholder="What should change here?"></textarea></label>'
+    + '<label class="ui-field">Send to<input id="fv-ann-worker" class="input" list="fv-ann-workers" value="' + esc(def) + '" placeholder="Pick a worker" autocomplete="off"></label>'
+    + '<datalist id="fv-ann-workers">' + names.map(n => '<option value="' + esc(n) + '">').join('') + '</datalist>'
+    + '<div class="ui-help">' + (creator ? esc(creator) + ' made this file.' : 'amux does not know which worker made this file.') + '</div>';
+  const shown = showFormModal('Comment', html, 'Add comment');
+  setTimeout(() => document.getElementById('fv-ann-text')?.focus(), 30);
+  if (!(await shown)) return;
+  const comment = ((document.getElementById('fv-ann-text') || {}).value || '').trim();
+  const worker = ((document.getElementById('fv-ann-worker') || {}).value || '').trim();
+  if (!comment) { showToast('Write a comment first'); return; }
+  if (_fvAnn.path !== path) return;   // another file was opened meanwhile
+  const item = { id: Date.now().toString(36) + Math.random().toString(36).slice(2, 6), text: s.text.slice(0, 4000), comment, worker, at: Date.now() };
+  if (s.range && _fvAnnHl) { item.range = s.range; _fvAnnHl.add(s.range); }
+  _fvAnn.items.push(item);
+  _fvAnnSave();
+  _fvAnnRender();
+  try { window.getSelection().removeAllRanges(); } catch (e) { console.warn('file comment: could not clear the selection', e); }
+  _fvBeacon('comment_add', 'file_comment_added', { n: _fvAnn.items.length, to_creator: !!creator && worker === creator });
+}
+function _fvAnnRender() {
+  const bar = document.getElementById('fv-ann-bar');
+  if (!bar) return;
+  const items = _fvAnn.items;
+  // The overlay's path is set as a file opens, before its body loads.
+  const on = !!items.length && document.getElementById('file-overlay')?.dataset.path === _fvAnn.path;
+  bar.hidden = !on;
+  if (!on) return;
+  const ws = [...new Set(items.map(i => i.worker || '?'))];
+  const to = ws.length === 1 ? (ws[0] === '?' ? 'no worker picked' : ws[0]) : ws.length + ' workers';
+  let h = '';
+  if (_fvAnn.listOpen) {
+    h += '<div class="fv-ann-list" role="list">' + items.map((it, i) =>
+      '<div class="fv-ann-item" role="listitem">'
+      + '<div class="fv-ann-item-q">' + esc(_fvAnnClip(it.text, 160)) + '</div>'
+      + '<div class="fv-ann-item-c">' + esc(it.comment) + '</div>'
+      + '<div class="fv-ann-item-row"><input class="input" list="fv-ann-workers-l" value="' + esc(it.worker || '') + '" placeholder="Pick a worker" aria-label="Send to" onchange="_fvAnnSetWorker(' + i + ',this.value)">'
+      + '<button type="button" class="btn" onclick="_fvAnnRemove(' + i + ')" aria-label="Remove this comment" title="Remove">&#x2715;</button></div>'
+      + '</div>').join('') + '</div>'
+      + '<datalist id="fv-ann-workers-l">' + _fvAnnWorkers().map(n => '<option value="' + esc(n) + '">').join('') + '</datalist>';
+  }
+  h += '<div class="fv-ann-row">'
+    + '<button type="button" class="btn" onclick="_fvAnnToggleList()" aria-expanded="' + (_fvAnn.listOpen ? 'true' : 'false') + '">&#x1F4AC; ' + items.length + ' comment' + (items.length === 1 ? '' : 's') + ' &#x2192; ' + esc(to) + '</button>'
+    + '<button type="button" class="btn primary" onclick="_fvAnnSend()">Send to workers</button>'
+    + '</div>';
+  bar.innerHTML = h;
+}
+function _fvAnnToggleList() { _fvAnn.listOpen = !_fvAnn.listOpen; _fvAnnRender(); }
+function _fvAnnSetWorker(i, w) { if (_fvAnn.items[i]) { _fvAnn.items[i].worker = String(w || '').trim(); _fvAnnSave(); _fvAnnRender(); } }
+function _fvAnnRemove(i) {
+  const it = _fvAnn.items[i];
+  if (!it) return;
+  if (it.range && _fvAnnHl) _fvAnnHl.delete(it.range);
+  _fvAnn.items.splice(i, 1);
+  _fvAnnSave();
+  _fvAnnRender();
+}
+// One message per worker, carrying every comment addressed to it.
+function _fvAnnMessage(path, items, creator) {
+  const lines = [(creator ? 'Comments on a file you made: ' : 'Comments on ') + path, ''];
+  items.forEach((it, i) => {
+    lines.push((i + 1) + '. On: "' + _fvAnnClip(it.text, 600) + '"');
+    lines.push('   ' + it.comment.replace(/\n/g, '\n   '));
+    lines.push('');
+  });
+  lines.push('Each comment quotes the text it is about.');
+  lines.push('@' + path);
+  return lines.join('\n');
+}
+async function _fvAnnSend() {
+  const path = _fvAnn.path;
+  const items = _fvAnn.items.slice();
+  if (!path || !items.length) return;
+  const names = _fvAnnWorkers();
+  const bad = items.filter(i => !i.worker || !names.includes(i.worker));
+  if (bad.length) {
+    _fvAnn.listOpen = true; _fvAnnRender();
+    showToast(bad.length === 1 ? 'One comment has no worker to send it to' : bad.length + ' comments have no worker to send them to');
+    return;
+  }
+  const groups = new Map();
+  for (const it of items) { if (!groups.has(it.worker)) groups.set(it.worker, []); groups.get(it.worker).push(it); }
+  const ok = [], failed = [];
+  for (const [w, list] of groups) {
+    const res = await doSend(w, _fvAnnMessage(path, list, _fvAnn.creatorFor === path && _fvAnn.creator === w));
+    if (res === 'sent' || res === 'queued') ok.push(w); else failed.push(w);
+  }
+  if (_fvAnn.path === path) {
+    for (const it of items) if (ok.includes(it.worker)) { if (it.range && _fvAnnHl) _fvAnnHl.delete(it.range); }
+    _fvAnn.items = _fvAnn.items.filter(it => !ok.includes(it.worker));
+    if (!_fvAnn.items.length) _fvAnn.listOpen = false;
+    _fvAnnSave();
+    _fvAnnRender();
+  }
+  _fvBeacon('comment_send', failed.length ? 'file_comments_send_partial' : 'file_comments_sent', { workers: groups.size, comments: items.length, failed: failed.length });
+  const sentN = items.filter(i => ok.includes(i.worker)).length;
+  if (ok.length) showToast('Sent ' + sentN + ' comment' + (sentN === 1 ? '' : 's') + ' to ' + ok.join(', ') + (failed.length ? '. Not sent to ' + failed.join(', ') + ': kept here' : ''));
+  else showToast('Not sent to ' + failed.join(', ') + ': the comments are kept here');
 }
 
 // ── Reading position (resume where you left off) ─────────────────────────────
@@ -32033,7 +34686,13 @@ async function _renderPdf(data, body) {
   // natively in a frame (search, zoom, selectable text) straight from the
   // Range-capable raw stream, at any size. Touch devices keep pdf.js: iOS shows
   // only a first-page snapshot of a framed PDF.
-  const rawSrc = data.raw_url ? _authUrl(API + data.raw_url) : (data.path ? _authUrl(API + '/api/file/raw?path=' + encodeURIComponent(data.path)) : '');
+  // The frame loads from /api/file/raw-path/, not /api/file/raw?path=. Behind a
+  // sign-in door (sandbox.amux.io) only that path carries the door's preview
+  // cookie (SameSite=None); a PDF frame sent with the Lax session cookie alone
+  // showed the door's sign-in form instead of the PDF (Doron, 2026-12-02).
+  const _pdfPathUrl = _htmlPreviewUrl(data.path, data.etag);
+  const rawSrc = _pdfPathUrl ? _authUrl(API + _pdfPathUrl)
+    : data.raw_url ? _authUrl(API + data.raw_url) : (data.path ? _authUrl(API + '/api/file/raw?path=' + encodeURIComponent(data.path)) : '');
   // localStorage amux_pdf_viewer = 'pdfjs' keeps the in-page renderer on desktop
   // too (page-by-page canvases, the 30-page preview cap and its notice).
   let forcePdfjs = false;
@@ -32812,7 +35471,7 @@ function _renderFileBody(data, mode) {
     // /home/amux/mtp/index.html, 2026-10-07. From /api/file/raw-path/<file>,
     // anchors scroll in place and relative links reach sibling files. The
     // sandbox attribute above and the route's CSP keep it an opaque origin.
-    const _previewUrl = _htmlPreviewUrl(data.path);
+    const _previewUrl = _htmlPreviewUrl(data.path, data.etag);
     if (_previewUrl) iframe.src = _authUrl(_previewUrl); else iframe.srcdoc = data.content;
     return;
   }
@@ -32936,6 +35595,7 @@ function _renderFileBody(data, mode) {
     _bindMdFileLinks(body);
     _fileBindAnchors(body);
     _bindReadPosDiv(body, data.path);
+    _mdAskPaint();
   } else if (data.is_html) {
     body.className = 'file-overlay-body file-html-preview';
     const iframe = document.createElement('iframe');
@@ -32954,7 +35614,7 @@ function _renderFileBody(data, mode) {
     body.innerHTML = '';
     body.appendChild(iframe);
     _bindReadPosFrame(iframe, data.path);   // resume reading position
-    const _purl = _htmlPreviewUrl(data.path);   // own URL: anchors/links stay in the document
+    const _purl = _htmlPreviewUrl(data.path, data.etag);   // own URL: anchors/links stay in the document
     _htmlSiteFrame(iframe, data.path, () => { if (_purl) iframe.src = _authUrl(_purl); else iframe.srcdoc = data.content; });
     iframe.onload = function() {
       // Bind anchor links to scroll within the iframe. Cross-origin under the
@@ -33062,6 +35722,7 @@ function _mdxShow(data, mode) {
     ta.value = data.content || '';
     // A file opens at its top, caret and scroll both.
     ta.setSelectionRange(0, 0);
+    _mdxHistReset(ta);
     ta.scrollTop = 0;
     _mdx.base = ta.value;
     _mdx.opened = ta.value;
@@ -33155,6 +35816,7 @@ function _mdxRenderPreview() {
   _bindMdFileLinks(body);
   _fileBindAnchors(body);
   _mdxDecoratePreview(body);
+  _mdAskPaint();
   body.scrollTop = top;
   if (_mdSearchHits && _mdSearchHits.length) { const q = document.getElementById('md-search-input'); if (q && q.value) _mdSearchApply(q.value); }
 }
@@ -33354,10 +36016,20 @@ function _mdxAutosave() {
 // merges.
 const _MDX_FOLLOW_MS = 4000;
 async function _mdxFollow() {
-  if (!_mdxActive() || document.hidden || !_fileData || !_fileData.etag || _fileData._isNew || _fileData.conflict || _fileEditDirty()) return;
+  if (!_mdxActive() || document.hidden || !_fileData || !_fileData.etag || _fileData._isNew || _fileData.conflict || _fileData.gone || _fileEditDirty()) return;
   const path = _fileData.path, had = _fileData.etag;
   let r;
   try { r = await fetch(API + '/api/file/raw?path=' + encodeURIComponent(path), { headers: _authHeaders({ 'If-None-Match': had }), cache: 'no-store' }); } catch (e) { return; }
+  // A file moved or deleted while open stops being followed (GitHub #472: one
+  // open view re-read a deleted file all week, 4,839 404s, the second-largest
+  // error group). The view says so, once.
+  if (r && (r.status === 404 || r.status === 410) && _fileData && _fileData.path === path) {
+    _fileData.gone = true;
+    const d = document.getElementById('mdx-dirty');
+    if (d) { d.textContent = 'Moved or deleted'; d.classList.add('on'); }
+    window._clientDebug?.('file-collab', { verdict: 'file_gone', status: r.status, measured: true, n_considered: 1 });
+    return;
+  }
   if (!r || r.status !== 200 || !_fileData || _fileData.path !== path || _fileData.etag !== had || _fileEditDirty()) return;
   const text = await r.text(), etag = r.headers.get('etag');
   const ta = document.getElementById('file-edit-ta');
@@ -33365,6 +36037,7 @@ async function _mdxFollow() {
   const at = ta.selectionStart;
   ta.value = text;
   try { ta.setSelectionRange(Math.min(at, text.length), Math.min(at, text.length)); } catch (e) {}
+  _mdxHistReset(ta);   // another writer's text: history starts again from it
   _fileData.content = text;
   _mdx.opened = text;
   if (etag) _fileData.etag = etag;
@@ -33380,10 +36053,58 @@ document.addEventListener('visibilitychange', () => { if (document.hidden && _md
 // ── Editing commands ──
 function _mdxIndent() { return parseInt(localStorage.getItem('amux_mdx_indent') || '2', 10) === 4 ? 4 : 2; }
 // Replace [start, end) with `text` through the browser's own editing, so ⌘Z undoes it.
+// THE EDITOR'S OWN UNDO HISTORY (owner, 2026-11-19: "Undo / redo doesnt work
+// in the markdown editor - fix it. The button should works and the
+// shortcuts"). The browser's stack undid one typed character per press in
+// Chromium and is emptied by any direct ta.value write (a file reload, the /
+// menu fallback), and the Mac app's Edit menu bypassed the page. So the editor
+// keeps the states itself: typing groups into one step until a pause or a word
+// ends, each tool is one step, and the buttons, the keys and the Edit menu
+// (beforeinput historyUndo/historyRedo) all step through it.
+const _MDX_UNDO_GAP_MS = 800, _MDX_UNDO_MAX = 300;
+function _mdxHistReset(ta) {
+  _mdx.undo = [{ v: ta.value, s: ta.selectionStart, e: ta.selectionEnd }];
+  _mdx.undoAt = 0; _mdx.undoOpen = false; _mdx.undoLast = 0;
+}
+function _mdxHistRecord(ta, e) {
+  if (!_mdx.undo) { _mdxHistReset(ta); return; }
+  const top = _mdx.undo[_mdx.undoAt];
+  if (top && top.v === ta.value) return;
+  const now = Date.now();
+  const typing = !_mdx.undoTool && e && /^(insertText|deleteContentBackward|deleteContentForward)$/.test(e.inputType || '');
+  const state = { v: ta.value, s: ta.selectionStart, e: ta.selectionEnd };
+  if (typing && _mdx.undoOpen && _mdx.undoAt > 0 && now - _mdx.undoLast < _MDX_UNDO_GAP_MS) {
+    _mdx.undo[_mdx.undoAt] = state;   // the same typing step, grown
+  } else {
+    _mdx.undo.length = _mdx.undoAt + 1;
+    _mdx.undo.push(state);
+    if (_mdx.undo.length > _MDX_UNDO_MAX) _mdx.undo.shift();
+    _mdx.undoAt = _mdx.undo.length - 1;
+  }
+  // A space or a line break ends the word, so the next key starts a new step.
+  _mdx.undoOpen = typing && !/\s$/.test((e && e.data) || '') && e.inputType !== 'insertLineBreak';
+  _mdx.undoLast = now;
+  _mdx.undoTool = false;
+}
+function _mdxHistStep(dir) {
+  const ta = document.getElementById('file-edit-ta');
+  if (!ta || ta.readOnly) return;
+  if (!_mdx.undo) _mdxHistReset(ta);
+  const to = _mdx.undoAt + dir;
+  ta.focus();
+  if (to < 0 || to >= _mdx.undo.length) { _mdxBeacon(dir < 0 ? 'undo_none' : 'redo_none', {}); return; }
+  const st = _mdx.undo[to];
+  _mdx.undoAt = to; _mdx.undoOpen = false;
+  ta.value = st.v;
+  try { ta.setSelectionRange(st.s, st.e); } catch (e) { console.warn('[mdx] undo could not place the caret', e); }
+  _mdxChanged();   // highlight, preview, and the save that undo owes the file
+  _mdxLevelSync();
+}
 function _mdxReplace(start, end, text, selStart, selEnd) {
   const ta = document.getElementById('file-edit-ta');
   if (!ta || ta.readOnly) return;
   ta.focus();
+  _mdx.undoTool = true;   // one undo step, apart from typing
   ta.setSelectionRange(start, end);
   let ok = false;
   try { ok = document.execCommand('insertText', false, text); } catch (e) {}
@@ -33513,6 +36234,8 @@ const _MDX_BLOCKS = [
   { k: 'callout', icon: 'callout', label: 'Callout', sub: _MDX_CALLOUTS.map(([t, l]) => ({ k: 'callout:' + t, icon: 'callout', label: l })) },
   { k: 'details', icon: 'details', label: 'Collapsible section' },
   { k: 'worker', icon: 'worker', label: 'Tag a worker' },
+  '|',
+  { k: 'shortcuts', mark: '⚡', label: 'Shortcuts…' },
 ];
 // A block on its own lines: a blank line before it unless the caret already starts one.
 function _mdxBlock(text, selOff, selLen) {
@@ -33542,8 +36265,8 @@ function _mdxLevelAt() {
   return m ? m[1].length : 0;
 }
 Object.assign(_mdxTools, {
-  undo() { const ta = document.getElementById('file-edit-ta'); ta.focus(); document.execCommand('undo'); },
-  redo() { const ta = document.getElementById('file-edit-ta'); ta.focus(); document.execCommand('redo'); },
+  undo() { _mdxHistStep(-1); },
+  redo() { _mdxHistStep(1); },
   strike() { _mdxWrap('~~', '~~', 'struck text'); },
   quote() {
     _mdxPrefix(ls => { const all = ls.every(l => /^\s*>/.test(l) || !l.trim()); return ls.map(l => !l.trim() ? l : all ? l.replace(/^(\s*)>\s?/, '$1') : '> ' + l); });
@@ -33560,6 +36283,8 @@ Object.assign(_mdxTools, {
 });
 // Run a block key from either menu: h1..h6, callout:KIND, or a tool name.
 function _mdxRunBlock(k) {
+  if (k.startsWith('sc:')) { _mdxScInsert(+k.slice(3)); return; }
+  if (k === 'shortcuts') { _mdxScEdit(); return; }
   const h = /^h([1-6])$/.exec(k);
   if (h) _mdxSetLevel(+h[1]);
   else if (k.startsWith('callout:')) _mdxTools.callout(k.slice(8));
@@ -33669,7 +36394,10 @@ function _mdxSlashItems(q) {
   for (const it of _mdxFlat(_MDX_BLOCKS)) { if (it.sub) all.push(...it.sub.map(s => it.k === 'callout' ? Object.assign({}, s, { label: 'Callout: ' + s.label }) : s)); else all.push(it); }
   q = q.toLowerCase();
   if (!q) return _MDX_BLOCKS;
-  return all.filter(it => it.label.toLowerCase().split(/[\s:]+/).some(w => w.startsWith(q)) || it.label.toLowerCase().startsWith(q) || it.k === q);
+  // Your shortcuts come first: /today puts in today's date.
+  const sc = (_mdxSc || []).map((x, i) => ({ k: 'sc:' + i, mark: '⚡', label: x.trigger + ' → ' + _mdxScExpand(x.text).text, trigger: String(x.trigger || '').toLowerCase() }))
+    .filter(x => x.trigger.startsWith(q));
+  return sc.concat(all.filter(it => it.label.toLowerCase().split(/[\s:]+/).some(w => w.startsWith(q)) || it.label.toLowerCase().startsWith(q) || it.k === q));
 }
 function _mdxSlashRender() {
   const ta = document.getElementById('file-edit-ta');
@@ -33747,12 +36475,154 @@ function _mdxSlashKey(e) {
   return false;
 }
 
+// ── Shortcuts (owner, 2026-12-05: "make it so that I can create shortcuts ...
+// I can type in Today, and I press enter, and it puts in the date, like I have
+// on the To-Do.md file in the vault") ──
+// A shortcut is a word and the text it becomes. Typing the word on its own
+// (at a line start or after a space) shows what it becomes at the caret;
+// Enter or Tab puts it in, Esc or carrying on typing leaves the word alone, so
+// a sentence that ends in "today" never changes by itself. /word in the block
+// menu does the same. Kept in the server's prefs (md_shortcuts), so every
+// device has the same list; managed from the + menu's "Shortcuts…".
+// Tokens: {YYYY} {YY} {M} {MM} {MMM} {MMMM} {D} {DD} {ddd} {dddd} {H} {HH}
+// {h} {mm} {A}, and {cursor} for where the caret lands.
+const _MDX_SC_PREF = 'md_shortcuts';
+// The vault's daily heading: [[2026-12-5]] (To-Do.md).
+const _MDX_SC_DEFAULT = [{ trigger: 'today', text: '[[{YYYY}-{M}-{D}]]' }];
+let _mdxSc = null;       // the list, once loaded
+let _mdxScOpen = null;   // { start, end, i }: a shortcut word before the caret, offered
+let _mdxScSkip = -1;     // the word's start the owner dismissed with Esc
+async function _mdxScLoad() {
+  try {
+    const r = await fetch(API + '/api/prefs?key=' + _MDX_SC_PREF, { headers: _authHeaders() });
+    const d = r.ok ? await r.json() : null;
+    const v = d && d.value ? JSON.parse(d.value) : null;
+    _mdxSc = Array.isArray(v) ? v.filter(x => x && x.trigger) : _MDX_SC_DEFAULT.slice();
+  } catch (e) {
+    if (!_mdxSc) _mdxSc = _MDX_SC_DEFAULT.slice();
+    _mdxBeacon('shortcuts_load_failed', { error: String(e && e.message || e) });
+  }
+  return _mdxSc;
+}
+function _mdxScExpand(tpl, now) {
+  const d = now || new Date(), z = n => String(n).padStart(2, '0');
+  const mon = d.toLocaleString(undefined, { month: 'long' }), wd = d.toLocaleString(undefined, { weekday: 'long' });
+  const h12 = d.getHours() % 12 || 12;
+  const map = { YYYY: d.getFullYear(), YY: z(d.getFullYear() % 100), MMMM: mon, MMM: mon.slice(0, 3), MM: z(d.getMonth() + 1), M: d.getMonth() + 1,
+    DD: z(d.getDate()), D: d.getDate(), dddd: wd, ddd: wd.slice(0, 3), HH: z(d.getHours()), H: d.getHours(), hh: z(h12), h: h12,
+    mm: z(d.getMinutes()), A: d.getHours() < 12 ? 'AM' : 'PM' };
+  let caret = -1;
+  const text = String(tpl || '').replace(/\{(YYYY|YY|MMMM|MMM|MM|M|DD|D|dddd|ddd|HH|H|hh|h|mm|A|cursor)\}/g, (m, k, off) => k === 'cursor' ? '\u0000' : String(map[k]));
+  const i = text.indexOf('\u0000');
+  if (i >= 0) caret = i;
+  return { text: text.replace(/\u0000/g, ''), caret };
+}
+// The shortcut whose word sits right before the caret, alone.
+function _mdxScAt(ta) {
+  if (!_mdxSc || !_mdxSc.length || ta.selectionStart !== ta.selectionEnd) return null;
+  const a = ta.selectionStart, v = ta.value;
+  const m = /(^|\s)(\S+)$/.exec(v.slice(v.lastIndexOf('\n', a - 1) + 1, a));
+  if (!m) return null;
+  const word = m[2].toLowerCase();
+  const i = _mdxSc.findIndex(x => String(x.trigger).toLowerCase() === word);
+  return i < 0 ? null : { start: a - m[2].length, end: a, i };
+}
+function _mdxScClose() { _mdxScOpen = null; if (_mdxMenu && _mdxMenu.el.classList.contains('mdx-sc')) _mdxMenuClose(); }
+function _mdxScInput() {
+  const ta = document.getElementById('file-edit-ta');
+  if (_mdxSlash || ta.readOnly) return;
+  if (_mdxSc === null) { _mdxSc = []; _mdxScLoad(); return; }
+  const hit = _mdxScAt(ta);
+  if (!hit || hit.start === _mdxScSkip) { _mdxScClose(); return; }
+  _mdxScOpen = hit;
+  const c = _caretXY(ta), tr = _cssRect(ta), z = _uiZoomFactor();
+  const box = { left: tr.left + c.x / z, right: tr.left + c.x / z, top: tr.top + c.y / z, bottom: tr.top + (c.y + c.h) / z };
+  const x = _mdxSc[hit.i];
+  const m = _mdxMenuOpen([{ k: 'sc:' + hit.i, mark: '⚡', label: _mdxScExpand(x.text).text + '   ↵' }], box, { keepOn: ta, onPick: () => _mdxScPick() });
+  m.classList.add('mdx-slash', 'mdx-sc');
+  m.querySelector('[data-k]')?.classList.add('on');
+}
+// Put the offered shortcut in place of its word.
+function _mdxScPick() {
+  const s = _mdxScOpen;
+  _mdxScClose();
+  if (!s) return;
+  const x = (_mdxSc || [])[s.i];
+  if (!x) return;
+  const out = _mdxScExpand(x.text);
+  _mdxReplace(s.start, s.end, out.text, s.start + (out.caret >= 0 ? out.caret : out.text.length));
+  _mdxBeacon('shortcut', { trigger: x.trigger });
+}
+// From the + menu or /word: insert at the caret.
+function _mdxScInsert(i) {
+  const ta = document.getElementById('file-edit-ta');
+  const x = (_mdxSc || [])[i];
+  if (!ta || !x) return;
+  const out = _mdxScExpand(x.text), a = ta.selectionStart;
+  _mdxReplace(a, ta.selectionEnd, out.text, a + (out.caret >= 0 ? out.caret : out.text.length));
+  _mdxBeacon('shortcut', { trigger: x.trigger, via: 'menu' });
+}
+// From keydown; true when the offer took the key.
+function _mdxScKey(e) {
+  if (!_mdxScOpen) return false;
+  const ta = e.target;
+  const now = _mdxScAt(ta);
+  if (!now || now.start !== _mdxScOpen.start) { _mdxScClose(); return false; }
+  if ((e.key === 'Enter' || e.key === 'Tab') && !e.shiftKey && !e.metaKey && !e.ctrlKey && !e.altKey) { e.preventDefault(); _mdxScPick(); return true; }
+  if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); _mdxScSkip = _mdxScOpen.start; _mdxScClose(); return true; }
+  return false;
+}
+// Create, change and remove shortcuts.
+async function _mdxScEdit() {
+  const list = (await _mdxScLoad()).map(x => ({ trigger: x.trigger, text: x.text }));
+  const row = (x) => '<div class="mdx-sc-row"><input class="input mdx-sc-trig" aria-label="Type this" placeholder="today" value="' + esc(x.trigger || '') + '">'
+    + '<input class="input mdx-sc-text" aria-label="To put in" placeholder="[[{YYYY}-{M}-{D}]]" value="' + esc(x.text || '') + '">'
+    + '<button type="button" class="btn mdx-sc-del" aria-label="Remove shortcut">✕</button></div>';
+  const done = showConfirm('', 'Save shortcuts');
+  const msg = document.getElementById('modal-msg');
+  msg.classList.remove('modal-text');
+  document.querySelector('#modal-backdrop .modal-box')?.classList.add('modal-form');
+  msg.innerHTML = '<div class="mdx-sc-edit"><div class="mdx-sc-h">Shortcuts</div>'
+    + '<div class="mdx-sc-help">Type the word in a markdown file and press Enter to put in its text. '
+    + 'Dates: {YYYY} {M} {MM} {D} {DD} {MMM} {ddd}; time: {H}:{mm} or {h}:{mm} {A}; {cursor} is where the caret goes.</div>'
+    + '<div id="mdx-sc-rows">' + list.map(row).join('') + '</div>'
+    + '<button type="button" class="btn mdx-sc-add">Add shortcut</button></div>';
+  msg.querySelector('.mdx-sc-edit').addEventListener('click', e => {
+    const del = e.target.closest('.mdx-sc-del');
+    if (del) { del.closest('.mdx-sc-row').remove(); return; }
+    if (e.target.closest('.mdx-sc-add')) {
+      document.getElementById('mdx-sc-rows').insertAdjacentHTML('beforeend', row({}));
+      document.querySelector('#mdx-sc-rows .mdx-sc-row:last-child .mdx-sc-trig')?.focus();
+    }
+  });
+  if (!(await done)) return;
+  const next = [], seen = new Set();
+  for (const r of msg.querySelectorAll('.mdx-sc-row')) {
+    const trigger = r.querySelector('.mdx-sc-trig').value.trim(), text = r.querySelector('.mdx-sc-text').value;
+    if (!trigger && !text.trim()) continue;
+    if (!trigger || /\s/.test(trigger)) { showToast('A shortcut is one word with no spaces: "' + trigger + '"'); return; }
+    if (seen.has(trigger.toLowerCase())) { showToast('"' + trigger + '" is listed twice'); return; }
+    seen.add(trigger.toLowerCase());
+    next.push({ trigger, text });
+  }
+  try {
+    const r = await fetch(API + '/api/prefs', { method: 'POST', headers: { ..._authHeaders(), 'Content-Type': 'application/json' },
+      body: JSON.stringify({ key: _MDX_SC_PREF, value: JSON.stringify(next) }) });
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    _mdxSc = next;
+    showToast(next.length + ' shortcut' + (next.length === 1 ? '' : 's') + ' saved');
+  } catch (e) { showToast('Shortcuts not saved: ' + e.message); }
+}
+
 // Enter carries a list on; Enter on an empty item ends it. Tab and ⇧Tab indent.
 function _mdxKeydown(e) {
   const ta = e.target;
   if (ta.readOnly) return;
   if (_mdxSlashKey(e)) return;
+  if (_mdxScKey(e)) return;
   const mod = e.metaKey || e.ctrlKey;
+  if (mod && !e.altKey && e.key.toLowerCase() === 'z') { e.preventDefault(); _mdxHistStep(e.shiftKey ? 1 : -1); return; }
+  if (e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'y') { e.preventDefault(); _mdxHistStep(1); return; }
   if (mod && e.shiftKey && !e.altKey && e.key.toLowerCase() === 'x') { e.preventDefault(); _mdxTools.strike(); return; }
   if (mod && !e.altKey && !e.shiftKey) {
     const k = e.key.toLowerCase();
@@ -33793,6 +36663,34 @@ function _mdxKeydown(e) {
     _mdxReplace(a, a, next, a + next.length);
   }
 }
+
+// Tab in the file editor for files that are not markdown (owner, 2026-11-18:
+// "make sure the editor has the same kind of formatting stuff like tabbing to
+// indent"). Markdown gets _mdxKeydown; everything else got nothing, so Tab
+// left the editor. Tab inserts two spaces or indents the selected lines;
+// Shift+Tab outdents them. Undo keeps working (execCommand insertText).
+document.addEventListener('keydown', (e) => {
+  const ta = e.target;
+  if (!ta || ta.id !== 'file-edit-ta' || ta.readOnly || e.key !== 'Tab' || e.metaKey || e.ctrlKey || e.altKey) return;
+  if (typeof _mdxActive === 'function' && _mdxActive()) return;
+  e.preventDefault();
+  const v = ta.value, a = ta.selectionStart, b = ta.selectionEnd, ind = '  ';
+  const put = (from, to, text, ca, cb) => {
+    ta.setSelectionRange(from, to);
+    if (!document.execCommand || !document.execCommand('insertText', false, text)) { ta.setRangeText(text, from, to, 'end'); ta.dispatchEvent(new Event('input', { bubbles: true })); }
+    ta.setSelectionRange(ca, cb);
+  };
+  if (a === b && !e.shiftKey) { put(a, b, ind, a + ind.length, a + ind.length); return; }
+  // A caret (no selection) outdents its whole line: wherever it sits, even
+  // inside the leading spaces (land review F1).
+  const lineEnd = v.indexOf('\n', b) < 0 ? v.length : v.indexOf('\n', b);
+  const s = v.lastIndexOf('\n', a - 1) + 1, end = a === b ? lineEnd : (v[b - 1] === '\n' ? b - 1 : b);
+  const lines = v.slice(s, end).split('\n');
+  const out = lines.map(l => e.shiftKey ? l.replace(/^( {1,2}|\t)/, '') : ind + l).join('\n');
+  const first = e.shiftKey ? (lines[0].match(/^( {1,2}|\t)/) || [''])[0].length * -1 : ind.length;
+  if (a === b) put(s, end, out, Math.max(s, a + first), Math.max(s, a + first));
+  else put(s, end, out, Math.max(s, a + first), s + out.length);
+}, true);
 
 // ── Diff ──
 // Line by line: the saved file (or a past commit) against the source now.
@@ -33856,13 +36754,14 @@ async function _mdxRenderHistory() {
   const alt = document.getElementById('mdx-alt');
   if (!alt || !_fileData) return;
   const path = _fileData.path;
-  if (_mdx.histFor && _mdx.histFor.path === path) { _mdxDrawHistory(_mdx.histFor.data); return; }
+  // Read again after 15 s: a commit or a land since the last read must show.
+  if (_mdx.histFor && _mdx.histFor.path === path && Date.now() - (_mdx.histFor.at || 0) < 15000) { _mdxDrawHistory(_mdx.histFor.data); return; }
   alt.innerHTML = '<div class="mdx-empty">Reading history…</div>';
   try {
     const r = await fetch(API + '/api/file/history?path=' + encodeURIComponent(path), { headers: _authHeaders() });
     const d = await r.json();
     if (!r.ok || d.measured === false) throw new Error(d.why_unmeasured || d.error || ('HTTP ' + r.status));
-    _mdx.histFor = { path, data: d };
+    _mdx.histFor = { path, data: d, at: Date.now() };
     if (_mdx.tab === 'history' && _fileData && _fileData.path === path) _mdxDrawHistory(d);
   } catch (e) {
     alt.innerHTML = '<div class="ui-error">History could not be read: ' + esc(e.message || String(e)) + '</div>';
@@ -33951,6 +36850,8 @@ function _mdxSyncBar() {
   const seg = document.getElementById('mdx-mode');
   if (!seg) return;
   const view = _mdxCurrentView();
+  const sel = document.getElementById('mdx-mode-sel');
+  if (sel && sel.value !== view) sel.value = view;
   seg.querySelectorAll('[role="tab"][data-m]').forEach(b => { const on = b.dataset.m === view; b.classList.toggle('active', on); b.setAttribute('aria-selected', String(on)); });
   const sp = seg.querySelector('.mdx-split');
   if (sp) { const on = _mdx.mode === 'split'; sp.classList.toggle('active', on); sp.setAttribute('aria-pressed', String(on)); }
@@ -33981,10 +36882,17 @@ function _mdxBind() {
   if (_mdxBound) return;
   _mdxBound = true;
   const ta = document.getElementById('file-edit-ta');
-  ta.addEventListener('input', e => { if (_mdxActive()) { if (e.isTrusted) _mdx.tickSaving = false; _mdxChanged(); _mdxSlashInput(); } });
+  ta.addEventListener('input', e => { if (_mdxActive()) { if (e.isTrusted) _mdx.tickSaving = false; _mdxHistRecord(ta, e); _mdxChanged(); _mdxSlashInput(); _mdxScInput(); } });
+  // The Mac app's Edit menu and a context menu's Undo reach the page as these.
+  ta.addEventListener('beforeinput', e => {
+    if (!_mdxActive() || (e.inputType !== 'historyUndo' && e.inputType !== 'historyRedo')) return;
+    e.preventDefault();
+    _mdxHistStep(e.inputType === 'historyUndo' ? -1 : 1);
+  });
   ta.addEventListener('scroll', () => { if (_mdxActive()) _mdxSyncScroll(); });
   ['keyup', 'click', 'select'].forEach(ev => ta.addEventListener(ev, () => { if (_mdxActive()) { _mdxStatus(); _mdxLevelSync(); } }));
-  ta.addEventListener('blur', () => { if (_mdxSlash) _mdxSlashClose(); });
+  ta.addEventListener('blur', () => { if (_mdxSlash) _mdxSlashClose(); if (_mdxScOpen) _mdxScClose(); });
+  _mdxScLoad();
   _mdxToolbar();
   ta.addEventListener('keydown', e => { if (_mdxActive()) _mdxKeydown(e); });
   _atAttach(ta);   // @ offers the workers
@@ -35319,6 +38227,7 @@ async function _openXlsxPreview(path) {
   const subEl = document.getElementById('file-subpath');
   if (subEl) { const dir = path.slice(0, path.lastIndexOf('/')) || '/'; subEl.textContent = dir; subEl.title = path; }
   document.getElementById('file-overlay').dataset.path = path;
+  _fvAnnOpen(path);
   _fileHashSync(path);
   _fileFresh(null);
   const body = document.getElementById('file-body');
@@ -35491,6 +38400,7 @@ function _fileHashSync(path) {
 async function openFilePreview(path, options = {}) {
   if (options.readOnly && !/\.(md|json|txt|png|webm)$/i.test(path)) return;
   if (!/\.mdai$/i.test(path || '') || options.raw) _feRecordOpen(path);
+  if (!options.readOnly) _navVisit('file', path, String(path || '').split('/').pop());
   // .mdai files open in the dedicated MDAI viewer (Ethan, AMUX-3317): it shows
   // the node's metadata (model / date / cached), lets you scroll the run
   // versions, and RUNS THE CHAIN on open — none of which the generic file body
@@ -35534,6 +38444,7 @@ async function openFilePreview(path, options = {}) {
   // The path the open file is saved under (Mac app restore, tab URLs): the
   // title can read as the markdown heading or carry a "cached" suffix.
   document.getElementById('file-overlay').dataset.path = path;
+  _fvAnnOpen(path);
   _fileHashSync(path);
   _fileFresh(null);   // the last file's label is not this one's
   document.getElementById('file-body').className = 'file-overlay-body';
@@ -35747,6 +38658,15 @@ function _fileEditBeacon(verdict) {
         is_new: !!(_fileData && _fileData._isNew), measured: true, n_considered: 1, ver: (typeof APP_VER !== 'undefined' ? APP_VER : '?') }) }).catch(() => {});
   } catch (e) {}
 }
+// THE PERSON CLOSING THE FILE (✕, Escape, swipe). closeFilePreview is also
+// called on the way somewhere else (Show in folder, rename and move reopening
+// the file, a worker link, Back); only a dismissal runs what follows a close:
+// the link viewer's return and clearing the address a #path= link opened.
+let _fileDismissPath = null;
+function dismissFilePreview() {
+  _fileDismissPath = (_fileData && _fileData.path) || '';
+  closeFilePreview();
+}
 function closeFilePreview() {
   if (_fileEditDirty()) {
     if (_fileIsScratchpad(_fileData.path)) {
@@ -35754,13 +38674,13 @@ function closeFilePreview() {
       // stays open with the text, so nothing is lost.
       _fileEditBeacon('scratchpad_saved_on_close');
       _fileSave().then(() => {
-        if (_fileEditDirty()) { _fileEditBeacon('scratchpad_save_on_close_failed'); showToast('Note not saved yet: it stays open so your text is kept'); return; }
+        if (_fileEditDirty()) { _fileDismissPath = null; _fileEditBeacon('scratchpad_save_on_close_failed'); showToast('Note not saved yet: it stays open so your text is kept'); return; }
         closeFilePreview();
       });
       return;
     }
     showConfirm('This file has unsaved edits. Close without saving?', 'Discard changes', true).then(ok => {
-      if (!ok || !_fileData) return;
+      if (!ok || !_fileData) { _fileDismissPath = null; return; }
       _fileEditBeacon('discarded_after_confirm');
       _fileData.content = document.getElementById('file-edit-ta').value;
       closeFilePreview();
@@ -35769,7 +38689,7 @@ function closeFilePreview() {
   }
   if (_xlsxEd && _xlsxEd.dirty) {
     showConfirm('This spreadsheet has unsaved changes. Close without saving?', 'Discard changes', true)
-      .then(ok => { if (ok && _xlsxEd) { _xlsxEd.dirty = false; closeFilePreview(); } });
+      .then(ok => { if (ok && _xlsxEd) { _xlsxEd.dirty = false; closeFilePreview(); } else _fileDismissPath = null; });
     return;
   }
   _xlsxEditorTeardown();
@@ -35795,12 +38715,38 @@ function closeFilePreview() {
   if (searchTab) searchTab.style.display = 'none';
   document.getElementById('file-edit-wrap').style.display = 'none';
   document.getElementById('file-body').style.display = '';
+  const closingPath = (_fileData && _fileData.path) || null;
   _fileData = null;
   _fileViewMode = 'preview';
   // A load still in flight belongs to a viewer that is gone: without this its
   // cache read or reply passed the generation check and set _fileData on a
   // closed overlay (2026-11-06).
   _filePreviewGen++;
+  // A link viewer has nothing behind the file: closing it goes back to where
+  // the link was clicked.
+  const dismissed = _fileDismissPath !== null && _fileDismissPath === (closingPath || '');
+  _fileDismissPath = null;
+  const boot = _fileBootLinkPath;
+  if (boot && boot === closingPath) _fileBootLinkPath = null;   // closed by any means, the link is spent
+  if (!dismissed) return;
+  if (_linkViewer) { _linkViewerReturn(); return; }
+  if (boot && boot === closingPath) _fileBootLinkClose();
+}
+// THE FILE A PAGE WAS OPENED ON LEAVES NO ADDRESS WHEN CLOSED (owner,
+// 2026-11-23: "if I close the file, the path param ... remains in my browser
+// URL"). A #path= link opens the Files view on the file's folder and the file
+// over it; the close rewrote the address to #path=<folder>, so the link's path
+// stayed in the bar. Dismissing that file now clears the address and lands
+// where an empty address does. Only that file, only a dismissal, and only
+// while the address is still a #path=: a file opened later, an internal close
+// (Show in folder), or a page moved elsewhere keeps the usual close.
+let _fileBootLinkPath = null;
+function _fileBootLinkClose() {
+  if (location.hash && !location.hash.startsWith('#path=')) return;
+  try { history.replaceState(history.state, '', location.pathname + location.search); } catch (e) { console.warn('[amux] file_link_close: address not cleared', e); return; }
+  console.info('[amux] file_link_close', { verdict: 'address_cleared' });
+  amuxTrack('file_link_close', { verdict: 'address_cleared', measured: true, n_considered: 1 });
+  switchView('sessions');
 }
 
 async function _downloadFileBytes(url, filename) {
@@ -35831,7 +38777,7 @@ async function _fileDownload() {
     setTimeout(() => { dlBtn.textContent = '⬇ Download'; }, 2000);
   } catch(e) {
     dlBtn.textContent = '⬇ Download';
-    alert('Download failed: ' + e.message);
+    await showAlert('Download failed: ' + e.message);
   }
 }
 
@@ -36857,6 +39803,7 @@ async function loadFiles(path) {
   // Breadcrumb
   document.getElementById('files-breadcrumb').innerHTML = _feCrumbsHtml(path, 'loadFiles');
   _filesToolbarCheck();
+  if (_filesWorkerOnlyOn()) { _filesLoadWorkerOnly(path, current); return; }
   // CACHE FIRST (Ethan, 2026-10-04, offline on a phone: "this should load
   // offline cached locally"). The saved listing was only read after the
   // request FAILED, and a request to an unreachable server does not fail, it
@@ -36967,7 +39914,7 @@ function _feBuildRow(entry, parentPath, depth, q, opts) {
     : `<span class="fe-expand-spacer"></span>`;
   const indentStyle = depth ? ` style="padding-left:${depth * 16}px"` : '';
   row.innerHTML =
-    `<div class="fe-cell-name"${indentStyle}>${_feCheckHtml(entryPath)}${toggle}${icon}<span>${nameHtml}${slash}</span></div>` +
+    `<div class="fe-cell-name"${indentStyle}>${_feCheckHtml(entryPath)}${toggle}${icon}<span>${nameHtml}${slash}</span>${entry.workerTag ? '<span class="fe-worker-tag fe-worker-tag-' + esc(entry.workerTag) + '">' + esc(entry.workerTag) + '</span>' : ''}</div>` +
     `<div class="fe-cell-size">${sizeStr}</div>` +
     `<div class="fe-cell-date">${dateStr}</div>` +
     `<div class="fe-cell-date fe-cell-opened">${openedStr}</div>` +
@@ -37189,7 +40136,7 @@ async function _fselDownload() {
 async function _fselMove() {
   const items = _fselSelected();
   const here = items.length ? items[0].path.slice(0, items[0].path.lastIndexOf('/')) || '/' : '/';
-  const dest = (prompt('Move ' + items.length + ' item' + (items.length === 1 ? '' : 's') + ' to folder:', here) || '').trim();
+  const dest = ((await showPrompt('Move ' + items.length + ' item' + (items.length === 1 ? '' : 's') + ' to folder:', '', here, { trim: false })) || '').trim();
   if (!dest || dest === here) return;
   const res = await _fselEach(items, async it => {
     const r = await fetch(API + '/api/fs/rename', { method: 'POST', headers: _authHeaders({ 'Content-Type': 'application/json' }),
@@ -37203,7 +40150,7 @@ async function _fselMove() {
 async function _fselDelete() {
   const items = _fselSelected();
   const names = items.slice(0, 5).map(e => e.path.split('/').pop() + (e.type === 'dir' ? '/' : '')).join('\n');
-  if (!confirm('Delete ' + items.length + ' item' + (items.length === 1 ? '' : 's') + '? This cannot be undone.\n\n' + names + (items.length > 5 ? '\n\u2026and ' + (items.length - 5) + ' more' : ''))) return;
+  if (!(await showConfirm('Delete ' + items.length + ' item' + (items.length === 1 ? '' : 's') + '? This cannot be undone.\n\n' + names + (items.length > 5 ? '\n\u2026and ' + (items.length - 5) + ' more' : ''), 'Delete', true))) return;
   const res = await _fselEach(items, async it => {
     const r = await fetch(API + '/api/fs/delete', { method: 'DELETE', headers: _authHeaders({ 'Content-Type': 'application/json' }), body: JSON.stringify({ path: it.path }) });
     const d = await r.json().catch(() => ({}));
@@ -37316,13 +40263,13 @@ function _renderFilesEntries(body, path, data, cacheTs) {
 
   // Status bar
   const statusEl = document.getElementById('fe-status');
-  if (statusEl) statusEl.textContent = _feStatusText(entries, q);
+  if (statusEl) statusEl.textContent = _feStatusText(entries, q) + (data.statusNote || '');
 
   // ".. up" row
   if (!q && data.parent && data.parent !== data.path) body.appendChild(_feParentRow(() => loadFiles(data.parent)));
 
   if (!entries.length) {
-    body.appendChild(_feEmptyRow(q ? `No results for "${q}"` : 'Empty folder'));
+    body.appendChild(_feEmptyRow(q ? `No results for "${q}"` : (data.emptyText || 'Empty folder')));
     return;
   }
 
@@ -38136,7 +41083,7 @@ let _mdaiRunCycle = null; // cycle chain array from a cycle error, or null
 let _mdaiLastRun = null;  // last successful RunResult (for the upstream-node chain note)
 
 // Resolve an mdai path to the absolute filesystem path the Files API expects. The
-// /api/files/mdai list returns root-relative paths (relative to AMUX_FILES_ROOT,
+// /api/mdai list returns root-relative paths (relative to AMUX_FILES_ROOT,
 // i.e. $HOME); the Files browser hands us absolute paths. Both are accepted by the
 // mdai run/history/connect endpoints, but /api/file needs the absolute form.
 function _mdaiAbs(p) {
@@ -38891,7 +41838,16 @@ function _connConnect(id) {
   if (!c) return;
   const keysSet = (c.env_keys || []).every(k => k.set);
   if (c.auth === 'oauth2' && keysSet) { _connAddAccount(id); return; }
+  // x, linkedin, instagram: key-based, and also connectable by browser grant
+  // once the app's client id and secret are set (api/social_oauth.rs).
+  if (c.oauth && c.oauth.browser_grant && (c.oauth.client_env || []).every(k => k.set)) { _connSocialGrant(id); return; }
   _connOpen(id, 'config');
+}
+
+async function _connSocialGrant(id) {
+  const account = await showPrompt('Account to connect, for example amux. Leave blank to set the default token.', 'amux');
+  if (account === null) return;
+  _connReconnect(id, account);
 }
 
 async function _connAddAccount(id) {
@@ -38996,14 +41952,15 @@ function _connDrawerRender() {
     if (_connIsGoogle(c) && s.rows.length) h += '<div class="cx-dim cx-small" style="margin-top:var(--space-2)">One Google approval per account covers Gmail, Calendar, Drive and Docs, and every worker mints its token from it.</div>';
   } else if (_connOpenTab === 'config') {
     h += '<div class="conn-card cx-cfg" data-id="' + esc(c.id) + '"><div class="conn-creds">';
-    for (const k of (c.env_keys || [])) {
+    const grantKeys = (c.oauth && c.oauth.browser_grant) ? (c.oauth.client_env || []) : [];
+    for (const k of (c.env_keys || []).concat(grantKeys)) {
       h += '<label class="conn-field"><span class="conn-klabel">' + esc(k.name) + (k.set ? ' <em>(set: ' + esc(k.masked || '••••') + ')</em>' : '') + '</span>'
         + '<input type="password" class="conn-input" data-env="' + esc(k.name) + '" placeholder="' + (k.set ? 'replace…' : 'paste value…') + '" autocomplete="off"></label>';
     }
     const saveId = c.group ? c.services[0].id : c.id;   // the group shares one client, stored once
     h += '<button class="btn primary" onclick="_connectorSave(\'' + escJs(saveId) + '\', this)">Save keys</button></div>';
     h += '<div class="cx-dim cx-small">Written to <code>~/.amux/server.env</code> and never shown again' + (c.cred_source ? '. Current source: ' + esc(c.cred_source) : '') + '.</div></div>';
-    if (c.auth === 'oauth2' && c.oauth) {
+    if (c.oauth && (c.auth === 'oauth2' || c.oauth.browser_grant)) {
       h += '<div class="cx-sec">Redirect URI</div><div class="cx-code"><code>' + esc(c.oauth.redirect_uri) + '</code>'
         + '<button class="btn cx-mini" onclick="_copyTextWithToast(\'' + escJs(c.oauth.redirect_uri) + '\',\'Redirect URI copied\')">Copy</button></div>';
       // Where the ID and secret come from: a cloud owner had nothing on this tab saying so (2026-10-28).
@@ -39051,7 +42008,7 @@ async function _connReconnect(family, account) {
       // The server live-probed Google and the grant WILL dead-end at the
       // mismatch wall (AMUX-3427) — surface the one console fix instead of
       // opening a tab that cannot succeed.
-      alert('Google rejects this app\'s redirect URI, so the grant cannot succeed yet.\n\nOne-time fix: ' + (d.fix_if_unregistered || 'register ' + d.redirect_uri + ' on the OAuth client'));
+      await showAlert('Google rejects this app\'s redirect URI, so the grant cannot succeed yet.\n\nOne-time fix: ' + (d.fix_if_unregistered || 'register ' + d.redirect_uri + ' on the OAuth client'));
       return;
     }
     if (d && d.authorize_url) {
@@ -39113,7 +42070,7 @@ async function _gmailReconnect(email) {
   if (email) _connReconnect('google', email);
 }
 async function _gmailAddAccount() {
-  const email = (prompt('Google account to connect:') || '').trim();
+  const email = ((await showPrompt('Google account to connect:', '', '', { trim: false })) || '').trim();
   // The full Google grant (mail + calendar + drive + docs). The gmail-only
   // grant left calendar unauthorized on every account added this way.
   if (email) _connReconnect('google', email);
@@ -39288,7 +42245,7 @@ async function _connectorTest(id, btn) {
 // keeps every run, including failures, with tokens and cost when the provider
 // reported them (mdai_runs). GET /graph says what a node reads and which nodes
 // read it.
-let _mdaiListData = null;      // last GET /api/files/mdai payload
+let _mdaiListData = null;      // last GET /api/mdai payload
 let _mdaiTab = 'preview';      // details tab: edit | preview | sources | runs | settings
 let _mdaiGraph = null;         // GET /graph for the open node
 let _mdaiShown = null;         // the run whose output Preview shows {id, ts, output, model, cached, status, error}
@@ -39314,7 +42271,7 @@ function _mdaiRunNo(run) {
 }
 
 // ---- Shared helpers -----------------------------------------------------------
-// The server owns the .mdai format (GET/PUT /api/files/mdai/doc): it parses with
+// The server owns the .mdai format (GET/PUT /api/mdai/doc): it parses with
 // the engine's own parser and writes one canonical layout, keeping keys this
 // page does not know. So every field below is a form control, and nothing here
 // parses YAML.
@@ -39477,7 +42434,7 @@ async function _mdaiTabLoad() {
   _mdaiShowPage('list');
   if (!_mdaiListData) body.innerHTML = '<div class="mdai-empty">Loading…</div>';
   try {
-    const r = await fetch(API + '/api/files/mdai', { signal: AbortSignal.timeout(15000) });
+    const r = await fetch(API + '/api/mdai', { signal: AbortSignal.timeout(15000) });
     const d = await r.json();
     if (!r.ok || d.error) { body.innerHTML = '<div class="mdai-empty">' + esc(d.error || ('HTTP ' + r.status)) + '</div>'; return; }
     _mdaiListData = d;
@@ -39598,7 +42555,7 @@ function _mdaiCreatePage(opts) {
   _mdaiSrcInit('new', opts.sources || []);
   _mdaiSrcRender('new');
   setTimeout(() => f('mdai-new-name').focus(), 30);
-  if (!_mdaiListData) fetch(API + '/api/files/mdai').then(r => r.json()).then(d => { _mdaiListData = d; _mdaiSrcSync('new'); _mdaiSrcRender('new'); }).catch(() => {});
+  if (!_mdaiListData) fetch(API + '/api/mdai').then(r => r.json()).then(d => { _mdaiListData = d; _mdaiSrcSync('new'); _mdaiSrcRender('new'); }).catch(() => {});
 }
 function _mdaiNewBodyMode(mode) {
   const ta = document.getElementById('mdai-new-body'), pv = document.getElementById('mdai-new-preview');
@@ -39632,7 +42589,7 @@ async function _mdaiCreateSubmit(run) {
   const path = (folder ? folder + '/' : '') + name;
   btns.forEach(b => b.disabled = true);
   try {
-    const { r, d } = await _mdaiJson('/api/files/mdai/doc', 'PUT', { path, doc, create: true });
+    const { r, d } = await _mdaiJson('/api/mdai/doc', 'PUT', { path, doc, create: true });
     if (_isLocallyQueued(r)) { errEl.textContent = 'The server could not be reached, so the node was not created.'; return; }
     if (!r.ok || d.error) { errEl.textContent = (d && d.error) || ('Could not create the node (HTTP ' + r.status + ').'); return; }
     showToast('Created ' + name);
@@ -39653,13 +42610,13 @@ async function _mdaiNewFile(dirOrOpts) {
   else if (dirOrOpts) { dir = dirOrOpts.dir || null; silent = !!dirOrOpts.silent; noOpen = !!dirOrOpts.noOpen; }
   if (!noOpen) { _mdaiCreatePage({ dir: dir || ((activeView === 'files' && _filesPath && !_exploreSession) ? _filesPath : null) }); return null; }
   if (!dir) dir = _mdaiRoot();
-  const raw = prompt('New .mdai node name (e.g. weekly-brief.mdai):', 'node.mdai');
+  const raw = (await showPrompt('New .mdai node name (e.g. weekly-brief.mdai):', '', 'node.mdai', { trim: false }));
   if (!raw || !raw.trim()) return null;
   let fname = raw.trim();
   if (!/\.mdai$/i.test(fname)) fname += '.mdai';
   if (/[\/\0]/.test(fname)) { showToast('Invalid file name'); return null; }
   const base = fname.replace(/\.mdai$/i, '');
-  const { r, d } = await _mdaiJson('/api/files/mdai/doc', 'PUT', { path: dir.replace(/\/+$/, '') + '/' + fname, create: true,
+  const { r, d } = await _mdaiJson('/api/mdai/doc', 'PUT', { path: dir.replace(/\/+$/, '') + '/' + fname, create: true,
     doc: { sources: [], refresh: 'manual', body: '# ' + base + '\n\nDescribe what this node should synthesize from its connected sources.\n' } }).catch(() => ({ r: null, d: {} }));
   if (!r || !r.ok || d.error) { showToast((d && d.error) || 'Could not create node'); return null; }
   if (!silent) showToast('Created ' + fname);
@@ -39687,7 +42644,7 @@ async function openMdaiNode(path, opts) {
   const node = _mdaiCur;
   await _mdaiLoadDoc();
   if (_mdaiCur !== node) return;
-  if (!_mdaiListData) fetch(API + '/api/files/mdai').then(r => r.json()).then(d => { _mdaiListData = d; }).catch(() => {});
+  if (!_mdaiListData) fetch(API + '/api/mdai').then(r => r.json()).then(d => { _mdaiListData = d; }).catch(() => {});
   await Promise.all([_mdaiLoadHistory(), _mdaiLoadGraph(), _mdaiLoadActive(), _mdaiLoadChat()]);
   if (_mdaiCur !== node) return;
   if (_mdaiHist.length && !_mdaiShown) await _mdaiShowRun(_mdaiHist.find(h => h.status === 'ok') || _mdaiHist[0], true);
@@ -39702,7 +42659,7 @@ async function openMdaiNode(path, opts) {
 async function _mdaiLoadDoc() {
   const node = _mdaiCur;
   try {
-    const r = await fetch(API + '/api/files/mdai/doc?path=' + encodeURIComponent(node.abs));
+    const r = await fetch(API + '/api/mdai/doc?path=' + encodeURIComponent(node.abs));
     const d = await r.json().catch(() => ({}));
     if (_mdaiCur !== node) return;
     if (!r.ok || d.error) { _mdaiRunError = d.error || ('Could not read the node (HTTP ' + r.status + ')'); return; }
@@ -39723,8 +42680,8 @@ function _mdaiApplyDoc(d) {
   if (!c.doc && _mdaiEditMode !== 'raw') _mdaiEditMode = 'raw';
 }
 function _mdaiApplyContent(text) { if (_mdaiCur) _mdaiCur.content = text; }
-function closeMdaiNode() {
-  if (_mdaiDirty() && !confirm('Discard unsaved changes to this node?')) return;
+async function closeMdaiNode() {
+  if (_mdaiDirty() && !(await showConfirm('Discard unsaved changes to this node?', 'Discard', true))) return;
   _mdaiStopPoll();
   document.getElementById('mdai-overlay').classList.remove('active');
   _mdaiCur = null; _mdaiHist = []; _mdaiLastRun = null; _mdaiShown = null; _mdaiDraft = null; _mdaiBodyDraft = null; _mdaiActive = null;
@@ -39743,7 +42700,7 @@ function closeMdaiNode() {
 async function _mdaiLoadHistory() {
   if (!_mdaiCur) return;
   try {
-    const r = await fetch(API + '/api/files/mdai/history?lite=1&limit=100&path=' + encodeURIComponent(_mdaiCur.abs));
+    const r = await fetch(API + '/api/mdai/history?lite=1&limit=100&path=' + encodeURIComponent(_mdaiCur.abs));
     const d = await r.json();
     _mdaiHist = (d && d.runs) || [];
     _mdaiCur.runsTotal = (d && d.total) || _mdaiHist.length;
@@ -39753,7 +42710,7 @@ async function _mdaiLoadHistory() {
 async function _mdaiLoadGraph() {
   if (!_mdaiCur) return;
   try {
-    const r = await fetch(API + '/api/files/mdai/graph?path=' + encodeURIComponent(_mdaiCur.abs));
+    const r = await fetch(API + '/api/mdai/graph?path=' + encodeURIComponent(_mdaiCur.abs));
     const d = await r.json();
     _mdaiGraph = r.ok && !d.error ? d : { error: d.error || ('HTTP ' + r.status) };
   } catch (e) { _mdaiGraph = { error: 'unreachable' }; }
@@ -39761,7 +42718,7 @@ async function _mdaiLoadGraph() {
 async function _mdaiLoadActive() {
   if (!_mdaiCur) return;
   try {
-    const r = await fetch(API + '/api/files/mdai/active?path=' + encodeURIComponent(_mdaiCur.abs));
+    const r = await fetch(API + '/api/mdai/active?path=' + encodeURIComponent(_mdaiCur.abs));
     _mdaiActive = r.ok ? await r.json() : null;
   } catch (e) { _mdaiActive = null; }
   _mdaiRunning = !!(_mdaiActive && _mdaiActive.running);
@@ -39771,7 +42728,7 @@ async function _mdaiShowRun(run, quiet) {
   if (!_mdaiCur || !run) return;
   if (run.output == null) {
     try {
-      const r = await fetch(API + '/api/files/mdai/history?limit=1&id=' + run.id + '&path=' + encodeURIComponent(_mdaiCur.abs));
+      const r = await fetch(API + '/api/mdai/history?limit=1&id=' + run.id + '&path=' + encodeURIComponent(_mdaiCur.abs));
       const d = await r.json();
       const full = (d.runs || [])[0];
       if (full) run.output = full.output;
@@ -39799,7 +42756,7 @@ async function _mdaiRun(opts) {
   _mdaiRunError = null; _mdaiRunCycle = null;
   _mdaiRender();
   try {
-    const r = await fetch(API + '/api/files/mdai/run', {
+    const r = await fetch(API + '/api/mdai/run', {
       method: 'POST', headers: _authHeaders({ 'Content-Type': 'application/json' }),
       body: JSON.stringify({ path: node.abs, wait: false }) });
     const d = await r.json().catch(() => ({}));
@@ -39856,7 +42813,7 @@ async function _mdaiPoll(node) {
 let _mdaiCancelPending = false;
 async function _mdaiCancel() {
   if (!_mdaiCur || !_mdaiRunning) return;
-  if (!confirm('Stop this run? The model call in progress is stopped and the run is recorded as cancelled.')) return;
+  if (!(await showConfirm('Stop this run? The model call in progress is stopped and the run is recorded as cancelled.', 'Stop run', true))) return;
   // Stop shows the moment Run is clicked, before the server has the run. A
   // cancel sent then found "nothing is running" and the run went ahead, so
   // it waits for the start to land and is sent from there.
@@ -39868,7 +42825,7 @@ async function _mdaiCancel() {
   await _mdaiCancelSend();
 }
 async function _mdaiCancelSend() {
-  const { r, d } = await _mdaiJson('/api/files/mdai/cancel', 'POST', { path: _mdaiCur.abs }).catch(() => ({ r: null, d: {} }));
+  const { r, d } = await _mdaiJson('/api/mdai/cancel', 'POST', { path: _mdaiCur.abs }).catch(() => ({ r: null, d: {} }));
   if (!r || !r.ok) { showToast((d && d.error) || 'Could not stop the run'); return; }
   showToast('Stopping…');
   if (_mdaiActive) _mdaiActive.cancel_requested = true;
@@ -39921,7 +42878,7 @@ async function _mdaiPutDoc(req) {
   // save's own render would then put the saved value back over it.
   const fields0 = _mdaiFieldValues();
   try {
-    const { r, d } = await _mdaiJson('/api/files/mdai/doc', 'PUT', req);
+    const { r, d } = await _mdaiJson('/api/mdai/doc', 'PUT', req);
     if (_isLocallyQueued(r)) { showToast('Offline: not saved'); return false; }
     if (!r.ok || d.error) {
       _mdaiFormErr = { field: d.field || 'doc', msg: d.error || ('HTTP ' + r.status) };
@@ -40070,9 +43027,9 @@ async function _mdaiDelete() {
   if (!_mdaiCur) return;
   const name = _mdaiCur.abs.split('/').pop();
   const users = (_mdaiGraph && _mdaiGraph.used_by) || [];
-  if (!confirm('Delete ' + name + '?' + (_mdaiRunning ? ' Its run in progress is stopped first.' : '') + (users.length ? ' ' + users.length + ' node(s) read it and will fail until you reconnect them.' : '') + ' Its run history stays in the database.')) return;
+  if (!(await showConfirm('Delete ' + name + '?' + (_mdaiRunning ? ' Its run in progress is stopped first.' : '') + (users.length ? ' ' + users.length + ' node(s) read it and will fail until you reconnect them.' : '') + ' Its run history stays in the database.', 'Delete', true))) return;
   try {
-    if (_mdaiRunning) await _mdaiJson('/api/files/mdai/cancel', 'POST', { path: _mdaiCur.abs }).catch(() => null);
+    if (_mdaiRunning) await _mdaiJson('/api/mdai/cancel', 'POST', { path: _mdaiCur.abs }).catch(() => null);
     const r = await fetch(API + '/api/fs/delete', { method: 'DELETE', headers: _authHeaders({ 'Content-Type': 'application/json' }), body: JSON.stringify({ path: _mdaiCur.abs }) });
     const d = await r.json().catch(() => ({}));
     if (!r.ok) { showToast('Delete failed: ' + (d.error || r.status)); return; }
@@ -40275,7 +43232,7 @@ function _mdaiPreviewHtml() {
   return h;
 }
 // ---- Chat: change the node by telling it what you want ---------------------------
-// POST /api/files/mdai/chat hands the model this file, the latest output and the
+// POST /api/mdai/chat hands the model this file, the latest output and the
 // message; the server validates and writes the revised node and answers with the
 // file before and after. The page shows the exchange with the changed lines, then
 // starts a run through the ordinary run flow so the output catches up.
@@ -40291,7 +43248,7 @@ async function _mdaiLoadChat() {
   if (!node) return;
   _mdaiChatLoadErr = null;
   try {
-    const r = await fetch(API + '/api/files/mdai/chat?path=' + encodeURIComponent(node.abs));
+    const r = await fetch(API + '/api/mdai/chat?path=' + encodeURIComponent(node.abs));
     const d = await r.json().catch(() => ({}));
     if (_mdaiCur !== node) return;
     if (!r.ok || d.error) { _mdaiChat = []; _mdaiChatLoadErr = d.error || ('HTTP ' + r.status); return; }
@@ -40329,7 +43286,7 @@ async function _mdaiChatSend(text) {
   _mdaiRender();
   let ok = false, changed = false;
   try {
-    const { r, d } = await _mdaiJson('/api/files/mdai/chat', 'POST', { path: node.abs, message: msg, base_mtime_ms: node.mtime });
+    const { r, d } = await _mdaiJson('/api/mdai/chat', 'POST', { path: node.abs, message: msg, base_mtime_ms: node.mtime });
     if (_mdaiCur !== node) return;
     if (_isLocallyQueued(r)) {
       _mdaiChatErr = 'The server could not be reached, so the message was not sent. Nothing changed.';
@@ -40358,7 +43315,7 @@ async function _mdaiChatSend(text) {
 async function _mdaiChatUndo(i) {
   const t = _mdaiChat[i];
   if (!_mdaiCur || !t || !t.changed || t.truncated || t.undone) return;
-  if (!confirm('Put the node back to how it was before this change?')) return;
+  if (!(await showConfirm('Put the node back to how it was before this change?'))) return;
   const ok = await _mdaiSerial(() => _mdaiPutDoc({ path: _mdaiCur.abs, raw: t.before, base_mtime_ms: _mdaiCur.mtime }));
   if (!ok) return;
   t.undone = true;
@@ -40727,8 +43684,9 @@ function _mdaiDownload(text) {
 function _mdaiOpenRaw() {
   if (!_mdaiCur) return;
   const abs = _mdaiCur.abs;
-  closeMdaiNode();
-  return openFilePreview(abs, {raw:true}).then(() => {
+  // closeMdaiNode asks first when the node has unsaved edits; open the raw
+  // view after that answer, as the native confirm() it replaced did.
+  return Promise.resolve(closeMdaiNode()).then(() => openFilePreview(abs, {raw:true})).then(() => {
     fetch('/api/client-debug', {method:'POST',headers:{'Content-Type':'application/json'},
       body:JSON.stringify({kind:'mdai-raw-view',verdict:_fileData?.content != null && _fileViewMode === 'raw' ? 'opened' : 'unavailable',measured:true,n:1,ver:APP_VER})}).catch(() => {});
   });
@@ -40757,7 +43715,7 @@ async function _mdaiConnectPicker(sourceAbs) {
     if (t) _mdaiDoConnect(sourceAbs, t);
   };
   try {
-    const r = await fetch(API + '/api/files/mdai');
+    const r = await fetch(API + '/api/mdai');
     const d = await r.json();
     const files = (d && d.files) || [];
     const listEl = document.getElementById('mdai-picker-list');
@@ -40784,7 +43742,7 @@ async function _mdaiDoConnect(sourceAbs, targetRel) {
   const targetDir = targetAbs.slice(0, targetAbs.lastIndexOf('/')) || '/';
   const sourceForEdge = _mdaiRelPath(sourceAbs, targetDir);   // portable, resolved from the node's dir
   try {
-    const r = await fetch(API + '/api/files/mdai/connect', {
+    const r = await fetch(API + '/api/mdai/connect', {
       method: 'POST', headers: _authHeaders({ 'Content-Type': 'application/json' }),
       body: JSON.stringify({ source: sourceForEdge, target: targetRel })
     });
@@ -40920,11 +43878,76 @@ async function cacheFilesDir(rootPath, maxDepth = 2) {
 function openExplore(startPath, session) {
   const path = startPath || '/';
   _filesPath = path;
+  // Each worker's Files opens as the plain folder; "Only this worker" is a
+  // choice for this visit, never carried to the next.
+  if ((session || null) !== _exploreSession) _filesWorkerOnly = false;
   _exploreSession = session || null;
   closePeek();
   switchView('files');
   _updateFilesSessionBtn();
   _filesLoadBookmarks();   // load THIS session's shortcuts (or global if none)
+}
+// "Only this worker's files": the worker's Files tab, filtered to the files
+// the worker created or edited (Ethan, 2026-11-27). The list comes from
+// /api/sessions/<w>/files-written and renders through the same table, so
+// sorting, search, selection and opening work as in any folder. The current
+// folder scopes it: every file the worker wrote below this folder, with its
+// path relative to the folder. The Opened column shows when the worker last
+// wrote the file instead.
+// Off by default and not remembered (Ethan, 11-30: "Why can't I see all of the
+// files from my desktop? It only needs to be a basic file viewer"): a saved
+// "on" made every later visit to a worker's Files show only what it wrote.
+let _filesWorkerOnly = false;
+try { localStorage.removeItem('amux_files_worker_only'); } catch (e) { console.warn('[files] could not clear the old worker-only setting', e); }
+let _filesWorkerCache = null;   // {session, at, data}
+function _filesWorkerOnlyOn() { return !!(_filesWorkerOnly && _exploreSession); }
+function _filesToggleWorkerOnly() {
+  _filesWorkerOnly = !_filesWorkerOnly;
+  _filesWorkerCache = null;
+  _updateFilesSessionBtn();
+  loadFiles(_filesPath);
+}
+async function _filesLoadWorkerOnly(path, current, attempt) {
+  const body = document.getElementById('files-body');
+  const w = _exploreSession;
+  let data = _filesWorkerCache && _filesWorkerCache.session === w && Date.now() - _filesWorkerCache.at < 15000 ? _filesWorkerCache.data : null;
+  if (!data) {
+    try {
+      const r = await fetch(API + '/api/sessions/' + encodeURIComponent(w) + '/files-written', {signal: AbortSignal.timeout(20000)});
+      data = await r.json();
+    } catch (e) { data = {measured: false, why_unmeasured: 'Could not reach the server'}; }
+    if (!current() || _exploreSession !== w) return;
+    if (data.measured) _filesWorkerCache = {session: w, at: Date.now(), data};
+  }
+  if (!data.measured) {
+    body.innerHTML = '';
+    body.appendChild(_feEmptyRow('Could not list the files ' + w + ' wrote: ' + (data.why_unmeasured || data.error || 'unknown error')));
+    return;
+  }
+  const root = String(path || '/').replace(/\/+$/, '');
+  const under = (data.files || []).filter(f => !root || f.path.startsWith(root + '/'));
+  const entries = under.map(f => ({
+    name: f.path.slice(root.length + 1), type: 'file', size: f.size || 0,
+    modified: f.modified || 0, opened: f.last_ts,
+    workerTag: !f.exists ? 'deleted' : (f.created ? 'created' : 'edited'),
+  }));
+  const elsewhere = (data.files || []).length - under.length;
+  const t = data.transcripts || {};
+  let note = ' written by ' + w;
+  if (elsewhere > 0) note += ' · ' + elsewhere + ' more outside this folder';
+  if (!data.complete) note += ' · still reading its history (' + (t.indexed || 0) + ' of ' + (t.known || 0) + ' conversations)';
+  _renderFilesEntries(body, path, {path, parent: null, entries,
+    emptyText: elsewhere > 0 ? (w + ' wrote no files in this folder. ' + elsewhere + ' are elsewhere: go up to see them.') : (w + ' has not created or edited any files yet.'),
+    statusNote: note}, false);
+  try { amuxTrack('files_worker_only_render', {measured: true, n_considered: (data.files || []).length, shown: entries.length, complete: !!data.complete}); } catch (e) { console.warn('[files] worker-only render beacon failed', e); }
+  // A long history indexes across requests; keep reading until it is whole.
+  if (!data.complete && (attempt || 0) < 30) {
+    setTimeout(() => {
+      if (!current() || !_filesWorkerOnlyOn() || _exploreSession !== w) return;
+      _filesWorkerCache = null;
+      _filesLoadWorkerOnly(path, current, (attempt || 0) + 1);
+    }, 1000);
+  }
 }
 function _updateFilesSessionBtn() {
   const btn = document.getElementById('files-set-session-btn');
@@ -40940,6 +43963,18 @@ function _updateFilesSessionBtn() {
   if (backBtn) backBtn.style.display = show ? 'inline-flex' : 'none';
   if (backLbl && _exploreSession) backLbl.textContent = _exploreSession;
   if (olbl && _exploreSession) olbl.textContent = 'Set dir for ' + _exploreSession;
+  const only = document.getElementById('files-worker-only-btn');
+  if (only) {
+    only.style.display = show ? 'inline-flex' : 'none';
+    only.classList.toggle('active', _filesWorkerOnlyOn());
+    only.setAttribute('aria-pressed', _filesWorkerOnlyOn() ? 'true' : 'false');
+    only.title = _exploreSession ? 'Show only the files ' + _exploreSession + ' created or edited' : '';
+  }
+  const opened = document.getElementById('fe-hdr-opened');
+  if (opened) {
+    opened.childNodes.forEach(n => { if (n.nodeType === 3) n.textContent = _filesWorkerOnlyOn() ? 'Worker wrote' : 'Opened'; });
+    opened.title = _filesWorkerOnlyOn() ? 'When ' + _exploreSession + ' last wrote this file' : 'Last opened in amux';
+  }
 }
 async function setFilesSessionDir() {
   if (!_exploreSession) return;
@@ -40952,10 +43987,10 @@ async function setFilesSessionDir() {
     const lbl = document.getElementById('files-set-session-label');
     const olbl = document.getElementById('files-session-oitem-label');
     const sess = _exploreSession;
-    const confirm = () => setTimeout(() => { if (lbl) lbl.textContent = 'Set dir for ' + sess; if (olbl) olbl.textContent = 'Set dir for ' + sess; }, 2000);
+    const restoreLabel = () => setTimeout(() => { if (lbl) lbl.textContent = 'Set dir for ' + sess; if (olbl) olbl.textContent = 'Set dir for ' + sess; }, 2000);
     if (lbl) lbl.textContent = '✓ Set!';
     if (olbl) olbl.textContent = '✓ Set!';
-    confirm();
+    restoreLabel();
     await fetchSessions();
   } catch(e) { console.error('setFilesSessionDir:', e); }
 }
@@ -40994,7 +44029,7 @@ function _fmtSize(bytes) {
 }
 async function _fsRename(path, refresh) {
   const oldName = path.split('/').pop();
-  const entered = prompt('Rename "' + oldName + '" to:', oldName);
+  const entered = (await showPrompt('Rename "' + oldName + '" to:', '', oldName, { trim: false }));
   if (!entered || !entered.trim() || entered.trim() === oldName) return;
   const newName = entered.trim();
   if (/[\/\0]/.test(newName) || newName === '.' || newName === '..') { showToast('Invalid name'); return; }
@@ -41032,7 +44067,7 @@ function _showExploreMenu(path, btn, type) {
   delItem.onclick = async () => {
     popup.remove();
     const name = path.split('/').pop();
-    if (!confirm('Delete "' + name + '"? This cannot be undone.')) return;
+    if (!(await showConfirm('Delete "' + name + '"? This cannot be undone.', 'Delete', true))) return;
     try {
       const r = await fetch(API + '/api/fs/delete', { method: 'DELETE', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ path }) });
       const d = await r.json();
@@ -41090,7 +44125,7 @@ function _showFilesMenu(path, btn, type) {
   popup.appendChild(linkItem);
   _filesPinItems(popup, path, type);
   // Connect to a .mdai node: make THIS file/folder a source of a chosen computed
-  // node. Picks from the GLOBAL list of .mdai files (GET /api/files/mdai) and POSTs
+  // node. Picks from the GLOBAL list of .mdai files (GET /api/mdai) and POSTs
   // /connect; the target gets a default edge prompt, editable in the node view after.
   const connItem = document.createElement('button');
   connItem.className = 'explore-menu-item';
@@ -41134,7 +44169,7 @@ function _showFilesMenu(path, btn, type) {
   delItem.onclick = async () => {
     popup.remove();
     const name = path.split('/').pop();
-    if (!confirm('Delete "' + name + '"? This cannot be undone.')) return;
+    if (!(await showConfirm('Delete "' + name + '"? This cannot be undone.', 'Delete', true))) return;
     try {
       const r = await fetch(API + '/api/fs/delete', { method: 'DELETE', headers: {'Content-Type':'application/json'}, body: JSON.stringify({ path }) });
       const d = await r.json();
@@ -41253,6 +44288,9 @@ document.addEventListener('click', e => {
   // A worker tagged in markdown has its own handler (_bindMdFileLinks): it
   // closes the file it sits in first, so the worker is not opened beneath it.
   if (a.classList.contains('md-worker-link')) return;
+  // A path in worker output opens through its own handler (_openLinkedPath),
+  // which asks the server where a relative path really is.
+  if (a.matches('a.file-link[data-path], a.md-link[data-path]')) return;
   if (_ownLinkHash(a.getAttribute('href'))) {
     e.preventDefault(); e.stopPropagation();
     _openOwnLink(a.href, 'anchor');
@@ -41564,7 +44602,7 @@ function _exploreSearchFilter(q) {
     const dyEnd = Math.abs(e.changedTouches[0].clientY - sy);
     if (dx > _SWIPE_CLOSE && dx > dyEnd * _SWIPE_RATIO) {
       el.style.transform = 'translateX(100%)';
-      setTimeout(() => { closeFilePreview(); el.style.transform = ''; el.style.transition = ''; }, 260);
+      setTimeout(() => { dismissFilePreview(); el.style.transform = ''; el.style.transition = ''; }, 260);
     } else {
       el.style.transform = '';
       setTimeout(() => { el.style.transition = ''; }, 260);
@@ -43124,7 +46162,7 @@ document.addEventListener('keydown', (e) => {
       // cancels a cell edit or closes a panel, and never closes the workbook
       // (closing on Escape threw away a half-typed cell, 2026-10-26). The ✕ closes.
       if (_xlsxEd) return;
-      closeFilePreview();
+      dismissFilePreview();
     }
     return;
   }
@@ -43185,6 +46223,155 @@ document.addEventListener('keydown', (e) => {
     }
   }
 });
+
+// ── Key mode: the keyboard does what the key chips do ─────────────────────
+// Answering a picker or a yes/no prompt meant reaching for the ↑ ↓ Enter Esc
+// chips (2026-11-17). Ctrl+; in the worker view turns key mode on: arrows,
+// Enter, Esc, Tab, Space, Backspace and y/n/1/2/3 go to the worker's pane
+// through the same keys endpoint the chips use, in the order pressed. Any other
+// key turns it off and reaches the composer as usual; so do Ctrl+; again,
+// closing the worker view and 10s without a key (a setting on the hotkey can
+// keep it on while idle). The badge on the composer
+// says it is on, because Esc here goes to the worker instead of closing the view.
+// The toggle is the `key_mode` hotkey (Hotkeys tab), so it can be rebound; the
+// badge and the hint shown on the focused composer name whatever it is bound to.
+const _KM_IDLE_MS = 10000;
+const _KM_MAP = { ArrowUp: 'Up', ArrowDown: 'Down', ArrowLeft: 'Left', ArrowRight: 'Right', Enter: 'Enter',
+  Escape: 'Escape', Tab: 'Tab', ' ': 'Space', Backspace: 'BSpace', Home: 'Home', End: 'End',
+  PageUp: 'PageUp', PageDown: 'PageDown' };
+const _KM_CHARS = new Set(['y', 'n', '1', '2', '3']);
+const _KM_GLYPH = { Up: '↑', Down: '↓', Left: '←', Right: '→', Enter: '↵', Escape: 'Esc', Tab: 'Tab', BTab: '⇧Tab',
+  Space: 'Space', BSpace: '⌫' };
+const _KM_MODIFIERS = new Set(['Shift', 'Control', 'Alt', 'Meta', 'OS', 'CapsLock', 'Fn']);
+let _km = null; // { session, timer, sent, chain }
+
+// The enabled key_mode hotkeys, and whether this keydown is one of them.
+function _kmBindings() {
+  return (typeof _hkList !== 'undefined' ? _hkList : [])
+    .filter(h => h.action === 'key_mode' && h.type === 'keys' && h.enabled && !h.deleted);
+}
+function _kmIsToggle(e) {
+  const combo = typeof _hkComboFromEvent === 'function' ? _hkComboFromEvent(e) : '';
+  return !!combo && _kmBindings().some(h => h.trigger === combo);
+}
+// The first binding as glyphs (⌃; on a Mac, Ctrl+; elsewhere), or ''.
+function _kmComboLabel() {
+  const h = _kmBindings()[0];
+  if (!h) return '';
+  const mac = typeof _HK_IS_MAC !== 'undefined' && _HK_IS_MAC;
+  const glyph = mac ? { Mod: '⌘', Ctrl: '⌃', Alt: '⌥', Shift: '⇧', Globe: '🌐' } : { Mod: 'Ctrl', Alt: 'Alt', Shift: 'Shift', Globe: '🌐' };
+  const parts = String(h.trigger).split(/[+ ]/).filter(Boolean).map(k => glyph[k] || k);
+  return parts.join(mac ? '' : '+');
+}
+function _kmToggle() {
+  const ov = document.getElementById('peek-overlay');
+  if (!(ov && ov.classList.contains('active') && peekSession)) { showToast('Key mode works in a worker: open one first'); return; }
+  if (_km) _kmExit('toggle'); else _kmEnter(peekSession);
+}
+// The hint on a focused, empty composer: how to turn key mode on. Only with a
+// fine pointer that can hover (a desktop): a touch-only phone has no arrow keys
+// to send, so it never gets the element (the CSS rule is the same test).
+const _KM_HINT_MQ = '(hover: hover) and (pointer: fine)';
+function _kmHintRender() {
+  const wrap = document.querySelector('#peek-overlay .peek-composer-input');
+  if (!wrap) return;
+  const label = window.matchMedia && window.matchMedia(_KM_HINT_MQ).matches ? _kmComboLabel() : '';
+  let hint = document.getElementById('peek-keymode-hint');
+  if (!label) { if (hint) hint.remove(); return; }
+  if (!hint) {
+    hint = document.createElement('kbd');
+    hint.id = 'peek-keymode-hint';
+    hint.className = 'keymode-hint-idle';
+    wrap.appendChild(hint);
+  }
+  hint.textContent = label + ' keys';
+  hint.title = 'Press ' + label + ' to send arrows, Enter and Esc straight to the worker. Change it in the Hotkeys tab.';
+}
+document.addEventListener('focusin', (e) => { if (e.target && e.target.id === 'peek-cmd-input') _kmHintRender(); });
+// The tmux key name for a keydown, or null when key mode does not forward it.
+function _kmKeyName(e) {
+  if (e.metaKey || e.altKey || e.ctrlKey) return null;
+  if (e.key === 'Tab' && e.shiftKey) return 'BTab';
+  if (e.shiftKey && e.key !== 'Tab' && !/^Arrow|^Page|^Home$|^End$/.test(e.key)) return null;
+  if (_KM_MAP[e.key]) return _KM_MAP[e.key];
+  if (_KM_CHARS.has(e.key)) return e.key;
+  return null;
+}
+function _kmRender(lastKey) {
+  const wrap = document.querySelector('#peek-overlay .peek-composer-input');
+  if (!wrap) return;
+  let badge = document.getElementById('peek-keymode-badge');
+  if (!_km) {
+    wrap.classList.remove('key-mode');
+    if (badge) badge.remove();
+    return;
+  }
+  wrap.classList.add('key-mode');
+  if (!badge) {
+    badge = document.createElement('div');
+    badge.id = 'peek-keymode-badge';
+    badge.className = 'keymode-badge';
+    badge.setAttribute('role', 'status');
+    badge.title = 'Arrows, Enter, Esc, Tab, Space, Backspace and y/n/1/2/3 go to the worker. '
+    + (_kmComboLabel() ? _kmComboLabel() + ' or a' : 'A') + 'ny other key to stop.';
+    wrap.appendChild(badge);
+  }
+  badge.innerHTML = '<span class="keymode-label">⌨ Keys → worker</span>'
+    + (lastKey ? '<kbd class="keymode-last">' + esc(_KM_GLYPH[lastKey] || lastKey) + '</kbd>' : '')
+    + '<span class="keymode-hint">' + esc(_kmComboLabel() || 'Any other key') + ' to stop</span>';
+}
+// The idle turn-off is a setting on the Key mode hotkey (on unless unticked).
+function _kmIdleOff() {
+  const h = _kmBindings()[0];
+  return !h || h.idle_off !== false;
+}
+function _kmArm() {
+  clearTimeout(_km.timer);
+  if (_kmIdleOff()) _km.timer = setTimeout(() => _kmExit('idle'), _KM_IDLE_MS);
+}
+function _kmEnter(session) {
+  if (_workerRenderer(session) !== 'terminal') { showToast('Key mode needs a terminal worker'); return; }
+  _km = { session, timer: 0, sent: 0, chain: Promise.resolve() };
+  _kmArm();
+  _kmRender();
+  if (typeof amuxTrack === 'function') amuxTrack('key_mode', { on: true, session, idle_off: _kmIdleOff(), ver: APP_VER, measured: true, n_considered: 1 });
+}
+function _kmExit(reason) {
+  if (!_km) return;
+  clearTimeout(_km.timer);
+  const { session, sent } = _km;
+  _km = null;
+  _kmRender();
+  if (typeof amuxTrack === 'function') amuxTrack('key_mode', { on: false, reason, session, keys_sent: sent, ver: APP_VER, measured: true, n_considered: 1 });
+}
+// Keys go one after another so a fast ↓ ↓ Enter lands in that order.
+function _kmSend(keys) {
+  const session = _km.session;
+  _km.sent++;
+  _stopKeyBeacon(session, keys, 'key-mode');
+  _km.chain = _km.chain.then(() => doKeys(session, keys)).then((r) => {
+    if (r && !r.accepted) showToast(`${keys} was not sent${r.message ? ': ' + r.message : ''}`);
+    _refreshPeekSoon();
+  }).catch((err) => console.warn('amux: key mode send failed', err));
+}
+function _kmKeydown(e) {
+  if (e.isComposing || e.keyCode === 229) return;
+  const ov = document.getElementById('peek-overlay');
+  const open = !!(ov && ov.classList.contains('active') && peekSession);
+  if (_km && (!open || _km.session !== peekSession)) _kmExit('peek-closed');
+  if (!open) return;
+  if (_kmIsToggle(e)) return; // the Hotkeys dispatcher runs _kmToggle
+  if (!_km || _KM_MODIFIERS.has(e.key)) return;
+  const k = _kmKeyName(e);
+  if (!k) { _kmExit('typing'); return; } // falls through to the composer
+  e.preventDefault(); e.stopImmediatePropagation();
+  _kmArm();
+  _kmRender(k);
+  _kmSend(k);
+}
+// Capture on window runs before the composer's own keydown (history, newline)
+// and the document handler that closes the view on Escape.
+window.addEventListener('keydown', _kmKeydown, true);
 
 // ⌃F outside a text box opens the Mac app's Find bar (desktop/amux-find.swift);
 // in a text box it stays the Mac's move-forward and a terminal gets it as
@@ -43258,18 +46445,23 @@ let _workersPerRow = localStorage.getItem('amux_workers_per_row') || 'auto';
 let sortMode = localStorage.getItem('amux_sort_mode') || 'status';
 // A mode persisted by an older build (or hand-edited) must not leave the
 // list sorting by a comparator that no longer exists.
-if (!['natural','human','alpha','status'].includes(sortMode)) sortMode = 'status';
+if (!['natural','human','alpha','status','manual'].includes(sortMode)) sortMode = 'status';
 if (document.body) setTimeout(() => _sortBtnSync(), 0);
 else document.addEventListener('DOMContentLoaded', () => _sortBtnSync());
 let cardOrder = JSON.parse(localStorage.getItem('amux_card_order') || '[]');
-let _frozen = localStorage.getItem('amux_frozen') === '1';
+// Freeze was a manual order behind a snowflake button; the Manual sort replaced
+// it. A device that had frozen its list keeps that order as its Manual order.
+if (localStorage.getItem('amux_frozen') === '1') {
+  localStorage.removeItem('amux_frozen');
+  if (cardOrder.length) { sortMode = 'manual'; localStorage.setItem('amux_sort_mode', 'manual'); }
+}
 let _sortable = null;
 let _tileJustDragged = false; // keep for toggle() guard
 
-// Natural sort: pinned first, then most recently active
-// Sort that matches the server's list_sessions() order:
-// pinned > running > status priority (active/waiting=0, idle/none=1) > last_activity desc
-const _STATUS_PRI = {active: 0, waiting: 0, idle: 1, '': 1};
+// "Recent activity": pinned > running > last_activity desc. No status tier:
+// ranking working/waiting above idle first meant a worker you had just started
+// and that went idle sat below every busy lane, under a label that promises
+// recency (ha-bed-lights, 2026-11-24). Status order is the 'status' sort's job.
 // Status sorting and grouping share the same keys as the displayed filters.
 // Pins cannot move an idle worker into the working group (AMUX-4237).
 const _WORKER_STATUS_GROUPS = [
@@ -43288,16 +46480,30 @@ const _WORKER_STATUS_PRI = Object.fromEntries(_WORKER_STATUS_GROUPS.map((g, i) =
 let _workerStatusOrderVerdict = '';
 function _naturalSortSessions(a, b) {
   if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
-  if (a.running !== b.running) return a.running ? -1 : 1;
-  const ap = _STATUS_PRI[a.status] ?? 1, bp = _STATUS_PRI[b.status] ?? 1;
-  if (ap !== bp) return ap - bp;
-  return (b.last_activity || 0) - (a.last_activity || 0);
+  if (!!a.running !== !!b.running) return a.running ? -1 : 1;
+  return (b.last_activity || 0) - (a.last_activity || 0)
+    || (a.name || '').localeCompare(b.name || '');
 }
 
 // Alphabetical sort: pinned first, then by name — stable across activity changes
 function _alphaSortSessions(a, b) {
   if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
   return (a.name || '').localeCompare(b.name || '');
+}
+
+// Manual: the owner's dragged order (cardOrder). Pins stay above the rest, and
+// a worker the owner has not placed yet (a new one) joins at the bottom, oldest
+// first, so it never pushes an arranged card out of its spot.
+function _manualSortSessions(a, b) {
+  if (!!a.pinned !== !!b.pinned) return a.pinned ? -1 : 1;
+  const ia = cardOrder.indexOf(a.name), ib = cardOrder.indexOf(b.name);
+  if (ia !== ib) {
+    if (ia < 0) return 1;
+    if (ib < 0) return -1;
+    return ia - ib;
+  }
+  return (a.session_created || 0) - (b.session_created || 0)
+    || (a.name || '').localeCompare(b.name || '');
 }
 
 // Last message a PERSON sent, newest first. Schedulers and inter-session
@@ -43330,7 +46536,7 @@ function _statusSortSessions(a, b) {
 }
 
 function _checkWorkerStatusOrder() {
-  if (sortMode !== 'status' || _frozen) return;
+  if (sortMode !== 'status') return;
   // Read the rendered snapshot, not a newer SSE payload while a menu/input
   // intentionally holds the previous cards on screen.
   // Pinned cards are hoisted above the status ordering ON PURPOSE, so they are
@@ -43355,45 +46561,10 @@ function _checkWorkerStatusOrder() {
 
 function _sortFnFor(mode) {
   return mode === 'alpha'  ? _alphaSortSessions
+       : mode === 'manual' ? _manualSortSessions
        : mode === 'human'  ? _humanSortSessions
        : mode === 'status' ? _statusSortSessions
        : _naturalSortSessions;
-}
-
-// Sort by frozen cardOrder; sessions not in the list go to the end in natural order
-function _sortByCardOrder(arr) {
-  const idx = Object.fromEntries(cardOrder.map((n, i) => [n, i]));
-  return [...arr].sort((a, b) => {
-    const ia = idx[a.name] ?? Infinity;
-    const ib = idx[b.name] ?? Infinity;
-    if (ia !== ib) return ia - ib;
-    return _naturalSortSessions(a, b);
-  });
-}
-
-function toggleFreeze() {
-  if (_frozen) {
-    _frozen = false;
-    localStorage.removeItem('amux_frozen');
-    cardOrder = [];
-    localStorage.removeItem('amux_card_order');
-  } else {
-    // Freeze what the user actually sees. Rebuilding status buckets here put
-    // pinned workers back below active workers in group view on the same tap.
-    const rendered = [...document.querySelectorAll('#cards .card[data-session]')]
-      .map(card => card.dataset.session);
-    const remaining = sessions.filter(s => !s.archived && !_workerLifecycleInactive(s) && !rendered.includes(s.name))
-      .sort(_sortFnFor(sortMode)).map(s => s.name);
-    cardOrder = [...new Set([...rendered, ...remaining])];
-    fetch(API + '/api/client-debug', { method: 'POST', headers: _authHeaders({ 'Content-Type': 'application/json' }),
-      body: JSON.stringify({ kind: 'worker-freeze-order', verdict: 'captured-rendered-order',
-        measured: true, n_considered: rendered.length, layout: layoutMode, ver: APP_VER }) }).catch(() => {});
-    localStorage.setItem('amux_card_order', JSON.stringify(cardOrder));
-    _frozen = true;
-    localStorage.setItem('amux_frozen', '1');
-  }
-  _updateResetBtn();
-  render();
 }
 
 function _resetPillHtml() {
@@ -43414,8 +46585,6 @@ function _updateResetBtn() {
   _syncResetPill();
   const eb = document.getElementById('tile-expand-btn');
   if (eb) eb.classList.toggle('active', expanded.size > 0);
-  const fb = document.getElementById('tile-freeze-btn');
-  if (fb) fb.classList.toggle('active', _frozen);
 }
 
 function setLayoutMode(mode) {
@@ -43479,8 +46648,9 @@ const _SORT_OPTS = [
   { id: 'human',   label: 'Last message from me', hint: 'Ignores schedulers and session-to-session' },
   { id: 'alpha',   label: 'Name (A–Z)',      hint: 'Stable — the order stops shifting under you' },
   { id: 'status',  label: 'Status',               hint: 'Working, needs input, errors, rate limited, idle, stopped' },
+  { id: 'manual',  label: 'Manual',               hint: 'Drag the grip to arrange; new workers join at the bottom' },
 ];
-const _SORT_GLYPH = { natural: '⇅', human: '●', alpha: 'A↓', status: '☷' };
+const _SORT_GLYPH = { natural: '⇅', human: '●', alpha: 'A↓', status: '☷', manual: '⠿' };
 
 function _sortLabel(id) {
   const o = _SORT_OPTS.find(x => x.id === id);
@@ -43518,32 +46688,47 @@ function setSortMode(mode) {
   localStorage.setItem('amux_sort_mode', sortMode);
   closeSortMenu();
   _sortBtnSync();
-  // Sorting is an explicit act, so it must beat the frozen card order that
-  // otherwise pins the list to whatever it looked like when you froze it.
-  _frozen = false;
-  try { localStorage.removeItem('amux_frozen'); localStorage.removeItem('amux_card_order'); } catch (e) {}
-  cardOrder = [];
-  if (typeof showToast === 'function') showToast('Sorted by ' + _sortLabel(sortMode).toLowerCase());
+  // The first switch to Manual starts from the order on screen, so choosing it
+  // moves nothing; after that the saved arrangement comes back unchanged.
+  if (sortMode === 'manual' && !cardOrder.length) {
+    cardOrder = [...document.querySelectorAll('#cards .card[data-session]')].map(c => c.dataset.session);
+    try { localStorage.setItem('amux_card_order', JSON.stringify(cardOrder)); } catch (e) { console.warn('manual order: could not save the seeded card order', e); }
+  }
+  if (typeof showToast === 'function') showToast(sortMode === 'manual'
+    ? 'Manual order: drag the grip to arrange' : 'Sorted by ' + _sortLabel(sortMode).toLowerCase());
   render();
 }
 
 function toggleSortMode() {   // legacy entry point; cycles through the options
   const i = _SORT_OPTS.findIndex(o => o.id === sortMode);
   setSortMode(_SORT_OPTS[(i + 1) % _SORT_OPTS.length].id);
-  const btn = document.getElementById('tile-sort-btn');
-  if (btn) btn.classList.toggle('active', sortMode !== 'natural');
-  if (sortMode !== 'natural') destroySortable();   // computed order — manual drag would fight it
-  render();
 }
 
+// Dragging exists only under the Manual sort, where the order IS what you drag;
+// under a computed sort a drop would be undone by the next render. Grouped
+// layout buckets by status, where a manual position has no meaning.
+function _manualDragOn() {
+  return sortMode === 'manual' && layoutMode !== 'group';
+}
 function initSortable() {
-  if (typeof Sortable === 'undefined') return;
-  if (sortMode !== 'natural') { destroySortable(); return; }
-  destroySortable();
+  if (_deferForSortableDrag(initSortable, 'worker-cards')) return;
   const cards = document.querySelector('.cards');
-  if (!cards) return;
+  if (cards) cards.classList.toggle('manual-order', _manualDragOn());
+  destroySortable();
+  if (typeof Sortable === 'undefined' || !cards || !_manualDragOn()) return;
   _sortable = Sortable.create(cards, {
     handle: '.card-drag-handle',
+    draggable: '.card[data-session]',
+    // Pointer events, not the browser's native drag and drop: the same choice
+    // and reason as the tab menu (_tabMenuSortableCreate). Native DnD is an
+    // AppKit drag session in the Mac app, and a touch drag on a phone takes
+    // this path anyway, so every engine now drags the same way. Scrolls the
+    // page near its edges so a card can travel past the fold.
+    forceFallback: true, fallbackTolerance: 4,
+    scroll: true, scrollSensitivity: 56, scrollSpeed: 14, bubbleScroll: true,
+    // A drop never pins or unpins: pinned cards reorder among themselves only.
+    onMove: evt => !!evt.related?.dataset?.session
+      && evt.related.dataset.pinned === evt.dragged.dataset.pinned,
     animation: 120,
     easing: 'cubic-bezier(0.2, 0, 0, 1)',
     ghostClass: 'sortable-ghost',
@@ -43560,10 +46745,17 @@ function initSortable() {
     onEnd: function(evt) {
       document.body.classList.remove('session-dragging');
       _tileJustDragged = evt.oldIndex !== evt.newIndex;
-      const allCards = cards.querySelectorAll('.card[data-session]');
-      cardOrder = Array.from(allCards).map(c => c.dataset.session);
+      if (!_tileJustDragged) return;
+      // The visible cards take the slots the visible names held, so a worker
+      // hidden by a search or group filter keeps its place in the order.
+      const shown = Array.from(cards.querySelectorAll('.card[data-session]')).map(c => c.dataset.session);
+      const visible = new Set(shown);
+      const full = [...cardOrder, ...shown.filter(n => !cardOrder.includes(n))];
+      let k = 0;
+      cardOrder = full.map(n => visible.has(n) ? shown[k++] : n);
       localStorage.setItem('amux_card_order', JSON.stringify(cardOrder));
-      _updateResetBtn();
+      try { window._clientDebug && window._clientDebug('worker-manual-order', { verdict: 'manual-order-saved',
+        moved: evt.item?.dataset?.session || '', measured: true, n_considered: shown.length }); } catch (e) { console.warn('manual order: debug beacon failed', e); }
     }
   });
 }
@@ -43598,8 +46790,6 @@ document.addEventListener('DOMContentLoaded', function() {
   _applyWorkersPerRow();
   const sortBtn = document.getElementById('tile-sort-btn');
   if (sortBtn) sortBtn.classList.toggle('active', sortMode !== 'natural');
-  const freezeBtn = document.getElementById('tile-freeze-btn');
-  if (freezeBtn) freezeBtn.classList.toggle('active', _frozen);
 });
 
 // ═══════ REPORTS ═══════
@@ -44337,8 +47527,29 @@ function statusStyle(id) {
 }
 
 // ═══════ CHROME TABS ═══════
+// The hashes that name where to land. Restoring the last screen must not run
+// over any of them (the screen restore and the tab bar read this one list).
+// reconnect joined it on 2026-11-08: a connector alert's link opened
+// Connectors and its prompt, then the restore reopened the last worker over
+// them.
+const _DEEPLINK_HASH_RE = /^#(?:peek|issue|menu|view|path|edit|browser|bq|task|reconnect)=/;
 const _isInTab = new URLSearchParams(location.search).has('_tab');
 if (_isInTab) document.body.classList.add('in-tab');
+// A LINK OPENED IN A NEW BROWSER TAB IS A VIEWER, NOT A WINDOW (owner,
+// 2026-11-23: a middle-clicked path "shows the markdown under one of your
+// existing tabs ... that may not even correlate with where the relative link
+// came from"). A worker-output link carries ?_viewer=1 plus the worker and the
+// in-page tab it was clicked in (_linkViewerQuery). Such a page shows the file
+// with no tab bar and no nav, reads and writes no tab state, and on close
+// (_linkViewerReturn) becomes the full page on the tab the link came from, or
+// a new tab on that worker when that tab is gone.
+let _linkViewer = null;
+(function _linkViewerBoot() {
+  const q = new URLSearchParams(location.search);
+  if (_isInTab || !q.has('_viewer')) return;
+  _linkViewer = { session: q.get('_from') || '', tab: parseInt(q.get('_from_tab'), 10) || 0 };
+  document.body.classList.add('link-viewer');
+})();
 // EACH TAB OF THE IN-PAGE TAB BAR KEEPS ITS OWN PLACE (owner, 2026-11-13:
 // "the other tab will then also become that session"). Tabs after the first
 // are iframes, rebuilt after any reload of the page (a deploy, Chrome
@@ -44404,26 +47615,54 @@ if (_nativePaneBridge()) {
 // tabs last used. A tab's iframe reads nothing and seeds nothing here.
 const _CHROME_STATE_KEY = 'amux_chrome_state';
 function _chromeLoad() {
-  const one = { tabs: [{id: 1, name: 'Tab 1'}], active: 1 };
-  if (_isInTab) return one;
+  const one = { tabs: [{id: 1, name: 'Tab 1'}], active: 1, page: 1 };
+  if (_isInTab || _linkViewer) return one;
   try {
     const s = JSON.parse(sessionStorage.getItem(_CHROME_STATE_KEY) || 'null');
-    if (s && Array.isArray(s.tabs) && s.tabs.length) return { tabs: s.tabs, active: s.active };
+    if (s && Array.isArray(s.tabs) && s.tabs.length) return { tabs: s.tabs, active: s.active, page: s.page };
   } catch (e) {}
   let snap = null;
   try { snap = JSON.parse(localStorage.getItem('amux_chrome_tabs2') || 'null'); } catch (e) {}
   if (!Array.isArray(snap) || !snap.length) return one;
-  snap.slice(1).forEach(t => {
-    if (t && typeof t.hash === 'string' && t.hash.charAt(0) === '#') {
+  // A snapshot from before the page tab was named had the page first.
+  const pageTab = snap.find(t => t && t.page) || snap[0];
+  snap.forEach(t => {
+    if (t && t !== pageTab && typeof t.hash === 'string' && t.hash.charAt(0) === '#') {
       try { sessionStorage.setItem(_CHROME_TAB_VIEW_KEY + t.id, t.hash); } catch (e) {}
     }
   });
-  return { tabs: snap.map(t => ({ id: t.id, name: t.name || '' })), active: parseInt(localStorage.getItem('amux_chrome_active2')) };
+  return { tabs: snap.map(t => ({ id: t.id, name: t.name || '' })), active: parseInt(localStorage.getItem('amux_chrome_active2')), page: pageTab && pageTab.id };
 }
 const _chromeLoaded = _chromeLoad();
 let _chromeTabs = _chromeLoaded.tabs;
-let _chromeActiveId = (_nativeTabs ? null : parseInt(_chromeLoaded.active)) || _chromeTabs[0]?.id || 1;
-if (!_chromeTabs.some(t => t.id === _chromeActiveId)) _chromeActiveId = _chromeTabs[0].id;
+// THE PAGE IS ONE TAB, WHEREVER IT SITS (owner, 2026-11-23: after a drag,
+// going back to a tab "loads like the worker screen and then quickly loads
+// your session ... is there any way to have it persist"). One tab is this page
+// itself and every other is an iframe. That tab was always the first, so a
+// drag that put another tab first moved the page to it and rebuilt the old
+// first as a new iframe, which loaded the list and then its worker. The page
+// tab is now named by id and keeps its place in the order, so a drag only
+// moves labels: every tab keeps its live page.
+let _chromePageId = parseInt(_chromeLoaded.page);
+if (!_chromeTabs.some(t => t.id === _chromePageId)) _chromePageId = _chromeTabs[0].id;
+let _chromeActiveId = (_nativeTabs ? null : parseInt(_chromeLoaded.active)) || _chromePageId;
+if (!_chromeTabs.some(t => t.id === _chromeActiveId)) _chromeActiveId = _chromePageId;
+// A BROWSER TAB OPENED ON A LINK SHOWS THE LINK (owner, 2026-11-22: a
+// middle-clicked path "did open a new tab but it did not deep link into that
+// JSONL file"). The page is its own tab and the link is its address; the bar
+// a new browser tab starts from had a later tab open, whose iframe covered
+// the page and the file it opened. A reload or a discarded tab coming back
+// keeps the tab that was open: only a fresh navigation is a link.
+(function _chromeBootOnLink() {
+  if (_isInTab || _nativeTabs || _chromeActiveId === _chromePageId) return;
+  if (!_DEEPLINK_HASH_RE.test(location.hash) && !/[?&]view=/.test(location.search)) return;
+  let nav = '';
+  try { nav = (performance.getEntriesByType('navigation')[0] || {}).type || ''; } catch (e) { console.warn('[amux] chrome_tab_link_boot: navigation type unreadable, keeping the saved tab', e); }
+  if (nav !== 'navigate' || document.wasDiscarded) return;
+  const from = _chromeActiveId;
+  _chromeActiveId = _chromePageId;
+  console.info('[amux] chrome_tab_link_boot', { verdict: 'link_shown_on_page_tab', from, link: location.hash.slice(0, location.hash.indexOf('=') + 1) });
+})();
 let _chromeNextId = Math.max(..._chromeTabs.map(t => t.id), 0) + 1;
 let _chromeCollapsed = localStorage.getItem('amux_chrome_collapsed') === '1';
 
@@ -44441,10 +47680,52 @@ function _chromeRender() {
     h += '<div class="chrome-tab'+cls+'" onclick="_chromeSwitchTab('+t.id+')" onmousedown="if(event.button===1){event.preventDefault();_chromeCloseTab('+t.id+')}" ondblclick="event.stopPropagation();_chromeRenameTab('+t.id+')" data-tab-id="'+t.id+'"><span class="chrome-tab-label">'+label+'</span>'+close+'</div>';
   }
   h += '<button class="chrome-tab-add" onclick="_chromeAddTab()" title="New tab" style="margin:0 var(--space-1) var(--space-1) var(--space-1);">+</button>';
-  h += '<button class="chrome-tab-collapse" onclick="_chromeToggleCollapse()" title="'+(_chromeCollapsed?'Show tabs':'Hide tabs')+'">'+(_chromeCollapsed?'&#x25BC;':'&#x25B2;')+'</button>';
+  // One chevron, turned by CSS: up hides the strip, down (on the pull tab
+  // left at the top edge) shows it again.
+  h += '<button class="chrome-tab-collapse" onclick="_chromeToggleCollapse()" title="'+(_chromeCollapsed?'Show tabs':'Hide tabs')+'" aria-label="'+(_chromeCollapsed?'Show tabs':'Hide tabs')+'"><svg viewBox="0 0 12 12" width="12" height="12" aria-hidden="true"><path d="M2.5 7.5 6 4l3.5 3.5" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg></button>';
   bar.innerHTML = h;
   _chromeShowActive();
   _chromeUpdateOffsets();
+}
+
+// DRAG A TAB TO REORDER THE STRIP (owner, 2026-11-23: "Dragging to order tabs
+// in Amux on the web is not working"). The strip never had a drag; only the ⊞
+// menus did. It uses the menus' pointer-driven Sortable (_tabMenuSortableCreate),
+// so the click a drop would send is swallowed and ✕ and the rename box stay
+// clicks. It is bound once to the bar, which every render keeps (only its
+// children are replaced). Sortable loads after this script, so setup waits for
+// the page's load event. Drags are beaconed as kind=tabcust-drag which=chrome and
+// each reorder as chrome_tab_reordered.
+function _chromeTabDragSetup(bar) {
+  if (_isInTab || _nativeTabs || bar._chromeSortable) return;
+  if (!window.Sortable && document.readyState !== 'complete') {
+    if (!bar._chromeSortableWait) {
+      bar._chromeSortableWait = true;
+      window.addEventListener('load', () => _chromeTabDragSetup(bar), { once: true });
+    }
+    return;
+  }
+  bar._chromeSortable = _tabMenuSortableCreate(bar, 'chrome', '.chrome-tab', () => {
+    const ids = [...bar.querySelectorAll('.chrome-tab[data-tab-id]')].map(el => parseInt(el.dataset.tabId, 10));
+    _chromeReorder(ids);
+  });
+}
+
+// A drop only reorders the strip. The page tab and every iframe stay as they
+// are, so no tab reloads (see _chromePageId).
+function _chromeReorder(ids) {
+  const byId = new Map(_chromeTabs.map(t => [t.id, t]));
+  const next = ids.map(id => byId.get(id)).filter(Boolean);
+  if (next.length !== _chromeTabs.length) {
+    // A strip that does not match the list (a render mid-drag) is put back, not saved.
+    amuxTrack('chrome_tab_reordered', {verdict: 'strip_mismatch', strip: ids.length, tabs: _chromeTabs.length, measured: true, n_considered: ids.length});
+    _chromeRender();
+    return;
+  }
+  amuxTrack('chrome_tab_reordered', {verdict: 'reordered', page_tab_at: next.findIndex(t => t.id === _chromePageId), measured: true, n_considered: next.length});
+  _chromeTabs = next;
+  _chromeRender();
+  _chromeSave();
 }
 
 function _chromeShowActive() {
@@ -44453,8 +47734,7 @@ function _chromeShowActive() {
   if (!fc) return;
   const tab = _chromeTabs.find(t => t.id === _chromeActiveId);
   if (!tab) return;
-  const isFirst = _chromeTabs[0] && _chromeTabs[0].id === _chromeActiveId;
-  if (isFirst) {
+  if (_chromeActiveId === _chromePageId) {
     fc.classList.remove('active');
   } else {
     fc.classList.add('active');
@@ -44572,8 +47852,13 @@ function _chromeUpdateOffsets() {
   });
 }
 
+// The tab you are leaving is the one a new tab copies when no default is saved.
+function _chromeNoteLastTab() {
+  try { sessionStorage.setItem(_LIST_LAST_TAB_KEY, _listKeyOfTab(_chromeActiveId)); } catch (e) { console.warn('[tabs] last tab not noted; a new tab starts clean', e); }
+}
 function _chromeSwitchTab(id) {
   if (_chromeActiveId === id) return;
+  _chromeNoteLastTab();
   _chromeActiveId = id;
   _chromeRender();
   _chromeSave();
@@ -44581,6 +47866,7 @@ function _chromeSwitchTab(id) {
 
 function _chromeAddTab() {
   const tab = {id: _chromeNextId++, name: ''};
+  _chromeNoteLastTab();
   _chromeTabs.push(tab);
   _chromeActiveId = tab.id;
   _chromeRender();
@@ -44598,8 +47884,8 @@ function _chromeTabLiveHash(id) {
   }
   return _chromeTabSavedHash(id);
 }
-// The first tab is this page itself; every later tab is an iframe. Closing
-// the first tab made the next one first, and the bar showed it AS this page,
+// One tab is this page itself; every other is an iframe. Closing the page
+// tab made the next one first, and the bar showed it AS this page,
 // which still held the closed tab's worker (owner, 2026-11-13: "the next tab,
 // which replaces the now-closed tab, becomes the session of the tab I
 // closed"). The page now moves to that tab's own place and its iframe goes.
@@ -44618,9 +47904,12 @@ function _chromeCloseTab(id) {
   if (idx < 0) return;
   const fc = document.getElementById('chrome-tab-frames');
   let moveTo = null;
-  if (idx === 0) {
-    const next = _chromeTabs[1];
+  const closingPage = id === _chromePageId;
+  if (closingPage) {
+    // The page moves to the tab beside it, which stops being an iframe.
+    const next = _chromeTabs[idx + 1] || _chromeTabs[idx - 1];
     moveTo = _chromeTabLiveHash(next.id);
+    _chromePageId = next.id;
     if (fc) { const nf = fc.querySelector('iframe[data-tab-id="' + next.id + '"]'); if (nf) nf.remove(); }
     try { sessionStorage.removeItem(_CHROME_TAB_VIEW_KEY + next.id); } catch (e) {}
     try { _takeTabListView(next.id); } catch (e) { console.warn('[tabs] could not carry the next tab\'s list view', e); }
@@ -44631,7 +47920,8 @@ function _chromeCloseTab(id) {
   // A closed tab's list view goes with it: ids are reused (max + 1), so a later
   // tab would otherwise open on the closed one's search and filters.
   try { sessionStorage.removeItem(_LIST_VIEW_TAB_KEY + id); } catch (e) {}
-  amuxTrack('chrome_tab_closed', {verdict: idx === 0 ? 'first_tab_page_moved_to_next' : 'later_tab_closed', has_address: moveTo ? 1 : 0, measured: true, n_considered: 1});
+  try { if (sessionStorage.getItem(_LIST_LAST_TAB_KEY) === _LIST_VIEW_TAB_KEY + id) sessionStorage.removeItem(_LIST_LAST_TAB_KEY); } catch (e) { console.warn('[tabs] last-tab pointer not cleared for a closed tab', e); }
+  amuxTrack('chrome_tab_closed', {verdict: closingPage ? 'page_tab_page_moved_to_next' : 'iframe_tab_closed', has_address: moveTo ? 1 : 0, measured: true, n_considered: 1});
   if (moveTo !== null) _chromePageGoTo(moveTo);
   _chromeTabs.splice(idx, 1);
   if (_chromeActiveId === id) {
@@ -44645,19 +47935,92 @@ function _chromeCloseTab(id) {
 // The snapshot a browser tab with no bar of its own starts from.
 let _chromeSnapLast = '';
 function _chromeSnapshot() {
-  const snap = JSON.stringify(_chromeTabs.map((t, i) => ({ id: t.id, name: t.name || '', hash: i === 0 ? (location.hash || '') : _chromeTabLiveHash(t.id) })));
+  // A link viewer has no bar: its one placeholder tab must not overwrite the
+  // snapshot of the window it came from, which _linkViewerReturn reads.
+  if (_linkViewer) return;
+  const snap = JSON.stringify(_chromeTabs.map(t => t.id === _chromePageId
+    ? { id: t.id, name: t.name || '', hash: location.hash || '', page: true }
+    : { id: t.id, name: t.name || '', hash: _chromeTabLiveHash(t.id) }));
   if (snap === _chromeSnapLast) return;
   _chromeSnapLast = snap;
   localStorage.setItem('amux_chrome_tabs2', snap);
   localStorage.setItem('amux_chrome_active2', String(_chromeActiveId));
 }
 function _chromeSave() {
-  if (_isInTab) return;
+  if (_isInTab || _linkViewer) return;
   try {
-    sessionStorage.setItem(_CHROME_STATE_KEY, JSON.stringify({ tabs: _chromeTabs, active: _chromeActiveId }));
+    sessionStorage.setItem(_CHROME_STATE_KEY, JSON.stringify({ tabs: _chromeTabs, active: _chromeActiveId, page: _chromePageId }));
     _chromeSnapLast = '';
     _chromeSnapshot();
   } catch(e) {}
+}
+// The query a worker-output link opens with in a new browser tab: the worker
+// and the in-page tab it was clicked in (the page itself is the first tab; an
+// iframe tab knows its id from ?_tab=).
+function _linkViewerQuery() {
+  const q = new URLSearchParams();
+  q.set('_viewer', '1');
+  const s = (typeof peekSession === 'string' && peekSession) || '';
+  if (s) q.set('_from', s);
+  let tab = 0;
+  try {
+    if (_isInTab) tab = parseInt(new URLSearchParams(location.search).get('_tab'), 10) || 0;
+    else if (!_nativeTabs && _chromeTabs.length) tab = _chromeTabs[0].id;
+  } catch (e) { console.warn('[amux] link_viewer: origin tab unreadable', e); }
+  if (tab) q.set('_from_tab', String(tab));
+  return '?' + q.toString();
+}
+// Whether a tab's address shows this worker (#peek=<name>, optionally &tab=).
+function _hashShowsSession(h, s) {
+  const p = '#peek=' + encodeURIComponent(s);
+  return typeof h === 'string' && (h === p || h.startsWith(p + '&'));
+}
+// Leave the link viewer: this browser tab becomes the full page, its bar
+// rebuilt from the snapshot of the window the link came from, on the tab the
+// link was clicked in when it still shows that worker, else on another tab
+// showing it, else on a new tab opened on the worker. In place, no reload.
+function _linkViewerReturn() {
+  const lv = _linkViewer;
+  if (!lv) return false;
+  _linkViewer = null;
+  document.body.classList.remove('link-viewer');
+  const peekHash = lv.session ? '#peek=' + encodeURIComponent(lv.session) : '';
+  let verdict = 'native_window', firstHash = peekHash;
+  if (!_nativeTabs) {
+    let snap = null;
+    try { snap = JSON.parse(localStorage.getItem('amux_chrome_tabs2') || 'null'); } catch (e) { console.warn('[amux] link_viewer: tab snapshot unreadable', e); }
+    const tabs = (Array.isArray(snap) ? snap : []).filter(t => t && Number.isInteger(t.id))
+      .map(t => ({ id: t.id, name: t.name || '', page: t.page === true, hash: (typeof t.hash === 'string' && t.hash.charAt(0) === '#') ? t.hash : '' }));
+    const shows = t => !lv.session || _hashShowsSession(t.hash, lv.session);
+    let target = tabs.find(t => t.id === lv.tab && shows(t));
+    verdict = 'origin_tab';
+    if (!target && lv.session) { target = tabs.find(shows); verdict = 'tab_showing_worker'; }
+    if (!target) {
+      target = { id: Math.max(0, ...tabs.map(t => t.id)) + 1, name: '', hash: peekHash };
+      tabs.push(target);
+      verdict = tabs.length === 1 ? 'new_window' : 'new_tab';
+    }
+    // The page is the tab the snapshot marks as the page, wherever it sits
+    // (as _chromeLoad reads it); a snapshot from before that had it first.
+    const pageTab = tabs.find(t => t.page) || tabs[0];
+    tabs.filter(t => t !== pageTab).forEach(t => {
+      try { if (t.hash) sessionStorage.setItem(_CHROME_TAB_VIEW_KEY + t.id, t.hash); else sessionStorage.removeItem(_CHROME_TAB_VIEW_KEY + t.id); } catch (e) { console.warn('[amux] link_viewer: tab ' + t.id + ' address not saved, it opens bare', e); }
+    });
+    firstHash = pageTab.hash;
+    _chromeTabs = tabs.map(t => ({ id: t.id, name: t.name }));
+    _chromePageId = pageTab.id;
+    _chromeActiveId = target.id;
+    _chromeNextId = Math.max(..._chromeTabs.map(t => t.id), 0) + 1;
+    const fc = document.getElementById('chrome-tab-frames');
+    if (fc) fc.querySelectorAll('iframe').forEach(f => f.remove());
+  }
+  console.info('[amux] link_viewer_return', { verdict, from_tab: lv.tab, has_worker: !!lv.session });
+  amuxTrack('link_viewer_return', { verdict, measured: true, n_considered: 1 });
+  try { history.replaceState(null, '', location.pathname + location.hash); } catch (e) { console.warn('[amux] link_viewer: viewer query not cleared from the address', e); }
+  _chromePageGoTo(firstHash);
+  _chromeRender();
+  _chromeSave();
+  return true;
 }
 // Addresses move without a save (a worker opened inside a tab), so the
 // snapshot follows them, written only when it changed, and when the page is
@@ -44676,6 +48039,8 @@ function switchView(view) {
   // The Projects tab is removed; a saved #view=projects lands on the Board,
   // where new work starts, instead of a blank screen.
   if (view === 'projects') view = 'board';
+  _navVisit('view', view, ((document.querySelector('[id^="tab-"][onclick*="switchView(\'' + view + '\')"]') || {}).textContent || view)
+    .replace(/[^\p{L}\p{N} &'-]/gu, ' ').replace(/\s+/g, ' ').trim());
   // Explicit navigation supersedes a pending restore of an older worker.
   if (typeof _peekOpenGeneration !== 'undefined' && !peekSession) _peekOpenGeneration++;
   if (document.getElementById('grid-view').classList.contains('active')) exitGridMode();
@@ -44706,9 +48071,9 @@ function switchView(view) {
     ['cost', 'cost', 'flex'], ['disk', 'disk', 'flex'], ['torrents', 'torrents', 'flex'], ['terminal', 'terminal', 'flex'],
     ['browser', 'browser', 'flex'], ['graph', 'graph', 'flex'],
     ['email', 'email', 'flex'], ['connectors', 'connectors', 'flex'], ['draw', 'draw', 'flex'], ['vault', 'vault', 'flex'], ['tasks', 'tasks', 'flex'],
-    ['pages', 'pages', 'flex'], ['hotkeys', 'hotkeys', 'flex'], ['photos', 'photos', 'flex'],
-    ['calls', 'calls', 'flex'], ['dictation', 'dictation', 'flex'],
-    ['home', 'home', 'flex'],
+    ['pages', 'pages', 'flex'], ['artifacts', 'artifacts', 'flex'], ['hotkeys', 'hotkeys', 'flex'], ['photos', 'photos', 'flex'],
+    ['calls', 'calls', 'flex'], ['outbound', 'outbound', 'flex'], ['social', 'social', 'flex'], ['dictation', 'dictation', 'flex'], ['crm', 'crm', 'flex'],
+    ['home', 'home', 'flex'], ['policies', 'policies', 'flex'],
   ];
   for (const [domId, name, display] of _svViews) {
     const ve = document.getElementById(domId + '-view');
@@ -44738,6 +48103,7 @@ function switchView(view) {
   if (view === 'sql') _sqlInit();
   if (view === 'pages') _pagesEnter(); else if (typeof _pagesLeave === 'function' && _pagesCur) _pagesLeave();
   if (view === 'tasks') _tasksLoad('main', true);
+  if (view === 'artifacts') { _art.main.retries = 0; _artLoad('main'); }
   if (view === 'hotkeys') _hkEnter();
   if (view === 'dictation') _dictGlobalLoad();
   // The Messages TAB is a fleet-wide view reached from the main session list —
@@ -44754,7 +48120,14 @@ function switchView(view) {
   if (view === 'mdai') _mdaiTabLoad();
   if (view === 'email') _emailLoad();
   if (view === 'calls') _callsLoad(); else if (typeof _callsClose === 'function' && _callsOpenId) _callsClose();
+  if (view === 'outbound') _obEnter(); else if (typeof _obLeave === 'function') _obLeave();
+  if (view === 'social') _sqLoad(); else if (typeof _sqMoreClose === 'function') _sqMoreClose();
+  // The Outbound tab shows every held message itself; the approvals banner
+  // above it would show the same emails a second time.
+  document.body.classList.toggle('view-outbound', view === 'outbound');
+  if (view === 'crm') _crmLoad(); else if (typeof _crmClose === 'function' && _crm.open) _crmClose();
   if (view === 'connectors') _connectorsTabLoad();
+  if (view === 'policies') _polLoad();
   if (view === 'photos') _photosEnter(); else if (typeof _photosLeave === 'function') _photosLeave();
   if (view !== 'map' && typeof _mapMeStop === 'function') _mapMeStop();   // live location only while the map is open
   else if (typeof _connOpenId !== 'undefined' && _connOpenId) _connClose();
@@ -44947,6 +48320,1522 @@ async function _callsDrawerRender() {
   el.innerHTML = h;
 }
 
+// ── CRM tab ──────────────────────────────────────────────────────────────────
+// docs/design/crm.md (owner, 2026-11-23): one place for every relationship,
+// Mixpeek, amux and personal. People, companies, deals and follow-ups over
+// /api/crm; each person and company carries its contact info, ICP grade (A to
+// D, with reasons) and lookalikes. Any change, from this page, another device
+// or a worker, arrives as a crm_* state event and the open view reloads.
+// People and companies come 200 at a time; "Show more" asks for the next 200.
+const _CRM_PAGE = 200;
+// Sections, in the rail's order: [id, label, glyph, what it is for].
+const _CRM_VIEWS = [
+  ['outbound', 'Outbound', '↗', 'Drafts from workers waiting for you, and what you already decided.'],
+  ['campaigns', 'Campaigns', '◎', 'Each push: its goal, ICP, sequences, app and mailboxes, and how it is going.'],
+  ['people', 'People', '☺', 'Reachable channels, watched sources and a brief on each person.'],
+  ['companies', 'Companies', '▦', 'Account fit, domains and lookalike companies.'],
+  ['deals', 'Deals', '◇', 'Opportunities opened by signups and outbound replies.'],
+  ['followups', 'Follow-ups', '◷', 'What is due across channels: follow-ups and approved touches to do.'],
+  ['sequences', 'Sequences', '≡', 'Multi-step outreach that workers draft and you approve.'],
+  ['funnel', 'Funnel', '▽', 'How each sequence is doing, from enrolled to won: per sequence or per cohort.'],
+  ['activity', 'Activity', '⌁', 'The CRM events workers subscribe to, newest first.'],
+];
+const _crmSavedView = (() => { try { const v = localStorage.getItem('amux_crm_view'); return _CRM_VIEWS.some(x => x[0] === v) ? v : 'outbound'; } catch (_) { return 'outbound'; } })();
+const _crm = { view: _crmSavedView, q: '', grade: '', status: '', stage: '', data: {}, summary: null, open: null, err: '', timer: 0, limit: _CRM_PAGE,
+  ob: { tab: 'pending', channel: '' }, act: '', editing: '', busy: false, settleUntil: 0, seqs: null };
+const _CRM_STATUSES = ['lead', 'active', 'customer', 'partner', 'personal', 'do_not_contact'];
+const _CRM_STAGES = ['lead', 'qualification', 'demo', 'trial', 'proposal', 'won', 'lost'];
+const _CRM_TYPES = ['email', 'call', 'meeting', 'booking', 'dm', 'note', 'event', 'other'];
+// The record opens beside the list from this width; below it, over the list.
+const _CRM_WIDE = '(min-width: 1000px)';
+const _crmWide = () => window.matchMedia(_CRM_WIDE).matches;
+// Sequences and Activity use the whole width for their list; a record opened from them comes over it.
+const _crmPaneOn = () => _crmWide() && !['sequences', 'activity', 'funnel'].includes(_crm.view);
+
+function _crmFit() {
+  const view = document.getElementById('crm-view');
+  if (!view || view.style.display === 'none') return;
+  requestAnimationFrame(() => { window.scrollTo(0, 0); view.style.setProperty('--crm-top', Math.max(0, view.getBoundingClientRect().top) + 'px'); });
+}
+window.addEventListener('resize', () => {
+  _crmFit();
+  // Crossing the width where the record moves between the pane and the overlay re-homes it.
+  const el = document.getElementById('crm-drawer');
+  if (el && _crm.open && (el.classList.contains('crm-pane') !== _crmPaneOn())) { el.remove(); _crm.shown = ''; _crmDrawerRender(); }
+});
+
+async function _crmApi(path, opts = {}) {
+  const r = await fetch(API + '/api/crm' + path, { ...opts, headers: _authHeaders(opts.body ? { 'Content-Type': 'application/json' } : {}) });
+  const d = await r.json().catch(() => ({}));
+  if (!r.ok) { const e = new Error(d.error || ('HTTP ' + r.status)); e.status = r.status; e.data = d; throw e; }
+  return d;
+}
+
+async function _crmLoad() {
+  _crmFit();
+  const qs = (o) => { const p = new URLSearchParams(); for (const [k, v] of Object.entries(o)) if (v) p.set(k, v); const s = p.toString(); return s ? '?' + s : ''; };
+  const want = {
+    people: () => _crmApi('/contacts' + qs({ q: _crm.q, grade: _crm.grade, status: _crm.status, limit: _crm.limit })),
+    companies: () => _crmApi('/accounts' + qs({ q: _crm.q, grade: _crm.grade, limit: _crm.limit })),
+    deals: () => _crmApi('/deals' + qs({ stage: _crm.stage })),
+    followups: () => Promise.all([_crmApi('/followups'), _crmApi('/touches?status=approved&limit=500')]).then(([fu, touches]) => ({ fu, touches })),
+    // Every touch, drafts first: the views below are filters over one list.
+    outbound: () => Promise.all([_crmApi('/touches?limit=1000'), _crmApi('/sequences')]).then(([t, s]) => { _crm.seqs = s; return t; }),
+    sequences: () => _crmApi('/sequences'),
+    campaigns: () => _crmApi('/campaigns'),
+    activity: () => _crmApi('/activity?limit=300'),
+    funnel: () => _crmApi('/funnel?group=' + (_crm.funnelBy || 'campaign')),
+  };
+  const view = _crm.view;
+  try {
+    const [summary, rows] = await Promise.all([_crmApi('/summary'), want[view]()]);
+    _crm.summary = summary; _crm.data[view] = rows; _crm.err = '';
+    if (view === 'sequences') _crm.seqs = rows;
+  } catch (e) {
+    _crm.err = 'Could not load the CRM: ' + e.message;
+    console.warn('[crm] load failed', e);
+  }
+  if (view !== _crm.view) return;
+  _crmRender();
+  // The review queue opens its first draft beside the list, as the Outbound tab does.
+  if (view === 'outbound' && !_crm.open && _crmWide()) {
+    const first = _crmObList()[0];
+    if (first) _crmOpen('touch', first.id);
+  }
+  // A refresh from elsewhere (another device, a worker) never rebuilds the
+  // record under the owner's cursor: what they are typing saves on blur, and
+  // the next refresh catches up.
+  if (_crm.open && !_crmEditing()) _crmDrawerRender();
+}
+
+function _crmEditing() {
+  const a = document.activeElement, d = document.getElementById('crm-drawer');
+  return !!(a && d && d.contains(a) && /^(INPUT|TEXTAREA|SELECT)$/.test(a.tagName));
+}
+
+// A crm_* write anywhere: reload what is on screen, once per burst.
+function _crmOnEvent() {
+  if (activeView !== 'crm') return;
+  clearTimeout(_crm.timer);
+  _crm.timer = setTimeout(_crmLoad, 400);
+}
+
+function _crmSearch(v) {
+  _crm.q = v.trim(); _crm.limit = _CRM_PAGE;
+  clearTimeout(_crm.timer);
+  // Outbound and Activity filter what is already loaded; the rest ask the server.
+  if (_crm.view === 'outbound' || _crm.view === 'activity') { _crmRender(); return; }
+  _crm.timer = setTimeout(_crmLoad, 250);
+}
+
+function _crmSet(kind, v) {
+  _crm.limit = _CRM_PAGE;
+  if (kind === 'view') {
+    if (v === 'approvals') v = 'outbound';
+    if (_crm.view !== v && _crm.open) _crmClose();
+    _crm.view = v; _crm.stage = '';
+    try { localStorage.setItem('amux_crm_view', v); } catch (e) { console.warn('[crm] could not remember the section', e); }
+  }
+  else if (kind === 'grade') _crm.grade = _crm.grade === v ? '' : v;
+  else if (kind === 'status') _crm.status = _crm.status === v ? '' : v;
+  else if (kind === 'stage') _crm.stage = _crm.stage === v ? '' : v;
+  else if (kind === 'ob') { _crm.ob.tab = v; if (_crm.open && _crm.open.kind === 'touch') _crmClose(); _crmRender(); _crmAutoOpen(); return; }
+  else if (kind === 'act') { _crm.act = _crm.act === v ? '' : v; _crmRender(); return; }
+  else if (kind === 'funnel') _crm.funnelBy = v;
+  _crmLoad();
+}
+
+function _crmAutoOpen() {
+  if (_crm.view !== 'outbound' || _crm.open || !_crmWide()) return;
+  const first = _crmObList()[0];
+  if (first) _crmOpen('touch', first.id);
+}
+
+function _crmGrade(g) { return '<span class="crm-grade" data-g="' + esc(g || '') + '" title="' + (g ? 'ICP grade ' + esc(g) : 'Not graded') + '">' + esc(g || '–') + '</span>'; }
+function _crmLabel(s) { return String(s || '').replace(/_/g, ' '); }
+function _crmToday() { const d = new Date(); return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0'); }
+function _crmInitials(name) {
+  const w = String(name || '?').trim().split(/\s+/).filter(Boolean);
+  return ((w[0] || '?')[0] + (w.length > 1 ? w[w.length - 1][0] : '')).toUpperCase();
+}
+function _crmAvatar(name) { return '<span class="crm-av" aria-hidden="true">' + esc(_crmInitials(name)) + '</span>'; }
+
+// ── Outbound: the drafts workers wrote, as one review queue ──
+// A draft is blocked when it cannot go out as it stands: its voice check
+// failed, or the person opted out, bounced or is do-not-contact. Same
+// predicate as the server's summary.blocked (api/crm_accounts.rs summary).
+function _crmVoice(t) {
+  let v = t.voice_check;
+  if (typeof v === 'string') { try { v = JSON.parse(v); } catch (_) { v = null; } }
+  return v || null;
+}
+function _crmBlockedWhy(t) {
+  if (t.status !== 'drafted') return '';
+  if (t.contact_unsubscribed_at) return 'They unsubscribed';
+  if (t.contact_bounced_at) return 'Their email bounced';
+  if (t.contact_status === 'do_not_contact') return 'Marked do not contact';
+  if (t.channel === 'email' && t.contact_email_check) {
+    let c = null;
+    try { c = JSON.parse(t.contact_email_check); } catch (e) { console.warn('[crm] unreadable email_check', e); }
+    if (c && c.ok === false) return 'Their address failed its check: ' + (c.why || '');
+  }
+  const v = _crmVoice(t);
+  // A worker that kept a draft past the voice check said why (voice_override): it comes to review.
+  if (v && v.ok === false && !v.override) return 'Voice: ' + ((v.problems || []).join('; ') || 'does not fit');
+  return '';
+}
+const _CRM_OB_TABS = [['pending', 'Pending'], ['blocked', 'Blocked'], ['history', 'History'], ['all', 'All touches']];
+const _CRM_DECIDED = ['approved', 'done', 'skipped', 'failed'];
+function _crmObIn(t, tab) {
+  if (tab === 'pending') return t.status === 'drafted' && !_crmBlockedWhy(t);
+  if (tab === 'blocked') return !!_crmBlockedWhy(t);
+  if (tab === 'history') return _CRM_DECIDED.includes(t.status);
+  return true;
+}
+function _crmSubject(t) {
+  const body = String(t.body || '');
+  const m = body.match(/^\s*subject:\s*(.+)$/im);
+  if (m) return m[1].trim();
+  // No subject (a DM, a comment): the first line that says something, past a greeting like "Hi Sam,".
+  const lines = body.split('\n').map(s => s.trim()).filter(Boolean);
+  const line = lines.find(l => !/^(hi|hey|hello|dear|yo|hiya|good (morning|afternoon|evening))\b[^.!?]{0,40}[,!.:]?$/i.test(l)) || lines[0];
+  return line ? (line.length > 80 ? line.slice(0, 79) + '…' : line) : (t.action + ' on ' + t.channel);
+}
+function _crmChannelName(c) { return ({ x: 'X', linkedin: 'LinkedIn', email: 'Email', github: 'GitHub', youtube: 'YouTube', tiktok: 'TikTok', sms: 'SMS', imessage: 'iMessage', whatsapp: 'WhatsApp', in_person: 'In person' })[c] || _crmLabel(c).replace(/^./, s => s.toUpperCase()); }
+const _CRM_STATUS_WORD = { planned: 'Planned', drafted: 'Pending', approved: 'Approved', done: 'Sent', skipped: 'Declined', failed: 'Failed' };
+function _crmTouchPill(t) {
+  const blocked = _crmBlockedWhy(t);
+  return '<span class="cx-pill ' + (blocked ? 'cx-bad' : (_CRM_TOUCH_PILL[t.status] || 'cx-idle')) + '">' + esc(blocked ? 'Blocked' : (_CRM_STATUS_WORD[t.status] || t.status)) + '</span>';
+}
+function _crmObList(tab) {
+  const all = _crm.data.outbound || [];
+  const q = _crm.q.toLowerCase(), ch = _crm.ob.channel;
+  return all.filter(t => _crmObIn(t, tab || _crm.ob.tab) && (!ch || t.channel === ch)
+    && (!q || [t.contact_name, t.account_name, t.body, t.channel, t.assignee, t.contact_email].join(' ').toLowerCase().includes(q)));
+}
+// The counts are the server's (summary covers every touch); the list is the first 1000.
+function _crmObCounts() {
+  const s = _crm.summary || {};
+  const to = s.to_approve || 0, bl = s.blocked || 0;
+  return { pending: Math.max(0, to - bl), blocked: bl, history: s.decided || 0, all: (_crm.data.outbound || []).length };
+}
+
+function _crmHeadHtml() {
+  const v = _CRM_VIEWS.find(x => x[0] === _crm.view) || _CRM_VIEWS[0];
+  let h = '<div class="crm-eyebrow">CRM / ' + esc(v[1]) + '</div><div class="crm-title-row"><h2 class="crm-title">' + esc(v[1]) + '</h2>'
+    + (_crm.view === 'outbound' ? '<span class="cx-pill cx-idle crm-rule" title="A worker drafts; nothing a person outside the company reads goes out until you approve it">You approve every send</span>' : '')
+    + '</div><div class="crm-sub">' + esc(v[3]) + '</div>';
+  if (_crm.view === 'outbound') {
+    const c = _crmObCounts();
+    const card = (tab, label, n, hint) => '<button class="crm-stat' + (_crm.ob.tab === tab ? ' on' : '') + '" data-v="' + tab + '" onclick="_crmSet(\'ob\',this.dataset.v)" title="' + esc(hint) + '">'
+      + '<span class="crm-stat-l">' + esc(label) + '</span><span class="crm-stat-n">' + esc(n) + '</span></button>';
+    h += '<div class="crm-stats">' + card('pending', 'Pending review', c.pending, 'Drafts ready for your approve')
+      + card('blocked', 'Needs attention', c.blocked, 'Drafts that cannot go out as they stand')
+      + card('history', 'Approval history', c.history, 'Touches you approved, declined, or a worker recorded')
+      + '</div>';
+  }
+  return h;
+}
+
+function _crmNavHtml() {
+  const s = _crm.summary || {};
+  const badge = { outbound: s.to_approve, followups: s.followups_due };
+  return '<div class="crm-nav-h">Relationships</div>' + _CRM_VIEWS.map(([id, label, glyph]) =>
+    '<button class="crm-nav-item' + (_crm.view === id ? ' on' : '') + '" data-v="' + id + '" onclick="_crmSet(\'view\',this.dataset.v)"' + (_crm.view === id ? ' aria-current="page"' : '') + '>'
+    + '<span class="crm-nav-g" aria-hidden="true">' + glyph + '</span><span class="crm-nav-l">' + esc(label) + '</span>'
+    + (badge[id] ? '<span class="crm-nav-n">' + esc(badge[id]) + '</span>' : '') + '</button>').join('')
+    + '<div class="crm-nav-foot">Workers draft, research and watch; you approve. <button class="crm-link" onclick="_crmSet(\'view\',\'activity\')">See their events</button></div>';
+}
+
+function _crmRender() {
+  const chips = document.getElementById('crm-chips'), list = document.getElementById('crm-list'), note = document.getElementById('crm-note');
+  if (!chips || !list) return;
+  const nav = document.getElementById('crm-nav'), head = document.getElementById('crm-head');
+  if (nav) nav.innerHTML = _crmNavHtml();
+  if (head) head.innerHTML = _crmHeadHtml();
+  const view = document.getElementById('crm-view');
+  if (view) view.dataset.view = _crm.view;
+  const s = _crm.summary || {};
+  const chip = (kind, v, label, on, n) => '<button class="cx-filter' + (on ? ' on' : '') + '" data-kind="' + kind + '" data-v="' + esc(v)
+    + '" onclick="_crmSet(this.dataset.kind,this.dataset.v)">' + esc(label) + (n != null ? '<span class="crm-chip-n">' + esc(n) + '</span>' : '') + '</button>';
+  // On a phone the rail is hidden and the sections are the first chips of the one row.
+  const vcount = { people: s.people, companies: s.companies, deals: s.deals, followups: s.followups_due || null, outbound: s.to_approve || null };
+  let h = _CRM_VIEWS.map(([id, label]) => chip('view', id, label, _crm.view === id, vcount[id] != null ? vcount[id] : null).replace('class="cx-filter', 'class="cx-filter crm-vchip')).join('')
+    + '<span class="crm-sep crm-vchip" aria-hidden="true"></span>';
+  if (_crm.view === 'outbound') {
+    const c = _crmObCounts();
+    h += _CRM_OB_TABS.map(([id, label]) => chip('ob', id, label, _crm.ob.tab === id, c[id])).join('');
+    const chans = [...new Set((_crm.data.outbound || []).map(t => t.channel))].sort();
+    h += '<select class="input crm-status" aria-label="Channel" onchange="_crm.ob.channel=this.value;_crmRender()"><option value="">All channels</option>'
+      + chans.map(c => '<option value="' + esc(c) + '"' + (_crm.ob.channel === c ? ' selected' : '') + '>' + esc(_crmChannelName(c)) + '</option>').join('') + '</select>';
+  }
+  if (_crm.view === 'funnel') {
+    const by = _crm.funnelBy || 'campaign';
+    h += chip('funnel', 'campaign', 'By campaign', by === 'campaign') + chip('funnel', 'signal', 'By signal', by === 'signal') + chip('funnel', 'sequence', 'By sequence', by === 'sequence') + chip('funnel', 'cohort', 'By cohort', by === 'cohort');
+  }
+  if (_crm.view === 'activity') {
+    const types = Object.entries((_crm.data.activity || {}).types || {}).sort((a, b) => b[1] - a[1]);
+    h += types.map(([t, n]) => chip('act', t, t.replace(/^crm\./, ''), _crm.act === t, n)).join('');
+  }
+  if (_crm.view === 'people' || _crm.view === 'companies') {
+    h += ['A', 'B', 'C', 'D'].map(g => chip('grade', g, 'ICP ' + g, _crm.grade === g)).join('');
+  }
+  // Status is one select, not six chips: the row stays short enough to read whole on a laptop.
+  if (_crm.view === 'people') h += '<select class="input crm-status" aria-label="Status" onchange="_crm.status=this.value;_crmLoad()">'
+    + '<option value="">Any status</option>' + _CRM_STATUSES.map(st => '<option value="' + st + '"' + (_crm.status === st ? ' selected' : '') + '>' + esc(_crmLabel(st)) + '</option>').join('') + '</select>';
+  if (_crm.view === 'deals') h += _CRM_STAGES.map(st => chip('stage', st, st, _crm.stage === st, (s.stages || {})[st] || null)).join('');
+  chips.innerHTML = h;
+  note.textContent = _crm.err;
+  const q = document.getElementById('crm-q');
+  if (q) q.placeholder = 'Search ' + ((_CRM_VIEWS.find(x => x[0] === _crm.view) || [])[1] || '').toLowerCase();
+  _crmDetailIdle();
+  const rows = _crm.data[_crm.view];
+  const sel = (kind, id) => _crm.open && _crm.open.kind === kind && _crm.open.id === id ? ' on' : '';
+  const row = (kind, id, inner, extra = '') => '<div class="crm-row' + sel(kind, id) + extra + '" role="button" tabindex="0" data-kind="' + kind + '" data-id="' + esc(id) + '"'
+    + ' onclick="_crmOpen(this.dataset.kind,this.dataset.id)" onkeydown="if(event.key===\'Enter\')_crmOpen(this.dataset.kind,this.dataset.id)">' + inner + '</div>';
+  const empty = (msg) => { list.innerHTML = '<div class="crm-empty">' + (_crm.err ? '' : msg) + '</div>'; };
+  const filtered = _crm.q || _crm.grade || _crm.status || _crm.stage;
+  if (_crm.view === 'outbound') {
+    const items = _crmObList();
+    if (!items.length) {
+      empty(_crm.q || _crm.ob.channel ? 'Nothing matches.' : _crm.ob.tab === 'pending' ? 'Nothing waiting for you. Workers put drafts here when a sequence step comes due.'
+        : _crm.ob.tab === 'blocked' ? 'Nothing blocked.' : 'Nothing yet.');
+      return;
+    }
+    const bulk = _crm.ob.tab === 'pending';
+    if (!_crm.sel) _crm.sel = new Set();
+    for (const id of [..._crm.sel]) if (!items.some(t => t.id === id)) _crm.sel.delete(id);
+    list.innerHTML = (bulk ? _crmBulkBar(items) : '') + items.map(t => row('touch', t.id, (bulk ? '<input type="checkbox" class="crm-pick" aria-label="Select" data-id="' + esc(t.id) + '"' + (_crm.sel.has(t.id) ? ' checked' : '') + ' onclick="event.stopPropagation()" onchange="_crmPick(this.dataset.id,this.checked)">' : '') + _crmAvatar(t.contact_name || t.account_name)
+      + '<div class="crm-main"><div class="crm-line"><span class="crm-name">' + esc(t.contact_name || t.account_name || 'Unknown') + '</span>'
+      + (t.contact_name && t.account_name ? '<span class="crm-meta crm-co">' + esc(t.account_name) + '</span>' : '') + '</div>'
+      + '<div class="crm-meta crm-subj">' + esc(_crmSubject(t)) + '</div>'
+      + '<div class="crm-meta">' + esc([_crmChannelName(t.channel) + (t.action && t.action !== t.channel ? ' ' + t.action : ''), t.due_date ? 'due ' + t.due_date : '', t.assignee ? 'by ' + t.assignee : ''].filter(Boolean).join(' · ')) + '</div></div>'
+      + _crmTouchPill(t), ' crm-obrow')).join('')
+      + (items.length >= 1000 ? '<div class="crm-meta crm-capnote">Showing the first 1000 touches.</div>' : '');
+    return;
+  }
+  if (_crm.view === 'funnel') { list.innerHTML = _crmFunnelHtml(rows); _crmFunnelBars(); return; }
+  if (_crm.view === 'activity') {
+    const d = rows || {};
+    const q = _crm.q.toLowerCase();
+    const evs = (d.events || []).filter(e => (!_crm.act || e.type === _crm.act) && (!q || (e.type + ' ' + _crmEventLine(e)).toLowerCase().includes(q)));
+    if (!evs.length) { empty(filtered || _crm.act ? 'Nothing matches.' : 'No CRM events yet. They appear as workers draft, the owner approves, people reply and watched pages change.'); return; }
+    list.innerHTML = evs.map(e => {
+      const who = (e.data || {}).contact_id || '';
+      return '<div class="crm-act' + (who ? '' : ' crm-act-static') + '"' + (who ? ' role="button" tabindex="0" data-id="' + esc(who) + '" onclick="_crmOpen(\'person\',this.dataset.id)"' : '') + '>'
+        + '<code class="crm-act-type">' + esc(e.type) + '</code><div class="crm-act-line">' + esc(_crmEventLine(e)) + '</div>'
+        + '<div class="crm-meta">' + esc(timeAgo(e.ts)) + '</div></div>';
+    }).join('') + ((d.total || 0) > (d.events || []).length ? '<div class="crm-meta crm-capnote">The newest ' + (d.events || []).length + ' of ' + d.total + ' events.</div>' : '')
+      + '<div class="crm-meta crm-capnote">A worker wakes on any of these with <code>amux subscribe</code>.</div>';
+    return;
+  }
+  if (_crm.view === 'followups') {
+    const d = rows || {};
+    const today = _crmToday();
+    const items = [...(d.fu || []).map(f => ({ kind: 'fu', date: f.follow_up_date, f })), ...(d.touches || []).map(t => ({ kind: 'touch', date: t.due_date || '', t }))]
+      .filter(x => !_crm.q || JSON.stringify(x).toLowerCase().includes(_crm.q.toLowerCase()))
+      .sort((a, b) => (a.date || '9999').localeCompare(b.date || '9999'));
+    if (!items.length) { empty(_crm.q ? 'Nothing matches.' : 'Nothing due. Follow-ups and approved touches waiting to be done land here.'); return; }
+    list.innerHTML = items.map(x => {
+      if (x.kind === 'fu') {
+        const f = x.f;
+        return row('person', f.id, '<div class="crm-main"><div class="crm-line"><span class="crm-tag">' + esc(f.follow_up_note || 'Follow up') + '</span>'
+          + '<span class="cx-pill ' + (f.follow_up_date <= today ? 'cx-bad' : 'cx-idle') + '">' + esc(f.follow_up_date) + '</span></div>'
+          + '<div class="crm-meta">' + esc([f.name, f.company].filter(Boolean).join(' · ')) + '</div></div>');
+      }
+      const t = x.t;
+      return '<div class="crm-row crm-furow" data-id="' + esc(t.id) + '"><div class="crm-main"><div class="crm-line"><span class="crm-tag">' + esc(_crmSubject(t)) + '</span>'
+        + (t.due_date ? '<span class="cx-pill ' + (t.due_date <= today ? 'cx-bad' : 'cx-idle') + '">' + esc(t.due_date) + '</span>' : '') + '</div>'
+        + '<div class="crm-meta">' + esc([t.contact_name || t.account_name, t.account_name && t.contact_name ? t.account_name : '', _crmChannelName(t.channel) + ' ' + t.action, t.assignee ? t.assignee + ' does it' : ''].filter(Boolean).join(' · ')) + '</div>'
+        + '<div class="crm-actions crm-actions-tight"><button class="btn" data-id="' + esc(t.id) + '" onclick="event.stopPropagation();_crmTouchDone(this.dataset.id)">Mark complete</button>'
+        + '<button class="btn" data-id="' + esc(t.contact_id) + '" onclick="event.stopPropagation();_crmOpen(\'person\',this.dataset.id)">Open person</button></div></div></div>';
+    }).join('');
+    return;
+  }
+  if (!rows || !rows.length) {
+    empty(filtered ? 'Nothing matches.' : _crm.view === 'sequences' ? 'No sequences yet. Make one with + New, or a worker makes one with amux crm sequence.'
+      : _crm.view === 'campaigns' ? 'No campaigns yet. Make one with + New: its goal, ICP and app, then put its sequences in it.' : 'Nothing here yet. Add one with + New, or ask a worker to.');
+    return;
+  }
+  if (_crm.view === 'campaigns') {
+    const q = _crm.q.toLowerCase();
+    const items = rows.filter(c => !q || [c.name, c.goal, c.use_case, c.icp].join(' ').toLowerCase().includes(q));
+    if (!items.length) { empty('Nothing matches.'); return; }
+    list.innerHTML = items.map(c => row('campaign', c.id, _crmAvatar(c.name)
+      + '<div class="crm-main"><div class="crm-line"><span class="crm-name">' + esc(c.name) + '</span>'
+      + '<span class="cx-pill ' + (_CRM_CAMPAIGN_PILL[c.status] || 'cx-idle') + '">' + esc(c.status) + '</span></div>'
+      + '<div class="crm-meta">' + esc([c.use_case, c.goal].filter(Boolean).join(' · ') || 'No goal yet') + '</div>'
+      + '<div class="crm-meta">' + esc([c.sequences + ' sequence' + (c.sequences === 1 ? '' : 's'), c.enrolled + ' enrolled', c.won ? c.won + ' won' : '',
+        c.won_amount_usd ? '$' + Number(c.won_amount_usd).toLocaleString() + ' signed' : '', c.starts ? (c.starts + (c.ends ? ' to ' + c.ends : '')) : ''].filter(Boolean).join(' · ')) + '</div></div>')).join('');
+    return;
+  }
+  if (_crm.view === 'people') {
+    list.innerHTML = rows.map(p => row('person', p.id, _crmAvatar(p.name)
+      + '<div class="crm-main"><div class="crm-line"><span class="crm-name">' + esc(p.name) + '</span>'
+      + (p.status ? '<span class="cx-pill cx-idle">' + esc(_crmLabel(p.status)) + '</span>' : '') + '</div>'
+      + '<div class="crm-meta">' + esc([p.role, p.account_name || p.company].filter(Boolean).join(' · ') || p.email || '') + '</div>'
+      + '<div class="crm-meta">' + esc([p.last_date ? 'last ' + p.last_date : 'no contact yet', p.next_followup ? 'follow up ' + p.next_followup : ''].filter(Boolean).join(' · ')) + '</div>'
+      + '</div>' + _crmGrade(p.icp_grade))).join('') + _crmMore(rows.length);
+  } else if (_crm.view === 'companies') {
+    list.innerHTML = rows.map(a => row('company', a.id, _crmAvatar(a.name)
+      + '<div class="crm-main"><div class="crm-line"><span class="crm-name">' + esc(a.name) + '</span>'
+      + (a.open_deals ? '<span class="cx-pill cx-warn">' + esc(a.open_deals) + ' open deal' + (a.open_deals > 1 ? 's' : '') + '</span>' : '') + '</div>'
+      + '<div class="crm-meta">' + esc([a.domain, a.industry, a.people + ' ' + (a.people === 1 ? 'person' : 'people')].filter(Boolean).join(' · ')) + '</div>'
+      + '</div>' + _crmGrade(a.icp_grade))).join('') + _crmMore(rows.length);
+  } else if (_crm.view === 'deals') {
+    const by = {};
+    for (const d of rows) (by[d.stage] = by[d.stage] || []).push(d);
+    list.innerHTML = _CRM_STAGES.filter(st => by[st]).map(st => '<div class="crm-stage-h">' + esc(st) + ' · ' + by[st].length + '</div>'
+      + by[st].map(d => row('deal', d.id, '<div class="crm-main"><div class="crm-line"><span class="crm-name">' + esc(d.title) + '</span>'
+        + '<span class="cx-pill cx-idle">' + esc(d.stage) + '</span>'
+        + (d.amount != null ? '<span class="cx-pill cx-ok">' + esc((d.currency || 'USD') + ' ' + Number(d.amount).toLocaleString()) + '</span>' : '') + '</div>'
+        + '<div class="crm-meta">' + esc([d.account_name, d.next_step, d.close_date ? 'close ' + d.close_date : ''].filter(Boolean).join(' · ')) + '</div></div>')).join('')).join('');
+  } else if (_crm.view === 'sequences') {
+    // Outbound sequences (api/crm_outbound.rs): who is in each and how it is going.
+    list.innerHTML = rows.map(q => '<div class="crm-row crm-seq" role="button" tabindex="0" data-kind="sequence" data-id="' + esc(q.id) + '" onclick="_crmOpen(\'sequence\',this.dataset.id)" onkeydown="if(event.key===\'Enter\')_crmOpen(\'sequence\',this.dataset.id)"><div class="crm-main"><div class="crm-line"><span class="crm-name crm-seq-name">' + esc(q.name) + '</span>'
+      + (q.active ? '<span class="cx-pill cx-warn">' + esc(q.active) + ' active</span>' : '')
+      + (q.replied ? '<span class="cx-pill cx-ok">' + esc(q.replied) + ' replied</span>' : '') + '</div>'
+      + (q.campaign_name ? '<div class="crm-meta">' + esc('Campaign: ' + q.campaign_name) + '</div>' : '')
+      + (q.goal ? '<div class="crm-seq-goal">' + esc(q.goal) + '</div>' : '')
+      + '<div class="crm-meta">' + esc(_crmSteps(q.steps)) + '</div>'
+      + '<div class="crm-meta">' + esc([q.enrolled + ' enrolled', q.assignee ? 'drafted by ' + q.assignee : '', 'reachability, the voice check and your approval before each touch'].filter(Boolean).join(' · ')) + '</div></div></div>').join('');
+  }
+}
+
+// One sentence per CRM event, from the fields event_subs.rs documents for it.
+function _crmEventLine(e) {
+  const d = e.data || {};
+  const who = d.contact_name || d.name || d.owner_name || d.account_name || '';
+  const ch = d.channel ? _crmChannelName(d.channel) + (d.action ? ' ' + d.action : '') : '';
+  switch (e.type) {
+    case 'crm.touch.approved': return [who, ch + ' approved', d.assignee ? d.assignee + ' does it' : ''].filter(Boolean).join(' · ');
+    case 'crm.touch.done': return [who, ch + ' ' + (d.status || 'done'), d.result].filter(Boolean).join(' · ');
+    case 'crm.touch.due': return [who, ch + ' due ' + (d.due_date || ''), d.next].filter(Boolean).join(' · ');
+    case 'crm.contact.replied': return [who + ' replied' + (d.channel ? ' on ' + _crmChannelName(d.channel) : ''), d.subject || d.snippet].filter(Boolean).join(' · ');
+    case 'crm.channel.changed': return [who, (d.kind || '') + ': ' + (d.summary || (d.n_added || 0) + ' new')].filter(Boolean).join(' · ');
+    case 'crm.signup': return [who + ' signed up', d.account_name, d.change || d.status].filter(Boolean).join(' · ');
+    case 'crm.contact.booked': return [who, 'booked a meeting'].filter(Boolean).join(' · ');
+    default: return who || Object.keys(d).slice(0, 4).join(', ');
+  }
+}
+
+// A full page means there may be more: one row asks for the next 200.
+function _crmMore(n) {
+  if (n < _crm.limit) return '';
+  const total = (_crm.summary || {})[_crm.view === 'companies' ? 'companies' : 'people'];
+  return '<button class="btn crm-more" onclick="_crm.limit+=_CRM_PAGE;_crmLoad()">Show ' + _CRM_PAGE + ' more'
+    + (total && !_crm.q && !_crm.grade && !_crm.status ? ' (' + n + ' of ' + total + ')' : '') + '</button>';
+}
+
+// The pane beside the list when nothing is open in it.
+function _crmDetailIdle() {
+  const pane = document.getElementById('crm-detail');
+  if (!pane || document.getElementById('crm-drawer')) return;
+  const hint = { outbound: 'Pick a draft to review it.', people: 'Pick a person to see their brief, channels and touches.', companies: 'Pick a company to see its fit, people and lookalikes.',
+    deals: 'Pick a deal.', campaigns: 'Pick a campaign to see its sequences, funnel and deals.', followups: 'Mark a touch complete, or open the person.', sequences: 'Workers enroll people; each step comes to Outbound for your approve.', activity: 'Tap an event to open the person.' }[_crm.view] || '';
+  pane.innerHTML = '<div class="crm-detail-idle">' + esc(hint) + '</div>';
+}
+
+// ── Channels and touches (the agent side: api/crm_agent.rs) ──
+const _CRM_KINDS = ['linkedin', 'x', 'instagram', 'website', 'careers', 'feed', 'news', 'email', 'phone', 'youtube', 'tiktok', 'github', 'sms', 'imessage', 'whatsapp', 'slack', 'telegram', 'discord', 'community', 'post', 'event', 'in_person', 'other'];
+const _CRM_ACTIONS = ['dm', 'comment', 'connect', 'email', 'follow', 'like', 'call', 'note', 'text', 'voicemail', 'letter', 'gift', 'meet', 'invite', 'intro', 'visit'];
+const _CRM_TOUCH_PILL = { planned: 'cx-idle', drafted: 'cx-warn', approved: 'cx-ok', done: 'cx-ok', skipped: 'cx-idle', failed: 'cx-bad' };
+
+function _crmChannels(list, ownerKind, ownerId) {
+  const rows = (list || []).map(c => {
+    const href = c.url ? (/^https?:\/\//i.test(c.url) ? c.url : 'https://' + c.url) : '';
+    const meta = [c.watch ? 'watched every ' + (c.check_every_min >= 60 ? Math.round(c.check_every_min / 60) + 'h' : c.check_every_min + 'm') + ' by ' + (c.how === 'fetch' ? 'amux' : 'a worker') : '',
+      c.last_changed_at ? 'changed ' + timeAgo(c.last_changed_at) : (c.last_checked_at ? 'checked ' + timeAgo(c.last_checked_at) : ''), c.last_error].filter(Boolean).join(' · ');
+    return '<div class="crm-ch"><span class="cx-pill cx-idle">' + esc(c.kind) + '</span>'
+      + (href ? '<a class="crm-link crm-ch-where" target="_blank" rel="noopener" href="' + esc(href) + '">' + esc(c.handle || c.url) + '</a>' : '<span class="crm-ch-where">' + esc(c.handle) + '</span>')
+      + '<label class="crm-ch-watch"><input type="checkbox" data-id="' + esc(c.id) + '"' + (c.watch ? ' checked' : '') + (c.url ? '' : ' disabled title="A url is needed to watch"')
+      + ' onchange="_crmWatch(this.dataset.id,this.checked)"> Watch</label>'
+      + (meta ? '<span class="crm-meta crm-ch-meta">' + esc(meta) + '</span>' : '') + '</div>';
+  }).join('');
+  return '<div class="cx-sec">Channels</div><div class="crm-stack">' + (rows || '<div class="crm-meta">None yet: add where to reach or watch them.</div>')
+    + '<div class="crm-form-row crm-form"><select id="crm-ch-kind" class="input" aria-label="Channel">' + _CRM_KINDS.map(k => '<option>' + k + '</option>').join('') + '</select>'
+    + '<input id="crm-ch-where" class="input" placeholder="URL or @handle" aria-label="URL or handle">'
+    + '<label class="crm-ch-watch"><input id="crm-ch-w" type="checkbox"> Watch</label>'
+    + '<button class="btn" data-kind="' + ownerKind + '" data-id="' + esc(ownerId) + '" onclick="_crmAddChannel(this.dataset.kind,this.dataset.id)">Add</button></div></div>';
+}
+
+async function _crmAddChannel(ownerKind, ownerId) {
+  const kind = document.getElementById('crm-ch-kind').value, where = document.getElementById('crm-ch-where').value.trim();
+  const watch = document.getElementById('crm-ch-w').checked;
+  if (!where) { showToast('Give a URL or handle', true); return; }
+  const isUrl = /[/.]/.test(where.replace(/^@/, ''));
+  try {
+    await _crmApi('/channels', { method: 'POST', body: JSON.stringify({ owner_kind: ownerKind, owner_id: ownerId, kind, watch, [isUrl ? 'url' : 'handle']: where }) });
+    showToast(watch ? 'Watching ' + kind : 'Channel added');
+    _crmDrawerRender();
+  } catch (e) { showToast('Not added: ' + e.message, true); }
+}
+
+async function _crmWatch(id, on) {
+  try { await _crmApi('/channels/' + encodeURIComponent(id), { method: 'PATCH', body: JSON.stringify({ watch: on }) }); showToast(on ? 'Watching' : 'Not watching'); }
+  catch (e) { showToast('Not changed: ' + e.message, true); }
+}
+
+// A touch: its channel and action, the text, who does it, and the owner's buttons.
+// "1 email · day 3 linkedin dm · day 7 post letter": a sequence's steps on one line.
+function _crmSteps(steps) {
+  let list = steps;
+  if (typeof list === 'string') { try { list = JSON.parse(list); } catch (_) { list = []; } }
+  return (list || []).map((x, i) => (i ? 'day ' + (x.day || 0) + ' ' : '') + x.channel + ' ' + x.action).join(' · ');
+}
+
+// The voice check of the text (api/crm_voice.rs; Ethan, 2026-11-24: "a voice
+// that we're able to capture and adhere to"): what broke, a worker's reason
+// for sending it anyway, and what the link check found.
+function _crmVoiceLine(t) {
+  let v = t.voice_check;
+  if (typeof v === 'string') { try { v = JSON.parse(v); } catch (_) { v = null; } }
+  if (!v || !t.body) return '';
+  const links = v.links || {};
+  const linkText = links.measured === true ? 'links: ' + (links.summary || links.checked + ' checked') : 'links not checked yet';
+  const head = v.ok ? 'Voice: fits' + (v.rule ? ' ' + v.rule : '') : 'Voice: ' + (v.problems || []).join('; ');
+  const slop = v.slop === true ? 'slop pass attested' : 'slop pass NOT attested';
+  return '<span class="crm-meta crm-voice' + (v.ok && v.slop === true ? '' : ' crm-voice-bad') + '">' + esc(head)
+    + (v.override ? ' · sent as written because: ' + esc(v.override) : '') + ' · ' + esc(linkText) + ' · ' + esc(slop) + '</span>';
+}
+
+function _crmTouchCard(t, withWho) {
+  const open = ['planned', 'drafted', 'approved'].includes(t.status);
+  const who = withWho ? '<button class="crm-link" data-id="' + esc(t.contact_id || t.account_id) + '" data-kind="' + (t.contact_id ? 'person' : 'company') + '" onclick="_crmOpen(this.dataset.kind,this.dataset.id)">' + esc(t.contact_name || t.account_name) + '</button> · ' : '';
+  return '<div class="crm-ix crm-touch" data-id="' + esc(t.id) + '"><span class="crm-ix-head">' + who + esc([t.channel, t.action, t.sequence ? t.sequence + ' step ' + t.step : '', t.due_date ? 'due ' + t.due_date : '', t.assignee ? 'by ' + t.assignee : ''].filter(Boolean).join(' · '))
+    + ' <span class="cx-pill ' + (_CRM_TOUCH_PILL[t.status] || 'cx-idle') + '">' + esc(t.status) + '</span></span>'
+    + (open && t.status !== 'approved'
+      ? '<textarea class="input crm-ta" aria-label="Touch text" data-id="' + esc(t.id) + '" onchange="_crmTouchText(this.dataset.id,this.value)">' + esc(t.body || '') + '</textarea>'
+      : (t.body ? '<span class="crm-ix-text">' + esc(t.body) + '</span>' : ''))
+    + _crmVoiceLine(t)
+    + (t.later_copy && t.later_copy.length && open ? '<span class="crm-meta">Approving it approves ' + t.later_copy.length + ' later step' + (t.later_copy.length === 1 ? '' : 's') + ' written for them</span>' : '')
+    // A worker writes result_url: only an http(s) link becomes a link (never javascript:).
+    + (t.result || t.result_url ? '<span class="crm-meta">' + esc(t.result || '') + (/^https?:\/\//i.test(t.result_url || '') ? ' · <a class="crm-link" target="_blank" rel="noopener" href="' + esc(t.result_url) + '">link</a>' : '') + '</span>' : '')
+    + (open ? '<div class="crm-actions">'
+      + (t.status === 'drafted' ? '<button class="btn primary" data-id="' + esc(t.id) + '" onclick="_crmTouchApprove(this.dataset.id)">Approve</button>' : '')
+      // An approved touch that happens off a screen (a call, a letter, a meeting) is recorded here.
+      + (t.status === 'approved' ? '<button class="btn" data-id="' + esc(t.id) + '" onclick="_crmTouchDone(this.dataset.id)">Done</button>' : '')
+      + '<button class="btn" data-id="' + esc(t.id) + '" onclick="_crmTouchSkip(this.dataset.id)">Skip</button></div>' : '')
+    + '</div>';
+}
+
+function _crmTouches(list, ownerKind, ownerId) {
+  const workers = (typeof sessions !== 'undefined' ? sessions : []).filter(s => !s.archived).map(s => s.name).sort();
+  const pref = workers.includes('gtm-engine') ? 'gtm-engine' : workers[0] || '';
+  return '<div class="cx-sec">Touches</div><div class="crm-stack">' + ((list || []).map(t => _crmTouchCard(t, false)).join('') || '<div class="crm-meta">No touches planned.</div>')
+    + '<div class="crm-form"><div class="crm-form-row"><select id="crm-t-ch" class="input" aria-label="Channel">' + _CRM_KINDS.map(k => '<option>' + k + '</option>').join('') + '</select>'
+    + '<select id="crm-t-act" class="input" aria-label="Action">' + _CRM_ACTIONS.map(k => '<option>' + k + '</option>').join('') + '</select>'
+    + '<input id="crm-t-due" class="input" type="date" aria-label="Due"></div>'
+    + '<div class="crm-form-row"><select id="crm-t-who" class="input" aria-label="Worker that does it">' + workers.map(w => '<option' + (w === pref ? ' selected' : '') + '>' + esc(w) + '</option>').join('') + '</select></div>'
+    + '<textarea id="crm-t-body" class="input crm-ta" placeholder="Text (optional: the worker can draft it)" aria-label="Touch text"></textarea>'
+    + '<button class="btn" data-kind="' + ownerKind + '" data-id="' + esc(ownerId) + '" onclick="_crmAddTouch(this.dataset.kind,this.dataset.id)">Plan touch</button></div></div>';
+}
+
+async function _crmAddTouch(ownerKind, ownerId) {
+  const v = (id) => (document.getElementById(id) || {}).value || '';
+  try {
+    await _crmApi('/touches', { method: 'POST', body: JSON.stringify({ [ownerKind === 'account' ? 'account_id' : 'contact_id']: ownerId, channel: v('crm-t-ch'), action: v('crm-t-act'),
+      due_date: v('crm-t-due'), assignee: v('crm-t-who'), body: v('crm-t-body') }) });
+    showToast('Touch planned');
+    _crmDrawerRender(); _crmLoad();
+  } catch (e) { showToast('Not planned: ' + e.message, true); }
+}
+
+async function _crmTouchText(id, body) {
+  try { await _crmApi('/touches/' + encodeURIComponent(id), { method: 'PATCH', body: JSON.stringify({ body }) }); showToast('Saved'); }
+  catch (e) { showToast('Not saved: ' + e.message, true); }
+}
+
+async function _crmTouchApprove(id) {
+  try {
+    const d = await _crmApi('/touches/' + encodeURIComponent(id) + '/approve', { method: 'POST' });
+    showToast('Approved' + (d.touch && d.touch.assignee ? ': ' + d.touch.assignee + ' does it now' : ''));
+    _crmLoad(); if (_crm.open) _crmDrawerRender();
+  } catch (e) { showToast('Not approved: ' + e.message, true); }
+}
+
+async function _crmTouchDone(id) {
+  try { await _crmApi('/touches/' + encodeURIComponent(id) + '/done', { method: 'POST', body: JSON.stringify({ result: 'done (recorded in the CRM tab)' }) }); }
+  catch (e) { showToast('Could not record it: ' + e.message, true); return; }
+  showToast('Recorded');
+  _crmLoad(); if (_crm.open) _crmDrawerRender();
+}
+
+async function _crmTouchSkip(id) {
+  try { await _crmApi('/touches/' + encodeURIComponent(id), { method: 'PATCH', body: JSON.stringify({ status: 'skipped' }) }); showToast('Skipped'); _crmLoad(); if (_crm.open) _crmDrawerRender(); }
+  catch (e) { showToast('Not skipped: ' + e.message, true); }
+}
+
+// ── One draft under review (the Outbound pane) ──
+// What it says, who it is for (the person's brief: api/crm_outbound.rs brief),
+// where it sits in its sequence, and the checks it passed. The buttons decide;
+// after a decision the next draft opens, and its buttons stay off for a moment
+// so a double tap cannot decide it too.
+const _CRM_SETTLE_MS = 700;
+function _crmTouchById(id) { return (_crm.data.outbound || []).find(t => t.id === id) || ((_crm.data.followups || {}).touches || []).find(t => t.id === id); }
+
+// The later steps written for this person (crm_outbound `copy`): approving
+// this touch approves them as written, each sent on its own day.
+function _crmLaterCopyHtml(t) {
+  const later = t.later_copy || [];
+  if (!later.length) return '';
+  return '<section class="crm-card crm-later"><div class="crm-card-h">Approving this also approves ' + later.length + ' later step' + (later.length === 1 ? '' : 's') + ', as written</div>'
+    + later.map(x => '<div class="crm-meta">Step ' + esc(String(x.step)) + '</div><div class="crm-ix-text crm-msg">' + esc(x.body || '') + '</div>').join('')
+    + '<div class="crm-meta crm-wrap">Each goes out on its own day, from the same inbox, and stops if they reply.</div></section>';
+}
+
+async function _crmTouchHtml(t) {
+  let brief = null;
+  if (t.contact_id) { try { brief = await _crmApi('/contacts/' + encodeURIComponent(t.contact_id) + '/brief'); } catch (e) { console.warn('[crm] brief failed', e); } }
+  const v = _crmVoice(t), blocked = _crmBlockedWhy(t);
+  const seq = (_crm.seqs || []).find(s => s.id === t.sequence);
+  let steps = seq && seq.steps; if (typeof steps === 'string') { try { steps = JSON.parse(steps); } catch (_) { steps = []; } }
+  const person = (brief && brief.person) || {}, company = (brief && brief.company) || {};
+  const open = t.status === 'drafted' || t.status === 'planned';
+  const settling = Date.now() < _crm.settleUntil;
+  const dis = (_crm.busy || settling) ? ' disabled' : '';
+  const editing = _crm.editing === t.id;
+  const chk = (ok, label, why) => '<span class="crm-check ' + (ok === true ? 'ok' : ok === false ? 'bad' : 'unk') + '"' + (why ? ' title="' + esc(why) + '"' : '') + '>'
+    + (ok === true ? '✓ ' : ok === false ? '✕ ' : '? ') + esc(label) + '</span>';
+  let h = '<div class="cx-drawer crm-touch-detail" role="dialog" aria-label="' + esc(_crmSubject(t)) + '"><div class="cx-dhead crm-dhead">'
+    + _crmTouchPill(t) + '<span class="cx-pill cx-idle">' + esc(_crmChannelName(t.channel)) + (t.action && t.action !== t.channel ? ' ' + esc(t.action) : '') + '</span>'
+    + '<span class="crm-dspacer"></span><button class="cx-x" aria-label="Close" onclick="_crmClose()">&#x2715;</button></div><div class="cx-dbody">';
+  h += '<button class="btn crm-back" onclick="_crmClose()">&#x2039; All drafts</button>';
+  h += '<h3 class="crm-dtitle">' + esc(_crmSubject(t)) + '</h3>';
+  h += '<div class="crm-meta crm-dmeta">' + esc([t.contact_name || t.account_name, t.account_name && t.contact_name ? t.account_name : '', t.due_date ? 'due ' + t.due_date : '', t.created ? 'drafted ' + timeAgo(t.created) : ''].filter(Boolean).join(' · ')) + '</div>';
+  if (blocked) h += '<div class="crm-blocked">' + esc(blocked) + '. ' + (v && v.ok === false ? 'Edit the draft, or ask its worker to redraft.' : 'It cannot go out; decline it so the worker moves on.') + '</div>';
+  // The message.
+  h += '<section class="crm-card"><div class="crm-card-h">Message preview</div>'
+    + (editing ? '<textarea id="crm-edit-body" class="input crm-ta crm-ta-tall" aria-label="Draft text">' + esc(t.body || '') + '</textarea>'
+      : '<div class="crm-ix-text crm-msg">' + esc(t.body || '(no text yet: its worker drafts it)') + '</div>')
+    + (t.target_url ? '<div class="crm-meta">Goes to <a class="crm-link" target="_blank" rel="noopener" href="' + esc(/^https?:\/\//i.test(t.target_url) ? t.target_url : '#') + '">' + esc(t.target_url) + '</a></div>' : '')
+    + (t.result ? '<div class="crm-meta">' + esc(t.result) + '</div>' : '')
+    + (t.mailbox ? '<div class="crm-meta crm-wrap">Goes out from ' + esc(t.mailbox) + '</div>' : '') + '</section>';
+  h += _crmLaterCopyHtml(t);
+  // Who it is for.
+  const tags = [person.icp_grade ? 'ICP ' + person.icp_grade : (company.icp_grade ? 'ICP ' + company.icp_grade : ''), person.status ? _crmLabel(person.status) : '', person.role, person.source ? 'from ' + person.source : ''].filter(Boolean);
+  const last = brief && brief.last_inbound && brief.last_inbound.date ? brief.last_inbound : null;
+  const signal = brief && (brief.signals || [])[0];
+  h += '<section class="crm-card"><div class="crm-card-h">Contact brief</div>'
+    + '<div class="crm-brief-who">' + esc([t.contact_name || t.account_name, person.role, company.name || t.account_name].filter(Boolean).join(' · ')) + (t.contact_email ? ' · ' + esc(t.contact_email) : '') + '</div>'
+    + (person.notes ? '<div class="crm-ix-text crm-brief-notes">' + esc(String(person.notes).slice(0, 400)) + (String(person.notes).length > 400 ? '…' : '') + '</div>' : '')
+    + (company.icp_reasons || person.icp_reasons ? '<div class="crm-meta crm-wrap">Fit: ' + esc(person.icp_reasons || company.icp_reasons) + '</div>' : '')
+    + (last ? '<div class="crm-meta crm-wrap">Last heard from them ' + esc(last.date) + (last.subject ? ': ' + esc(last.subject) : '') + '</div>' : '')
+    + (signal ? '<div class="crm-meta crm-wrap">Recent signal: ' + esc((signal.kind || '') + ' ' + (signal.summary || '')) + '</div>' : '')
+    + (tags.length ? '<div class="crm-tags">' + tags.map(x => '<span class="crm-tag">' + esc(x) + '</span>').join('') + '</div>' : '')
+    + (t.contact_id ? '<div class="crm-actions crm-actions-tight"><button class="btn" data-id="' + esc(t.contact_id) + '" onclick="_crmOpen(\'person\',this.dataset.id)">Open person</button>'
+      + (person.account_id ? '<button class="btn" data-id="' + esc(person.account_id) + '" onclick="_crmOpen(\'company\',this.dataset.id)">Open company</button>' : '') + '</div>' : '')
+    + '</section>';
+  // Where it sits and what it passed.
+  const reach = brief && brief.can_reach;
+  const links = v && v.links;
+  h += '<section class="crm-card"><div class="crm-card-h">Sequence and checks</div>'
+    + '<div class="crm-meta crm-wrap">' + esc([seq ? seq.name : (t.sequence || 'One-off touch'), t.step ? 'Step ' + t.step + (steps && steps.length ? ' of ' + steps.length : '') : '', t.assignee ? 'drafted by ' + t.assignee : ''].filter(Boolean).join(' · ')) + '</div>'
+    + '<div class="crm-checks">'
+    + chk(v ? v.ok === true : null, v ? (v.ok ? (v.rule || v.voice || 'Voice') + ' passed' : 'Voice: ' + ((v.problems || []).join('; ') || 'does not fit')) : 'Voice not checked', v ? '' : 'This draft was written before the voice check, or with no text')
+    + chk(v ? v.slop === true : null, v && v.slop === true ? 'Slop pass attested' : 'Slop pass not attested')
+    + (links ? chk(links.measured === true ? !/broken|fail|dead/i.test(links.summary || '') : null, links.measured === true ? 'Links: ' + (links.summary || links.checked + ' checked') : 'Links not checked') : '')
+    + chk(reach ? reach.ok === true : null, reach ? (reach.ok ? 'Channel verified' : 'Cannot reach') : 'Reach not checked', reach && !reach.ok ? reach.why : '')
+    + '</div>' + (v && v.override ? '<div class="crm-meta crm-wrap">Sent as written because: ' + esc(v.override) + '</div>' : '') + '</section>';
+  // The decision: a footer under the scrolling record, so it is always in reach.
+  h += '</div>';
+  let foot = '';
+  if (open) {
+    const id = esc(t.id);
+    foot += '<div class="crm-actions crm-decide">'
+      + (editing
+        ? '<button class="btn primary" data-id="' + id + '" onclick="_crmSaveDraft(this.dataset.id)"' + dis + '>Save draft</button><button class="btn" onclick="_crm.editing=\'\';_crmDrawerRender()">Cancel</button>'
+        : (t.status === 'drafted' ? '<button class="btn primary crm-approve" data-id="' + id + '" onclick="_crmDecide(this.dataset.id,\'approve\')"' + (blocked ? ' disabled title="' + esc(blocked) + '"' : dis) + '>&#x2713; Approve<span class="crm-long"> touch</span></button>' : '')
+          + '<button class="btn" data-id="' + id + '" onclick="_crm.editing=this.dataset.id;_crmDrawerRender()"' + dis + '>Edit<span class="crm-long"> draft</span></button>'
+          + '<button class="btn" data-id="' + id + '" onclick="_crmDecide(this.dataset.id,\'decline\')"' + dis + '>Decline</button>'
+          + (t.assignee ? '<button class="btn" data-id="' + id + '" onclick="_crmRedraft(this.dataset.id)"' + dis + ' title="Ask ' + esc(t.assignee) + ' to redraft it, with your note">Redraft</button>' : ''))
+      + '</div>';
+  } else if (t.status === 'approved') {
+    foot += '<div class="crm-decide"><div class="crm-meta crm-wrap">Approved' + (t.approved_at ? ' ' + esc(timeAgo(t.approved_at)) : '')
+      + (t.send_via ? '; amux sends it by ' + esc(_crmChannelName(t.send_via)) + (t.due_date ? ' on ' + esc(t.due_date) : '') + '.' : (t.assignee ? '; ' + esc(t.assignee) + ' does it and records it done.' : '.')) + '</div>'
+      + '<div class="crm-actions crm-actions-tight"><button class="btn" data-id="' + esc(t.id) + '" onclick="_crmTouchDone(this.dataset.id)">Mark complete</button></div></div>';
+  } else {
+    foot += '<div class="crm-decide"><div class="crm-meta crm-wrap">' + esc((_CRM_STATUS_WORD[t.status] || t.status) + (t.done_at ? ' ' + timeAgo(t.done_at) : '') + (t.approved_by ? ' · approved by ' + t.approved_by : '')) + '</div></div>';
+  }
+  return h + foot + '</div>';
+}
+
+// The next draft in the list after this one (or before it, at the end).
+function _crmNextAfter(id) {
+  const list = _crmObList();
+  const i = list.findIndex(t => t.id === id);
+  if (i < 0) return '';
+  return (list[i + 1] || list[i - 1] || {}).id || '';
+}
+
+async function _crmDecide(id, how) {
+  if (_crm.busy) return;
+  if (Date.now() < _crm.settleUntil) { console.info('[crm] crm_decide_ignored_after_advance', id); return; }
+  let reason = '';
+  if (how === 'decline') {
+    const r = await showPrompt('Decline this draft? Say why if you like: its worker reads it.', 'Why (optional)');
+    if (r === null) return;
+    reason = String(r || '').trim();
+  }
+  const next = _crmNextAfter(id);
+  _crm.busy = true; _crmDrawerRender();
+  try {
+    if (how === 'approve') {
+      const d = await _crmApi('/touches/' + encodeURIComponent(id) + '/approve', { method: 'POST' });
+      showToast('Approved' + (d.touch && d.touch.assignee ? ': ' + d.touch.assignee + ' does it now' : ''));
+    } else {
+      await _crmApi('/touches/' + encodeURIComponent(id), { method: 'PATCH', body: JSON.stringify({ status: 'skipped', result: 'declined by the owner' + (reason ? ': ' + reason : '') }) });
+      showToast('Declined');
+    }
+  } catch (e) {
+    _crm.busy = false;
+    showToast((how === 'approve' ? 'Not approved: ' : 'Not declined: ') + e.message, true);
+    _crmDrawerRender();
+    return;
+  }
+  _crm.busy = false; _crm.editing = '';
+  const t = _crmTouchById(id);
+  if (t) t.status = how === 'approve' ? 'approved' : 'skipped';
+  if (_crm.view === 'outbound' && next) { _crm.settleUntil = Date.now() + _CRM_SETTLE_MS; _crm.open = { kind: 'touch', id: next }; setTimeout(() => { if (_crm.open && _crm.open.id === next) _crmDrawerRender(); }, _CRM_SETTLE_MS + 20); }
+  else _crmClose();
+  _crmRender();
+  if (_crm.open) _crmDrawerRender();
+  _crmLoad();
+}
+
+async function _crmSaveDraft(id) {
+  const ta = document.getElementById('crm-edit-body');
+  if (!ta) return;
+  try {
+    const d = await _crmApi('/touches/' + encodeURIComponent(id), { method: 'PATCH', body: JSON.stringify({ body: ta.value }) });
+    _crm.editing = '';
+    const t = _crmTouchById(id);
+    if (t) { t.body = ta.value; if (d && d.touch) Object.assign(t, d.touch); }
+    showToast('Draft saved');
+    _crmLoad();
+  } catch (e) {
+    // A voice refusal names what broke; the text stays in the box to fix.
+    showToast('Not saved: ' + e.message, true);
+  }
+}
+
+// Agentic loop: the owner's note goes to the worker that wrote the draft.
+async function _crmRedraft(id) {
+  const t = _crmTouchById(id);
+  if (!t || !t.assignee) return;
+  const note = await showPrompt('What should ' + t.assignee + ' change?', 'Shorter, mention their recent post, ...');
+  if (note === null || !String(note).trim()) return;
+  const text = 'Redraft CRM touch ' + t.id + ' (' + _crmChannelName(t.channel) + ' ' + t.action + ' to ' + (t.contact_name || t.account_name) + '). The owner says: ' + String(note).trim()
+    + '\nRead the person first (GET /api/crm/contacts/' + t.contact_id + '/brief), then PATCH /api/crm/touches/' + t.id + ' with the new body. It comes back to the owner for approval.';
+  try {
+    const r = await _directInteractionFetch(API + '/api/sessions/' + encodeURIComponent(t.assignee) + '/send', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ text }) });
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok || d.ok === false) throw new Error(d.error || ('HTTP ' + r.status));
+    showToast(String(d.message || '').startsWith('queued') ? 'Queued for ' + t.assignee : 'Sent to ' + t.assignee);
+  } catch (e) { showToast('Not sent: ' + e.message, true); }
+}
+
+// A person's sequences: enroll them in one (the sequence's worker drafts each step).
+function _crmEnrollHtml(personId, seqs, inSeqs) {
+  const have = new Set((inSeqs || []).map(s => s.sequence_id));
+  const opts = (seqs || []).filter(s => !have.has(s.id));
+  const cur = (inSeqs || []).map(s => '<div class="crm-meta">' + esc(s.name + ' · ' + s.status + (s.step ? ' · step ' + s.step : '')) + '</div>').join('');
+  return '<div class="cx-sec">Sequences</div><div class="crm-stack">' + (cur || '<div class="crm-meta">Not in a sequence.</div>')
+    + (opts.length ? '<div class="crm-form-row crm-form"><select id="crm-enroll-seq" class="input" aria-label="Sequence">' + opts.map(s => '<option value="' + esc(s.id) + '">' + esc(s.name) + '</option>').join('') + '</select>'
+      + '<button class="btn" data-id="' + esc(personId) + '" onclick="_crmEnroll(this.dataset.id)">Enroll in sequence</button></div>' : '') + '</div>';
+}
+
+async function _crmEnroll(personId) {
+  const sid = (document.getElementById('crm-enroll-seq') || {}).value;
+  if (!sid) return;
+  try {
+    const d = await _crmApi('/sequences/' + encodeURIComponent(sid) + '/enroll', { method: 'POST', body: JSON.stringify({ contact_ids: [personId] }) });
+    const n = (d.enrolled || []).length;
+    const skipped = (d.skipped || []).map(x => x.why || x.reason || x.verdict).filter(Boolean);
+    showToast(n ? 'Enrolled: the first step comes to Outbound for your approve' : 'Not enrolled' + (skipped.length ? ': ' + skipped.join('; ') : ''), !n);
+    _crmDrawerRender(); _crmLoad();
+  } catch (e) { showToast('Not enrolled: ' + e.message, true); }
+}
+
+function _crmOpen(kind, id) {
+  if (!(_crm.open && _crm.open.kind === kind && _crm.open.id === id)) _crm.editing = '';
+  _crm.open = { kind, id };
+  _crmMarkOpen();
+  _crmDrawerRender();
+}
+function _crmClose() {
+  _crm.open = null; _crm.editing = '';
+  const el = document.getElementById('crm-drawer'); if (el) el.remove();
+  _crmMarkOpen();
+  _crmDetailIdle();
+}
+// The open record's row reads as selected, without rebuilding the list.
+function _crmMarkOpen() {
+  const o = _crm.open;
+  document.querySelectorAll('#crm-list .crm-row.on').forEach(r => r.classList.remove('on'));
+  if (!o) return;
+  const r = [...document.querySelectorAll('#crm-list .crm-row')].find(x => x.dataset.kind === o.kind && x.dataset.id === o.id);
+  if (r) r.classList.add('on');
+}
+
+// On a desktop the record lives in the pane beside the list; on a phone it
+// opens over the list. Same element id either way.
+function _crmDrawerEl() {
+  let el = document.getElementById('crm-drawer');
+  const wide = _crmPaneOn(), pane = document.getElementById('crm-detail');
+  if (el && el.classList.contains('crm-pane') !== (wide && !!pane)) { el.remove(); el = null; }
+  if (!el) {
+    el = document.createElement('div');
+    el.id = 'crm-drawer';
+    el.onkeydown = (e) => { if (e.key === 'Escape') _crmClose(); };
+    el.tabIndex = -1;
+    if (wide && pane) {
+      el.className = 'crm-pane';
+      pane.innerHTML = '';
+      pane.appendChild(el);
+    } else {
+      el.className = 'cx-drawer-wrap';
+      el.onclick = (e) => { if (e.target === el) _crmClose(); };
+      document.body.appendChild(el);
+      el.focus();
+    }
+  }
+  return el;
+}
+
+// Contact links: mail, phone, LinkedIn, X, website. Each opens the app for it.
+function _crmContactLinks(o) {
+  const out = [];
+  if (o.email) out.push('<a class="btn" href="mailto:' + esc(o.email) + '">Email</a>');
+  if (o.phone) out.push('<a class="btn" href="tel:' + esc(String(o.phone).replace(/[^\d+]/g, '')) + '">Call</a>');
+  const web = (u) => /^https?:\/\//i.test(u) ? u : 'https://' + u;
+  if (o.linkedin) out.push('<a class="btn" target="_blank" rel="noopener" href="' + esc(web(o.linkedin)) + '">LinkedIn</a>');
+  if (o.twitter) out.push('<a class="btn" target="_blank" rel="noopener" href="' + esc(web(/^@/.test(o.twitter) ? 'x.com/' + o.twitter.slice(1) : o.twitter)) + '">X</a>');
+  if (o.website || o.domain) out.push('<a class="btn" target="_blank" rel="noopener" href="' + esc(web(o.website || o.domain)) + '">Website</a>');
+  return out.join('');
+}
+
+// An editable field: saved on change, by PATCH to `path`.
+function _crmField(label, key, value, path, type = 'text') {
+  const id = 'crmf-' + key;
+  return '<dt><label for="' + id + '">' + esc(label) + '</label></dt><dd><input id="' + id + '" class="input" type="' + type + '" value="' + esc(value || '')
+    + '" data-path="' + esc(path) + '" data-key="' + key + '" onchange="_crmSave(this.dataset.path,this.dataset.key,this.value)"></dd>';
+}
+
+async function _crmSave(path, key, value) {
+  try {
+    await _crmApi(path, { method: 'PATCH', body: JSON.stringify({ [key]: value }) });
+    showToast('Saved');
+    _crmLoad();
+  } catch (e) { showToast('Not saved: ' + e.message, true); }
+}
+
+function _crmGradePicker(path, g, reasons) {
+  return '<div class="cx-sec">ICP grade</div><div class="crm-grades">'
+    + ['A', 'B', 'C', 'D', ''].map(x => '<button class="cx-filter' + ((g || '') === x ? ' on' : '') + '" data-path="' + esc(path) + '" data-g="' + x
+      + '" onclick="_crmSave(this.dataset.path,\'icp_grade\',this.dataset.g)">' + (x || 'None') + '</button>').join('') + '</div>'
+    + '<textarea class="input crm-ta" aria-label="Why this grade" placeholder="Why this grade" data-path="' + esc(path)
+    + '" onchange="_crmSave(this.dataset.path,\'icp_reasons\',this.value)">' + esc(reasons || '') + '</textarea>';
+}
+
+function _crmLookalikes(list, fromId) {
+  const rows = (list || []).map(l => '<div class="crm-row" role="button" tabindex="0" data-id="' + esc(l.id) + '" onclick="_crmOpen(\'company\',this.dataset.id)">'
+    + _crmGrade(l.icp_grade) + '<div class="crm-main"><span class="crm-name">' + esc(l.name) + '</span>'
+    + '<span class="crm-meta">' + esc([l.domain, l.score ? Math.round(l.score * 100) + '% alike' : '', l.reason].filter(Boolean).join(' · ')) + '</span></div></div>').join('');
+  return '<div class="cx-sec">Lookalikes</div><div class="crm-stack">' + (rows || '<div class="crm-meta">None yet. Add one, or ask a worker to find companies like this one.</div>')
+    + '<div class="crm-form-row crm-form"><input id="crm-look-name" class="input" placeholder="Company like this (name)" aria-label="Lookalike company name">'
+    + '<input id="crm-look-domain" class="input" placeholder="domain.com" aria-label="Lookalike domain">'
+    + '<button class="btn" data-from="' + esc(fromId) + '" onclick="_crmAddLookalike(this.dataset.from)">Add lookalike</button></div></div>';
+}
+
+async function _crmAddLookalike(fromId) {
+  const name = (document.getElementById('crm-look-name') || {}).value || '';
+  const domain = (document.getElementById('crm-look-domain') || {}).value || '';
+  if (!name.trim()) { showToast('Name the company', true); return; }
+  try {
+    let toId;
+    try { toId = (await _crmApi('/accounts', { method: 'POST', body: JSON.stringify({ name, domain, status: 'lead', source: 'lookalike:' + fromId }) })).id; }
+    catch (e) { if (e.status === 409 && e.data && e.data.id) toId = e.data.id; else throw e; }
+    await _crmApi('/lookalikes', { method: 'POST', body: JSON.stringify({ kind: 'account', from_id: fromId, to_id: toId, score: 0.7, reason: 'added by the owner' }) });
+    showToast('Lookalike added');
+    _crmDrawerRender(); _crmLoad();
+  } catch (e) { showToast('Not added: ' + e.message, true); }
+}
+
+function _crmTimeline(items) {
+  return '<div class="cx-sec">Activity</div><div class="crm-stack">' + ((items || []).map(i => '<div class="crm-ix"><span class="crm-ix-head">'
+    + esc([i.date, i.type, i.direction, i.contact_name].filter(Boolean).join(' · ')) + (i.intent ? ' <span class="cx-pill ' + (_CRM_INTENT_PILL[i.intent] || 'cx-idle') + '" title="' + esc(i.intent_why || '') + '">' + esc(_crmLabel(i.intent)) + '</span>' : '') + '</span>'
+    + (i.subject ? '<span class="crm-ix-text"><b>' + esc(i.subject) + '</b></span>' : '')
+    + '<span class="crm-ix-text">' + esc(i.notes || '') + '</span>'
+    + (i.follow_up_date ? '<span class="crm-meta">Follow up ' + esc(i.follow_up_date) + (i.follow_up_note ? ': ' + esc(i.follow_up_note) : '') + '</span>' : '')
+    + '</div>').join('') || '<div class="crm-meta">No activity yet.</div>') + '</div>';
+}
+
+function _crmLogForm(contactId) {
+  return '<div class="cx-sec">Log</div><div class="crm-form">'
+    + '<div class="crm-form-row"><select id="crm-ix-type" class="input" aria-label="Kind">' + _CRM_TYPES.map(t => '<option>' + t + '</option>').join('') + '</select>'
+    + '<input id="crm-ix-fu" class="input" type="date" aria-label="Follow up on"></div>'
+    + '<textarea id="crm-ix-notes" class="input crm-ta" placeholder="What happened" aria-label="What happened"></textarea>'
+    + '<input id="crm-ix-funote" class="input" placeholder="Follow-up note (optional)" aria-label="Follow-up note">'
+    + '<button class="btn primary" data-id="' + esc(contactId) + '" onclick="_crmLog(this.dataset.id)">Log it</button></div>';
+}
+
+async function _crmLog(contactId) {
+  const v = (id) => (document.getElementById(id) || {}).value || '';
+  if (!v('crm-ix-notes').trim() && !v('crm-ix-fu')) { showToast('Say what happened, or set a follow-up', true); return; }
+  try {
+    await _crmApi('/contacts/' + encodeURIComponent(contactId) + '/interactions', { method: 'POST',
+      body: JSON.stringify({ type: v('crm-ix-type'), notes: v('crm-ix-notes'), follow_up_date: v('crm-ix-fu'), follow_up_note: v('crm-ix-funote') }) });
+    showToast('Logged');
+    _crmDrawerRender(); _crmLoad();
+  } catch (e) { showToast('Not logged: ' + e.message, true); }
+}
+
+// Hand a person or company to a worker: research, grade, find lookalikes, draft outreach.
+function _crmAskForm(kind, id, name) {
+  const workers = (typeof sessions !== 'undefined' ? sessions : []).filter(s => !s.archived).map(s => s.name).sort();
+  const pref = workers.includes('gtm-engine') ? 'gtm-engine' : workers[0] || '';
+  return '<div class="cx-sec">Ask a worker</div><div class="crm-form"><select id="crm-ask-w" class="input" aria-label="Worker">'
+    + workers.map(w => '<option' + (w === pref ? ' selected' : '') + '>' + esc(w) + '</option>').join('') + '</select>'
+    + '<textarea id="crm-ask-t" class="input crm-ta" aria-label="What to ask">' + esc('For CRM ' + kind + ' ' + id + ' (' + name + '): research them, set the ICP grade with reasons (PATCH /api/crm/' + (kind === 'company' ? 'accounts' : 'contacts') + '/' + id + '), and add lookalike companies (POST /api/crm/lookalikes).') + '</textarea>'
+    + '<button class="btn" onclick="_crmAsk()">Send</button></div>';
+}
+
+async function _crmAsk() {
+  const w = (document.getElementById('crm-ask-w') || {}).value, text = (document.getElementById('crm-ask-t') || {}).value || '';
+  if (!w || !text.trim()) return;
+  try {
+    const r = await _directInteractionFetch(API + '/api/sessions/' + encodeURIComponent(w) + '/send', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ text }) });
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok || d.ok === false) throw new Error(d.error || ('HTTP ' + r.status));
+    showToast(String(d.message || '').startsWith('queued') ? 'Queued for ' + w : 'Sent to ' + w);
+  } catch (e) { showToast('Not sent: ' + e.message, true); }
+}
+
+// The top of a record: who this is and how to reach them, in a few lines,
+// before the fields. Reach is the contact fields and channels; watch is what
+// amux or a worker checks for news.
+const _CRM_LOST_REASONS = ['no_budget', 'no_need', 'timing', 'competitor', 'no_response', 'other'];
+const _CRM_INTENT_PILL = { interested: 'cx-ok', book_later: 'cx-warn', objection: 'cx-warn', not_interested: 'cx-bad', referral: 'cx-ok' };
+
+// The address check before a first cold email (api/crm_close.rs check_email).
+function _crmEmailCheckLine(raw) {
+  if (!raw) return '';
+  let c = null;
+  try { c = JSON.parse(raw); } catch (e) { console.warn('[crm] unreadable email_check', e); return ''; }
+  if (!c) return '';
+  if (c.ok === false) return 'Address failed its check: ' + (c.why || '');
+  return 'Address checked' + (c.role ? ' (a role address)' : '') + (c.measured === false ? ', mail server not looked up' : '');
+}
+
+// The funnel (GET /api/crm/funnel, contract crm.funnel.v1): each group's steps
+// with the share that moved on, and what it won.
+function _crmFunnelHtml(d) {
+  if (d && d.measured === false) return '<div class="crm-empty">The funnel could not be read: ' + esc(d.why_unmeasured || '') + '</div>';
+  const groups = (d && d.groups) || [];
+  if (!groups.length) return '<div class="crm-empty">Nobody enrolled yet. Enroll people in a sequence and the funnel fills as they move.</div>';
+  const steps = [['enrolled', 'Enrolled', ''], ['contacted', 'Contacted', 'contacted_per_enrolled'], ['replied', 'Replied', 'replied_per_contacted'],
+    ['interested', 'Interested', 'interested_per_replied'], ['booked', 'Booked', 'booked_per_replied'], ['demoed', 'Demoed', 'demoed_per_booked'], ['won', 'Won', 'won_per_demoed']];
+  const pct = (v) => v == null ? '' : Math.round(v * 100) + '%';
+  return groups.map(g => {
+    const top = Math.max(1, g.enrolled || 0), conv = g.conversion || {};
+    const title = g.key === '(none)' ? ({ campaign: 'No campaign', signal: 'No signal' }[g.group] || 'No cohort') : (g.name || g.key);
+    return '<section class="crm-card crm-funnel" data-key="' + esc(g.key) + '"><div class="crm-line"><span class="crm-name">' + esc(title) + '</span>'
+      + (g.won_amount_usd ? '<span class="cx-pill cx-ok">' + esc('$' + Number(g.won_amount_usd).toLocaleString() + ' signed') + '</span>' : '')
+      + (g.mrr_usd ? '<span class="cx-pill cx-idle">' + esc('$' + Number(g.mrr_usd).toLocaleString() + '/mo recurring') + '</span>' : '')
+      + (g.lost ? '<span class="cx-pill cx-idle">' + esc(g.lost) + ' lost</span>' : '') + '</div>'
+      + '<div class="crm-steps">' + steps.concat(g.connects ? [['connects', 'LinkedIn connects', ''], ['accepted', 'Accepted', 'accepted_per_connect']] : []).map(([k, label, c]) => '<div class="crm-step" data-step="' + k + '">'
+        + '<span class="crm-step-l">' + esc(label) + '</span>'
+        + '<span class="crm-step-track"><span class="crm-step-bar" data-w="' + Math.round(((g[k] || 0) / top) * 100) + '"></span></span>'
+        + '<span class="crm-step-n">' + esc(g[k] || 0) + '</span><span class="crm-step-c">' + esc(c ? pct(conv[c]) : '') + '</span></div>').join('') + '</div>'
+      + '<div class="crm-meta crm-wrap">' + esc(['won ' + (pct(conv.won_per_enrolled) || '0%') + ' of enrolled',
+        g.contacts_per_lead != null ? Number(g.contacts_per_lead).toLocaleString() + ' contacted per lead' : 'no lead yet'].join(' · ')) + '</div></section>';
+  }).join('') + '<div class="crm-meta crm-capnote">Each person counts once per step · ' + esc(d.n_considered) + ' enrollments · ' + esc(d.contract || '') + '</div>';
+}
+
+// Bar widths from data-w (the slop ratchet refuses inline styles).
+function _crmFunnelBars() {
+  document.querySelectorAll('#crm-view .crm-step-bar[data-w], #crm-drawer .crm-step-bar[data-w]').forEach(b => { b.style.width = Math.min(100, Number(b.dataset.w) || 0) + '%'; });
+}
+
+// Bulk decisions on the Pending list (desktop; a phone decides one at a time).
+function _crmBulkBar(items) {
+  const n = _crm.sel.size, all = items.length > 0 && items.every(t => _crm.sel.has(t.id));
+  return '<div class="crm-bulk"><label class="crm-bulk-all"><input type="checkbox" aria-label="Select all"' + (all ? ' checked' : '') + ' onchange="_crmPickAll(this.checked)"> '
+    + (n ? esc(n) + ' selected' : 'Select all') + '</label>'
+    + '<button class="btn primary" onclick="_crmBulk(\'approve\')"' + (n ? '' : ' disabled') + '>Approve ' + (n || '') + '</button>'
+    + '<button class="btn" onclick="_crmBulk(\'decline\')"' + (n ? '' : ' disabled') + '>Decline ' + (n || '') + '</button></div>';
+}
+function _crmPick(id, on) { if (on) _crm.sel.add(id); else _crm.sel.delete(id); _crmRender(); }
+function _crmPickAll(on) { _crm.sel = new Set(on ? _crmObList().map(t => t.id) : []); _crmRender(); }
+
+async function _crmBulk(how) {
+  const ids = [..._crm.sel];
+  if (!ids.length || _crm.busy) return;
+  let reason = '';
+  if (how === 'decline') {
+    const r = await showPrompt('Decline ' + ids.length + ' drafts? Say why if you like: their workers read it.', 'Why (optional)');
+    if (r === null) return;
+    reason = String(r || '').trim();
+  } else if (!(await showConfirm('Approve ' + ids.length + ' drafts? Each worker sends its own.', 'Approve ' + ids.length))) return;
+  _crm.busy = true;
+  let ok = 0;
+  const refused = [];
+  for (const id of ids) {
+    try {
+      if (how === 'approve') await _crmApi('/touches/' + encodeURIComponent(id) + '/approve', { method: 'POST' });
+      else await _crmApi('/touches/' + encodeURIComponent(id), { method: 'PATCH', body: JSON.stringify({ status: 'skipped', result: 'declined by the owner' + (reason ? ': ' + reason : '') }) });
+      ok++;
+    } catch (e) { refused.push(e.message); }
+  }
+  _crm.busy = false;
+  _crm.sel.clear();
+  console.info('[crm] crm_bulk_decided', { how, ok, refused: refused.length });
+  showToast((how === 'approve' ? 'Approved ' : 'Declined ') + ok + (refused.length ? '; ' + refused.length + ' refused: ' + refused[0] : ''), refused.length > 0);
+  _crmLoad();
+}
+
+const _CRM_CAMPAIGN_PILL = { active: 'cx-ok', draft: 'cx-idle', paused: 'cx-warn', done: 'cx-idle' };
+
+// A campaign: what it is for, its sequences (add or take one out), its funnel
+// per sequence, and its deals. Fields save on change, like a person's.
+function _crmCampaignHtml(c, allSeqs, pool) {
+  const p = '/campaigns/' + encodeURIComponent(c.id);
+  const mine = c.sequence_list || [];
+  const free = allSeqs.filter(s => !s.campaign_id);
+  let h = '<div class="cx-drawer" role="dialog" aria-label="' + esc(c.name) + '"><div class="cx-dhead">'
+    + '<span class="cx-pill ' + (_CRM_CAMPAIGN_PILL[c.status] || 'cx-idle') + '">' + esc(c.status) + '</span>'
+    + '<span class="crm-name crm-dname">' + esc(c.name) + '</span><button class="cx-x" aria-label="Close" onclick="_crmClose()">&#x2715;</button></div><div class="cx-dbody">';
+  h += '<section class="crm-card crm-brief"><div class="crm-card-h">How it is going</div>'
+    + '<div class="crm-meta crm-wrap">' + esc([c.sequences + ' sequence' + (c.sequences === 1 ? '' : 's'), c.enrolled + ' enrolled', c.contacted + ' contacted', c.replied + ' replied',
+      c.booked + ' booked', c.won + ' won', c.open_deals ? c.open_deals + ' open deal' + (c.open_deals === 1 ? '' : 's') : ''].filter(Boolean).join(' · ')) + '</div>'
+    + (c.won_amount_usd ? '<div class="crm-meta">' + esc('$' + Number(c.won_amount_usd).toLocaleString() + ' signed') + '</div>' : '')
+    + (c.status === 'paused' ? '<div class="crm-meta crm-wrap">Paused: no new people are enrolled and its drafts wait until it is active again.</div>' : '') + '</section>';
+  h += '<dl class="crm-kv">' + _crmField('Name', 'name', c.name, p) + _crmField('Goal', 'goal', c.goal, p) + _crmField('Use case', 'use_case', c.use_case, p)
+    + _crmField('ICP', 'icp', c.icp, p) + _crmField('App link', 'asset_url', c.asset_url, p, 'url')
+    + _crmField('Mailboxes', 'mailboxes', (c.mailboxes || []).join(', '), p)
+    + _crmField('Starts', 'starts', c.starts, p, 'date') + _crmField('Ends', 'ends', c.ends, p, 'date') + _crmField('Owner', 'owner', c.owner, p)
+    + _crmScheduleFields(c, p)
+    + _crmField('Emails a day', 'daily_limit', c.daily_limit || '', p, 'number')
+    + '<dt><label for="crmf-cstatus">Status</label></dt><dd><select id="crmf-cstatus" class="input" data-path="' + esc(p) + '" onchange="_crmSave(this.dataset.path,\'status\',this.value)">'
+    + ['draft', 'active', 'paused', 'done'].map(st => '<option' + (c.status === st ? ' selected' : '') + '>' + st + '</option>').join('') + '</select></dd></dl>';
+  h += '<div class="crm-meta crm-wrap">Its drafts fill {campaign} with its name and {asset_url} with its app when the deal has none. Its cold email goes out from its mailboxes, the ready one with the fewest sends today.</div>';
+  h += _crmMailboxesHtml(c.mailboxes || [], pool);
+  h += '<div class="cx-sec">Sequences</div><div class="crm-stack">' + (mine.map(q => '<div class="crm-row crm-seq" data-id="' + esc(q.id) + '"><div class="crm-main">'
+      + '<span class="crm-name">' + esc(q.name) + '</span><span class="crm-meta">' + esc([_crmSteps(q.steps), q.enrolled + ' enrolled', q.assignee ? 'drafted by ' + q.assignee : ''].filter(Boolean).join(' · ')) + '</span></div>'
+      + '<button class="btn" data-id="' + esc(q.id) + '" onclick="_crmSeqCampaign(this.dataset.id,\'\')">Take out</button></div>').join('') || '<div class="crm-meta">No sequences in it yet.</div>')
+    // The pick survives a redraw (any CRM event) between choosing and pressing Add.
+    + (free.length ? '<div class="crm-form-row crm-form"><select id="crm-camp-seq" class="input" aria-label="Sequence to add" onchange="_crm.campSeqPick=this.value">'
+      + free.map(q => '<option value="' + esc(q.id) + '"' + (q.id === _crm.campSeqPick ? ' selected' : '') + '>' + esc(q.name) + '</option>').join('') + '</select>'
+      + '<button class="btn" data-id="' + esc(c.id) + '" onclick="_crmSeqCampaign(document.getElementById(\'crm-camp-seq\').value,this.dataset.id)">Add sequence</button></div>' : '') + '</div>';
+  if (c.funnel && (c.funnel.groups || []).length) h += '<div class="cx-sec">Funnel, per sequence</div>' + _crmFunnelHtml(c.funnel);
+  if ((c.deals || []).length) h += '<div class="cx-sec">Deals</div><div class="crm-stack">' + c.deals.map(d => '<div class="crm-row" role="button" tabindex="0" data-kind="deal" data-id="' + esc(d.id) + '" onclick="_crmOpen(\'deal\',this.dataset.id)"><div class="crm-main">'
+    + '<span class="crm-name">' + esc(d.title) + '</span><span class="crm-meta">' + esc([d.stage, d.account_name, d.next_step].filter(Boolean).join(' · ')) + '</span></div></div>').join('') + '</div>';
+  h += '<div class="cx-sec">Notes</div><textarea class="input crm-ta" aria-label="Campaign notes" data-path="' + esc(p) + '" onchange="_crmSave(this.dataset.path,\'notes\',this.value)">' + esc(c.notes || '') + '</textarea>';
+  return h + '</div></div>';
+}
+
+// When a campaign's email goes out (api/crm_campaigns.rs `schedule`): hours,
+// days (0 Sunday to 6 Saturday) and a time zone, like an Instantly schedule.
+// Empty uses the server's send window.
+function _crmScheduleFields(c, p) {
+  const sc = c.schedule || {};
+  const f = (label, part, val, ph) => '<dt><label for="crmf-sched-' + part + '">' + esc(label) + '</label></dt><dd><input id="crmf-sched-' + part + '" class="input" type="text" value="'
+    + esc(val || '') + '" placeholder="' + esc(ph) + '" data-path="' + esc(p) + '" data-part="' + part + '" onchange="_crmSaveSchedule(this.dataset.path,this.dataset.part,this.value)"></dd>';
+  return f('Send hours', 'hours', sc.hours, '9-16 (server window when empty)') + f('Send days', 'days', sc.days, '1-5 (0 is Sunday)')
+    + f('Time zone', 'tz', sc.tz, 'America/New_York');
+}
+
+async function _crmSaveSchedule(path, part, value) {
+  const ids = ['hours', 'days', 'tz'];
+  const sc = {};
+  ids.forEach(k => { const el = document.getElementById('crmf-sched-' + k); sc[k] = (k === part ? value : (el ? el.value : '')).trim(); });
+  const empty = ids.every(k => !sc[k]);
+  try {
+    await _crmApi(path, { method: 'PATCH', body: JSON.stringify({ schedule: empty ? {} : sc }) });
+    showToast(empty ? 'Sends in the server window' : 'Schedule saved');
+    _crmLoad();
+  } catch (e) { showToast('Not saved: ' + e.message, true); }
+}
+
+// An inbox in the pool that is not a connected Google account cannot send:
+// Connect opens Google's sign-in for that address; amux keeps the grant.
+async function _crmMailboxConnect(address) {
+  try {
+    const r = await fetch(API + '/api/gmail/auth?account=' + encodeURIComponent(address));
+    const d = await r.json();
+    if (!r.ok || !d.url) throw new Error(d.error || 'no sign-in link');
+    window.open(d.url, '_blank', 'noopener');
+    showToast('Sign in as ' + address + ' in the new tab. It reads connected once Google sends you back.');
+  } catch (e) { showToast('Could not start the sign-in: ' + e.message, true); }
+}
+
+// A campaign's sending inboxes from the pool (api/crm_mailboxes.rs): each
+// one's status, today's sends against its cap, its warm-up, and its rates.
+const _CRM_MAILBOX_PILL = { active: 'cx-ok', warming: 'cx-warn', reserve: 'cx-idle', paused: 'cx-bad' };
+function _crmMailboxesHtml(addrs, pool) {
+  if (!addrs.length) return '<div class="cx-sec">Mailboxes</div><div class="crm-meta crm-wrap">None yet: add the addresses its email goes out from (two per domain, Google inboxes).</div>';
+  const rows = (pool && pool.mailboxes) || [];
+  const pct = (v) => v == null ? '' : Math.round(v * 1000) / 10 + '%';
+  const health = (pool && pool.health) || {};
+  return '<div class="cx-sec">Mailboxes</div><div class="crm-stack">' + addrs.map(a => {
+    const m = rows.find(r => r.address === a);
+    if (!m) return '<div class="crm-meta">' + esc(a) + ': not in the pool</div>';
+    return '<div class="crm-row crm-mbox" data-address="' + esc(a) + '"><div class="crm-main"><div class="crm-line"><span class="crm-name">' + esc(a) + '</span>'
+      + '<span class="cx-pill ' + (_CRM_MAILBOX_PILL[m.status] || 'cx-idle') + '">' + esc(m.status) + '</span></div>'
+      + '<div class="crm-meta crm-wrap">' + esc([m.sent_today + ' of ' + (m.cap_today != null && m.cap_today < m.daily_cap && m.status !== 'warming' ? m.cap_today + ' (ramping to ' + m.daily_cap + ')' : m.daily_cap) + ' today', m.sent_7d + ' this week', m.status === 'warming' && m.warmup_ends ? 'warm until ' + m.warmup_ends : '',
+        m.placement_7d != null ? 'warm-up inbox ' + pct(m.placement_7d) + ' of ' + m.warmup_checked_7d : '',
+        m.bounce_rate != null ? 'bounces ' + pct(m.bounce_rate) : '', m.reply_rate != null ? 'replies ' + pct(m.reply_rate) : '',
+        m.dns ? (m.dns.ok ? 'DNS ok' : (m.dns.measured ? 'DNS: ' + (m.dns.problems || []).join('; ') : 'DNS not checked')) : ''].filter(Boolean).join(' · ')) + '</div>'
+      + (m.why_not_ready ? '<div class="crm-meta crm-wrap">Not sending: ' + esc(m.why_not_ready) + '</div>' : '')
+      + (m.paused_reason ? '<div class="crm-meta crm-wrap">Paused: ' + esc(m.paused_reason) + '</div>' : '') + '</div>'
+      + (m.connected === false ? '<button class="btn" data-address="' + esc(a) + '" onclick="_crmMailboxConnect(this.dataset.address)">Connect</button>' : '')
+      + '<select class="input crm-mbox-status" aria-label="Status of ' + esc(a) + '" data-address="' + esc(a) + '" onchange="_crmMailboxStatus(this.dataset.address,this.value)">'
+      + ['warming', 'active', 'reserve', 'paused'].map(st => '<option' + (m.status === st ? ' selected' : '') + '>' + st + '</option>').join('') + '</select></div>';
+  }).join('') + '</div>'
+    + '<div class="crm-meta crm-wrap">' + esc(['Pool: ' + (health.ready || 0) + ' ready', (health.sends_left_today || 0) + ' sends left today', health.reserve_short ? health.reserve_short + ' more to hold in reserve' : '']
+      .concat(health.crowded_domains || []).filter(Boolean).join(' · ')) + '</div>';
+}
+
+async function _crmMailboxStatus(address, status) {
+  try {
+    await _crmApi('/mailboxes/' + encodeURIComponent(address), { method: 'PATCH', body: JSON.stringify({ status }) });
+    showToast(address + ' is ' + status);
+    _crmDrawerRender();
+  } catch (e) { showToast('Not changed: ' + e.message, true); }
+}
+
+async function _crmSeqCampaign(seqId, campaignId) {
+  if (!seqId) return;
+  try {
+    await _crmApi('/sequences/' + encodeURIComponent(seqId), { method: 'PATCH', body: JSON.stringify({ campaign_id: campaignId }) });
+    showToast(campaignId ? 'Added to the campaign' : 'Taken out of the campaign');
+    _crmDrawerRender(); _crmLoad();
+  } catch (e) { showToast('Not changed: ' + e.message, true); }
+}
+
+// ── A sequence, opened (owner, 2026-12-01, with Apollo screenshots: "We should
+// be able to create sequences that span those emails, it rotates between them
+// ... comment on their LinkedIn public posts ... DMing on Twitter ... connecting
+// LinkedIn with DM ... I want this all to be in the CRM -> Sequences"). The
+// steps are edited as a working copy and saved in one PATCH; the server checks
+// them (valid_steps in api/crm_outbound.rs). Email steps rotate across the
+// sequence's From addresses (api/crm_mailboxes.rs pick).
+const _CRM_STEP_KINDS = [
+  ['email', 'email', 'Email', 'A cold email. Rotates across the From addresses; a later email stays in the first one\'s thread.'],
+  ['email', 'followup', 'Email follow-up', 'A follow-up email in the same thread, from the same address.'],
+  ['linkedin', 'connect', 'LinkedIn connect', 'A connection request, with the template as its note (300 characters).'],
+  ['linkedin', 'dm', 'LinkedIn DM', 'A direct message. Tick "after accept" to send it only once they accept the connect before it.'],
+  ['linkedin', 'comment', 'LinkedIn comment', 'A comment on one of their recent public posts. The worker picks a relevant post and writes it; you approve it.'],
+  ['linkedin', 'like', 'LinkedIn like', 'Like a recent post. No text, so no approval.'],
+  ['linkedin', 'follow', 'LinkedIn follow', 'Follow them. No text, so no approval.'],
+  ['x', 'follow', 'X follow', 'Follow them on X. No text, so no approval.'],
+  ['x', 'like', 'X like', 'Like a recent post on X. No text, so no approval.'],
+  ['x', 'comment', 'X reply', 'A reply to one of their recent posts. The worker picks the post and writes it; you approve it.'],
+  ['x', 'dm', 'X DM', 'A direct message on X.'],
+  // Sent by amux itself once you approve (runtime_jobs/crm_sender.rs send_messages).
+  ['imessage', 'dm', 'iMessage', 'An iMessage to their phone (or Apple ID email), sent from Messages on this Mac once you approve it.'],
+  ['sms', 'text', 'Text message', 'An SMS to their phone, sent through the iPhone this Mac relays for, once you approve it.'],
+  ['whatsapp', 'dm', 'WhatsApp', 'A WhatsApp message to their phone, from your WhatsApp, once you approve it.'],
+  ['slack', 'dm', 'Slack DM', 'A Slack message to the Slack handle on their record, from the amux Slack bot, once you approve it.'],
+  ['telegram', 'dm', 'Telegram', 'A Telegram message to the chat on their record, from the amux bot, once you approve it.'],
+];
+function _crmStepKind(s) { return _CRM_STEP_KINDS.find(k => k[0] === s.channel && k[1] === s.action) || [s.channel, s.action, _crmChannelName(s.channel) + ' ' + s.action, '']; }
+const _CRM_STEP_ICON = { email: '&#9993;', linkedin: 'in', x: '&#120143;', imessage: '&#128172;', sms: '&#128241;', whatsapp: '&#128172;', slack: '#', telegram: '&#9992;' };
+
+function _crmSeqSteps(q) {
+  if (!_crm.seqEdit || _crm.seqEdit.id !== q.id) _crm.seqEdit = { id: q.id, steps: JSON.parse(JSON.stringify(q.steps || [])), dirty: false, open: -1 };
+  return _crm.seqEdit;
+}
+
+function _crmSequenceHtml(q, pool) {
+  const ed = _crmSeqSteps(q);
+  const p = '/sequences/' + encodeURIComponent(q.id);
+  const enrolled = (q.enrollments || []).length;
+  const replied = (q.enrollments || []).filter(e => e.status === 'replied').length;
+  const active = (q.enrollments || []).filter(e => e.status === 'active').length;
+  const g = ((q.funnel && q.funnel.groups) || [])[0] || {};
+  const tile = (n, l) => '<div class="crm-stat crm-seq-stat"><div class="crm-stat-l">' + esc(l) + '</div><div class="crm-stat-n">' + esc(String(n)) + '</div></div>';
+  const rate = q.reply_rate != null ? ' (' + Math.round(q.reply_rate * 100) + '%)' : '';
+  let h = '<div class="cx-drawer" role="dialog" aria-label="' + esc(q.name) + '"><div class="cx-dhead">'
+    + '<span class="cx-pill ' + (active ? 'cx-ok' : 'cx-idle') + '">' + esc(active ? 'active' : 'idle') + '</span>'
+    + '<span class="crm-name crm-dname">' + esc(q.name) + '</span><button class="cx-x" aria-label="Close" onclick="_crmClose()">&#x2715;</button></div><div class="cx-dbody">';
+  h += '<div class="crm-stats crm-seq-stats">' + tile(enrolled, 'Enrolled') + tile(q.reached || 0, 'Reached') + tile(replied + rate, 'Replied') + tile(g.booked || 0, 'Booked') + '</div>';
+
+  // Steps
+  const pl = q.from_pool || [];
+  h += '<div class="cx-sec">Steps</div><ol class="crm-ssteps">' + ed.steps.map((s, i) => {
+    const k = _crmStepKind(s), open = ed.open === i;
+    const when = s.after === 'accepted' ? 'after they accept' + (s.day ? ', +' + s.day + 'd' : '') : (i ? 'day +' + (s.day || 0) : 'day ' + (s.day || 0));
+    const first = String(s.template || '').split('\n').filter(Boolean).slice(0, 2).join(' / ');
+    let r = '<li class="crm-sstep' + (open ? ' open' : '') + '"><div class="crm-sstep-row" role="button" tabindex="0" data-i="' + i + '" onclick="_crmSeqToggle(+this.dataset.i)">'
+      + '<span class="crm-sstep-n">' + (i + 1) + '</span><span class="crm-sstep-ico crm-ico-' + esc(s.channel) + '" aria-hidden="true">' + (_CRM_STEP_ICON[s.channel] || '&#8226;') + '</span>'
+      + '<div class="crm-main"><div class="crm-line"><span class="crm-name">' + esc(k[2]) + '</span><span class="cx-pill cx-idle">' + esc(when) + '</span></div>'
+      + '<div class="crm-meta crm-wrap">' + esc(first || (['like', 'follow'].includes(s.action) ? 'No text' : 'Written by ' + (s.assignee || q.assignee || 'the worker') + ' for each person')) + '</div>'
+      + (s.channel === 'email' && pl.length ? '<div class="crm-meta crm-wrap">From: rotates across ' + esc(pl.join(', ')) + '</div>' : '') + '</div></div>';
+    if (open) {
+      const kinds = _CRM_STEP_KINDS.map(x => '<option value="' + x[0] + '/' + x[1] + '"' + (x[0] === s.channel && x[1] === s.action ? ' selected' : '') + '>' + esc(x[2]) + '</option>').join('');
+      const prev = ed.steps[i - 1];
+      const canAfter = s.channel === 'linkedin' && prev && prev.channel === 'linkedin' && prev.action === 'connect';
+      r += '<div class="crm-sstep-edit crm-form">'
+        + '<label class="crm-meta">Type <select class="input" aria-label="Step type" data-i="' + i + '" onchange="_crmSeqSet(+this.dataset.i,\'kind\',this.value)">' + kinds + '</select></label>'
+        + '<div class="crm-meta crm-wrap">' + esc(k[3]) + '</div>'
+        + '<label class="crm-meta">Days after the previous step <input class="input" type="number" min="0" aria-label="Days after the previous step" value="' + esc(String(s.day || 0)) + '" data-i="' + i + '" onchange="_crmSeqSet(+this.dataset.i,\'day\',this.value)"></label>'
+        + (canAfter ? '<label class="crm-opt"><input type="checkbox" data-i="' + i + '" ' + (s.after === 'accepted' ? 'checked' : '') + ' onchange="_crmSeqSet(+this.dataset.i,\'after\',this.checked)"> Only after they accept the connect</label>' : '')
+        + (['like', 'follow'].includes(s.action) ? '' : '<textarea class="input crm-ta" rows="5" aria-label="Template" placeholder="' + esc(s.channel === 'email' ? 'Subject: ...\n\nHi {first_name}, ...' : 'Hi {first_name}, ... (empty: the worker writes it for each person)') + '" data-i="' + i + '" oninput="_crmSeqSet(+this.dataset.i,\'template\',this.value)">' + esc(s.template || '') + '</textarea>'
+          + '<div class="crm-meta crm-wrap">Fills {first_name} {name} {company} {role} {signal} {campaign} {deal} {next_step} {asset_url}.</div>')
+        + '<div class="crm-actions"><button class="btn" data-i="' + i + '" onclick="_crmSeqMove(+this.dataset.i,-1)"' + (i ? '' : ' disabled') + '>Move up</button>'
+        + '<button class="btn" data-i="' + i + '" onclick="_crmSeqMove(+this.dataset.i,1)"' + (i < ed.steps.length - 1 ? '' : ' disabled') + '>Move down</button>'
+        + '<button class="btn" data-i="' + i + '" onclick="_crmSeqRemove(+this.dataset.i)">Remove</button>'
+        + '<button class="btn" data-i="' + i + '" onclick="_crmSeqPreview(+this.dataset.i)">Preview</button></div></div>';
+    }
+    return r + '</li>';
+  }).join('') + '</ol>';
+  // The pick is kept on the working copy, so a refresh that redraws the record
+  // (any CRM event) between choosing and pressing Add never resets it to Email.
+  const pick = (_crm.seqEdit && _crm.seqEdit.pick) || '';
+  h += '<div class="crm-form-row crm-form"><select id="crm-seq-add" class="input" aria-label="Step to add" onchange="if(_crm.seqEdit)_crm.seqEdit.pick=this.value">'
+    + _CRM_STEP_KINDS.map(x => { const v = x[0] + '/' + x[1]; return '<option value="' + v + '"' + (v === pick ? ' selected' : '') + '>' + esc(x[2]) + '</option>'; }).join('') + '</select>'
+    + '<button class="btn" onclick="_crmSeqAdd(document.getElementById(\'crm-seq-add\').value)">+ Add step</button>'
+    + '<button id="crm-seq-save" class="btn primary" data-id="' + esc(q.id) + '" onclick="_crmSeqSaveSteps(this.dataset.id)"' + (ed.dirty ? '' : ' disabled') + '>' + (ed.dirty ? 'Save steps' : 'Steps saved') + '</button></div>';
+  h += '<div id="crm-seq-preview" class="crm-seq-preview"></div>';
+
+  // From addresses
+  const rules = (pool && pool.health && pool.health.rules) || {};
+  h += '<div class="cx-sec">From emails</div><div class="crm-from-chips">' + (q.mailboxes || []).map(a => '<span class="cx-pill cx-idle crm-chip">' + esc(a)
+      + ' <button class="crm-chip-x" aria-label="Remove ' + esc(a) + '" data-id="' + esc(q.id) + '" data-a="' + esc(a) + '" onclick="_crmSeqMailbox(this.dataset.id,this.dataset.a,false)">&#x2715;</button></span>').join('')
+    + '</div><div class="crm-form-row crm-form"><input id="crm-seq-mbox" class="input" type="email" placeholder="ethan@trymixpeek.com" aria-label="From address to add">'
+    + '<button class="btn" data-id="' + esc(q.id) + '" onclick="_crmSeqMailbox(this.dataset.id,document.getElementById(\'crm-seq-mbox\').value,true)">Add</button></div>'
+    + '<div class="crm-meta crm-wrap">' + esc(((q.mailboxes || []).length ? 'Each cold email goes from the ready address with the fewest sends today, so they share the load; a follow-up stays in its thread.'
+      : pl.length ? 'None of its own: it uses its campaign\'s ' + pl.join(', ') + '.' : 'None yet: add the addresses its email goes out from (two per domain, Google inboxes). Your main domain is never used.')
+      + (rules.send_hours ? ' Sends ' + (rules.send_weekends ? 'every day' : 'on weekdays') + ', ' + rules.send_hours + 'h server time, ' + (rules.send_gap_min || 9) + '+ minutes apart per inbox.' : '')) + '</div>';
+  h += _crmMailboxesHtml(pl, pool);
+
+  // Settings
+  h += '<div class="cx-sec">Settings</div><dl class="crm-kv">' + _crmField('Name', 'name', q.name, p) + _crmField('Goal', 'goal', q.goal, p) + _crmField('Drafted by', 'assignee', q.assignee, p)
+    + '<dt>Stops on reply</dt><dd><label class="crm-opt"><input type="checkbox" ' + (q.stop_on_reply ? 'checked' : '') + ' data-path="' + esc(p) + '" onchange="_crmSeqStop(this.dataset.path,this.checked)"> A reply, a booked meeting or an unsubscribe stops it for that person</label></dd></dl>';
+
+  // Audience
+  // The audience picks live on the working copy too, so a redraw keeps them.
+  const aud = (_crm.seqEdit && _crm.seqEdit.id === q.id && _crm.seqEdit.aud) || { grades: 'AB', limit: '25' };
+  h += '<div class="cx-sec">Audience</div><div class="crm-form-row crm-form">'
+    + ['A', 'B', 'C', 'D'].map(x => '<label class="crm-opt"><input type="checkbox" class="crm-seq-grade" value="' + x + '"' + (aud.grades.includes(x) ? ' checked' : '') + ' onchange="_crmSeqAud()"> ICP ' + x + '</label>').join('')
+    + '<input id="crm-seq-limit" class="input" type="number" min="1" value="' + esc(String(aud.limit)) + '" aria-label="How many to enroll" oninput="_crmSeqAud()">'
+    + '<button class="btn primary" data-id="' + esc(q.id) + '" onclick="_crmSeqEnroll(this.dataset.id)">Enroll</button></div>'
+    + '<div class="crm-meta crm-wrap">People start at the first step they can be reached on. Nobody gets an outward touch without your approval, and nobody who opted out, bounced or is do-not-contact is enrolled.</div>';
+
+  // People
+  h += '<div class="cx-sec">People (' + enrolled + ')</div><div class="crm-stack">' + ((q.enrollments || []).slice(0, 100).map(e => '<div class="crm-row" role="button" tabindex="0" data-kind="person" data-id="' + esc(e.contact_id) + '" onclick="_crmOpen(\'person\',this.dataset.id)"><div class="crm-main">'
+    + '<div class="crm-line"><span class="crm-name">' + esc(e.contact_name || e.contact_id) + '</span><span class="cx-pill ' + (e.status === 'replied' ? 'cx-ok' : e.status === 'active' ? 'cx-warn' : 'cx-idle') + '">' + esc(e.status) + '</span></div>'
+    + '<div class="crm-meta">' + esc(['step ' + e.step + ' of ' + ed.steps.length, e.email].filter(Boolean).join(' · ')) + '</div></div></div>').join('') || '<div class="crm-meta">Nobody yet.</div>') + '</div>';
+  if (g.enrolled) h += '<div class="cx-sec">Funnel</div>' + _crmFunnelHtml(q.funnel);
+  return h + '</div></div>';
+}
+
+// "After they accept" only stands right after a LinkedIn connect (valid_steps
+// refuses it anywhere else). A move, a removal or a changed type can strand it,
+// so every edit clears the flag where it no longer fits.
+function _crmSeqNormalize(ed) {
+  ed.steps.forEach((s, i) => { const p = ed.steps[i - 1]; if (s.after && !(s.channel === 'linkedin' && s.action === 'dm' && p && p.channel === 'linkedin' && p.action === 'connect')) delete s.after; });
+}
+function _crmSeqRerender() { if (_crm.seqEdit) _crmSeqNormalize(_crm.seqEdit); _crm.shown = ''; _crmDrawerRender(); }
+// An edit to the working copy redraws at once from the sequence already
+// loaded. Refetching first let a slow reply land after the next pick and
+// reset it (the "+ Add step" type read back as Email).
+function _crmSeqLocal() {
+  const v = _crm.seqView, o = _crm.open;
+  if (!v || !o || o.kind !== 'sequence' || v.q.id !== o.id) { _crmSeqRerender(); return; }
+  if (_crm.seqEdit) _crmSeqNormalize(_crm.seqEdit);
+  _crmDrawerEl().innerHTML = _crmSequenceHtml(v.q, v.pool);
+  _crmFunnelBars();
+}
+function _crmSeqToggle(i) { const ed = _crm.seqEdit; if (!ed) return; ed.open = ed.open === i ? -1 : i; _crmSeqLocal(); }
+function _crmSeqSet(i, key, value) {
+  const ed = _crm.seqEdit, s = ed && ed.steps[i];
+  if (!s) return;
+  if (key === 'kind') { const [c, a] = value.split('/'); s.channel = c; s.action = a; if (!(c === 'linkedin' && a === 'dm')) delete s.after; }
+  else if (key === 'day') s.day = Math.max(0, parseInt(value, 10) || 0);
+  else if (key === 'after') { if (value) s.after = 'accepted'; else delete s.after; }
+  else s[key] = value;
+  ed.dirty = true;
+  if (key !== 'template') _crmSeqLocal();
+  else { const b = document.getElementById('crm-seq-save'); if (b) { b.disabled = false; b.textContent = 'Save steps'; } }
+}
+function _crmSeqAud() {
+  if (!_crm.seqEdit) return;
+  _crm.seqEdit.aud = { grades: [...document.querySelectorAll('#crm-drawer .crm-seq-grade:checked')].map(x => x.value).join(''),
+    limit: (document.getElementById('crm-seq-limit') || {}).value || '25' };
+}
+function _crmSeqAdd(value) {
+  const ed = _crm.seqEdit; if (!ed) return;
+  const [c, a] = value.split('/');
+  const prev = ed.steps[ed.steps.length - 1];
+  const s = { day: ed.steps.length ? 2 : 0, channel: c, action: a };
+  if (c === 'linkedin' && a === 'dm' && prev && prev.channel === 'linkedin' && prev.action === 'connect') { s.after = 'accepted'; s.day = 1; }
+  ed.steps.push(s); ed.open = ed.steps.length - 1; ed.dirty = true; _crmSeqLocal();
+}
+function _crmSeqMove(i, d) {
+  const ed = _crm.seqEdit, j = i + d; if (!ed || j < 0 || j >= ed.steps.length) return;
+  [ed.steps[i], ed.steps[j]] = [ed.steps[j], ed.steps[i]]; ed.open = j; ed.dirty = true; _crmSeqLocal();
+}
+function _crmSeqRemove(i) { const ed = _crm.seqEdit; if (!ed) return; ed.steps.splice(i, 1); ed.open = -1; ed.dirty = true; _crmSeqLocal(); }
+async function _crmSeqSaveSteps(id) {
+  const ed = _crm.seqEdit; if (!ed || ed.id !== id) return;
+  _crmSeqNormalize(ed);
+  try {
+    await _crmApi('/sequences/' + encodeURIComponent(id), { method: 'PATCH', body: JSON.stringify({ steps: ed.steps }) });
+    _crm.seqEdit = null; showToast('Steps saved'); _crmSeqRerender(); _crmLoad();
+  } catch (e) { showToast('Not saved: ' + e.message, true); }
+}
+async function _crmSeqPreview(i) {
+  const ed = _crm.seqEdit, box = document.getElementById('crm-seq-preview'); if (!ed || !box) return;
+  if (ed.dirty) { box.innerHTML = '<div class="crm-meta">Save the steps to preview them.</div>'; return; }
+  try {
+    const p = await _crmApi('/sequences/' + encodeURIComponent(ed.id) + '/preview?step=' + (i + 1));
+    box.innerHTML = '<section class="crm-card"><div class="crm-card-h">Preview, step ' + (i + 1) + (p.contact_name ? ' for ' + esc(p.contact_name) : '') + '</div>'
+      + (p.channel === 'email' && (p.from_pool || []).length ? '<div class="crm-meta">From: one of ' + esc(p.from_pool.join(', ')) + '</div>' : '')
+      + (p.drafted_by_worker ? '<div class="crm-meta crm-wrap">No template: the worker writes this one for each person from their brief, and you approve it.</div>'
+        : '<div class="crm-ix-text crm-wrap crm-seq-body">' + esc(p.body) + '</div>') + '</section>';
+  } catch (e) { box.innerHTML = '<div class="crm-meta">No preview: ' + esc(e.message) + '</div>'; }
+}
+async function _crmSeqMailbox(id, addr, add) {
+  addr = String(addr || '').trim().toLowerCase(); if (!addr) return;
+  try {
+    const q = await _crmApi('/sequences/' + encodeURIComponent(id));
+    const list = (q.mailboxes || []).filter(a => a !== addr);
+    if (add) list.push(addr);
+    await _crmApi('/sequences/' + encodeURIComponent(id), { method: 'PATCH', body: JSON.stringify({ mailboxes: list }) });
+    showToast(add ? addr + ' added: it warms up before it sends' : addr + ' removed'); _crmSeqRerender();
+  } catch (e) { showToast('Not changed: ' + e.message, true); }
+}
+async function _crmSeqStop(path, on) {
+  try { await _crmApi(path, { method: 'PATCH', body: JSON.stringify({ stop_on_reply: on }) }); showToast('Saved'); } catch (e) { showToast('Not saved: ' + e.message, true); }
+}
+async function _crmSeqEnroll(id) {
+  const grade = [...document.querySelectorAll('#crm-drawer .crm-seq-grade:checked')].map(x => x.value).join('');
+  const limit = parseInt((document.getElementById('crm-seq-limit') || {}).value, 10) || 25;
+  if (!grade) { showToast('Pick at least one ICP grade', true); return; }
+  try {
+    const r = await _crmApi('/sequences/' + encodeURIComponent(id) + '/enroll', { method: 'POST', body: JSON.stringify({ filter: { grade, limit } }) });
+    const n = (r.enrolled || []).length, sk = (r.skipped || []).length;
+    showToast(n + ' enrolled' + (sk ? ', ' + sk + ' skipped (already in, opted out or unreachable)' : '') + '; their first touches wait for your approval');
+    _crmSeqRerender(); _crmLoad();
+  } catch (e) { showToast('Not enrolled: ' + e.message, true); }
+}
+
+function _crmPersonBrief(x, chans, brief) {
+  const reach = [x.email ? 'Email' : '', x.phone ? 'Phone' : '', x.linkedin ? 'LinkedIn' : '', x.twitter ? 'X' : '']
+    .concat((chans || []).filter(c => !c.watch).map(c => _crmChannelName(c.kind))).filter(Boolean);
+  const watch = (chans || []).filter(c => c.watch).map(c => _crmChannelName(c.kind));
+  const open = ((brief && brief.touches) || []).filter(t => ['planned', 'drafted', 'approved'].includes(t.status));
+  const sig = brief && (brief.signals || [])[0];
+  const lines = [
+    [x.role, x.account ? x.account.name : x.company].filter(Boolean).join(' · '),
+    reach.length ? 'Reach on ' + [...new Set(reach)].join(', ') : 'No way to reach them yet',
+    watch.length ? 'Watched on ' + [...new Set(watch)].join(', ') : '',
+    open.length ? open.length + ' open touch' + (open.length > 1 ? 'es' : '') + ': ' + open.map(t => _crmChannelName(t.channel) + ' ' + t.action + ' (' + (_CRM_STATUS_WORD[t.status] || t.status).toLowerCase() + ')').join(', ') : '',
+    sig ? 'Latest signal: ' + (sig.kind || '') + ' ' + (sig.summary || '') : '',
+    _crmEmailCheckLine(x.email_check),
+  ].filter(Boolean);
+  return '<section class="crm-card crm-brief"><div class="crm-card-h">Brief</div>' + lines.map(l => '<div class="crm-meta crm-wrap">' + esc(l) + '</div>').join('')
+    + (x.notes ? '<div class="crm-ix-text crm-brief-notes">' + esc(String(x.notes).slice(0, 300)) + (String(x.notes).length > 300 ? '…' : '') + '</div>' : '') + '</section>';
+}
+
+function _crmCompanyFit(x, chans) {
+  const look = (x.lookalikes || []).map(l => l.name).slice(0, 4);
+  const watch = (chans || []).filter(c => c.watch).map(c => _crmChannelName(c.kind));
+  const lines = [
+    [x.domain, x.industry, x.size].filter(Boolean).join(' · '),
+    x.icp_grade ? 'ICP grade ' + x.icp_grade + (x.icp_reasons ? ': ' + x.icp_reasons : '') : 'Not graded yet: ask a worker below',
+    look.length ? 'Lookalikes: ' + look.join(', ') + ((x.lookalikes || []).length > 4 ? ' and ' + ((x.lookalikes || []).length - 4) + ' more' : '') : '',
+    watch.length ? 'Watched on ' + [...new Set(watch)].join(', ') : '',
+    (x.people || []).length + ' ' + ((x.people || []).length === 1 ? 'person' : 'people') + ((x.deals || []).length ? ' · ' + x.deals.length + ' deal' + (x.deals.length > 1 ? 's' : '') : ''),
+  ].filter(Boolean);
+  return '<section class="crm-card crm-brief"><div class="crm-card-h">Account fit</div>' + lines.map(l => '<div class="crm-meta crm-wrap">' + esc(l) + '</div>').join('') + '</section>';
+}
+
+async function _crmDrawerRender() {
+  const o = _crm.open;
+  if (!o) return;
+  const gen = _crm.drawerGen = (_crm.drawerGen || 0) + 1;
+  const el = _crmDrawerEl();
+  if (o.kind === 'new') { _crm.shown = 'new'; el.innerHTML = _crmNewHtml(o.id); return; }
+  if (o.kind === 'campaign') {
+    let c = null, seqs = [];
+    let pool = null;
+    try { [c, seqs, pool] = await Promise.all([_crmApi('/campaigns/' + encodeURIComponent(o.id)), _crmApi('/sequences'), _crmApi('/mailboxes').catch(() => null)]); } catch (e) { console.warn('[crm] campaign load failed', e); }
+    if (!_crm.open || _crm.open.id !== o.id || gen !== _crm.drawerGen) return;
+    const key = 'campaign:' + o.id;
+    if (_crm.shown === key && _crmEditing()) return;
+    _crm.shown = key;
+    el.innerHTML = c ? _crmCampaignHtml(c, seqs || [], pool) : '<div class="cx-drawer" role="dialog"><div class="cx-dhead"><span class="crm-name">Not found</span><button class="cx-x" aria-label="Close" onclick="_crmClose()">&#x2715;</button></div></div>';
+    _crmFunnelBars();
+    return;
+  }
+  if (o.kind === 'sequence') {
+    let q = null, pool = null;
+    try { [q, pool] = await Promise.all([_crmApi('/sequences/' + encodeURIComponent(o.id)), _crmApi('/mailboxes').catch(() => null)]); } catch (e) { console.warn('[crm] sequence load failed', e); }
+    if (!_crm.open || _crm.open.id !== o.id || gen !== _crm.drawerGen) return;
+    const key = 'sequence:' + o.id;
+    if (_crm.shown === key && _crmEditing()) return;
+    _crm.shown = key;
+    _crm.seqView = q ? { q, pool } : null;
+    el.innerHTML = q ? _crmSequenceHtml(q, pool) : '<div class="cx-drawer" role="dialog"><div class="cx-dhead"><span class="crm-name">Not found</span><button class="cx-x" aria-label="Close" onclick="_crmClose()">&#x2715;</button></div></div>';
+    _crmFunnelBars();
+    return;
+  }
+  if (o.kind === 'touch') {
+    let t = _crmTouchById(o.id);
+    if (!t) { try { t = ((await _crmApi('/touches?limit=1000')) || []).find(x => x.id === o.id); } catch (e) { console.warn('[crm] touch load failed', e); } }
+    if (!_crm.seqs) { try { _crm.seqs = await _crmApi('/sequences'); } catch (_) { _crm.seqs = []; } }
+    const html = t ? await _crmTouchHtml(t) : '<div class="cx-drawer" role="dialog"><div class="cx-dhead"><span class="crm-name">Not found</span><button class="cx-x" aria-label="Close" onclick="_crmClose()">&#x2715;</button></div></div>';
+    if (!_crm.open || _crm.open.id !== o.id || gen !== _crm.drawerGen) return;
+    const key = 'touch:' + o.id;
+    if (_crm.shown === key && _crmEditing()) return;
+    _crm.shown = key;
+    el.innerHTML = html;
+    return;
+  }
+  const path = o.kind === 'person' ? '/contacts/' : o.kind === 'company' ? '/accounts/' : '/deals';
+  let x, chans = [], touches = [], brief = null, stages = [];
+  try {
+    if (o.kind === 'deal') {
+      [x, stages] = await Promise.all([_crmApi('/deals/' + encodeURIComponent(o.id)).catch(() => null), _crmApi('/deals/' + encodeURIComponent(o.id) + '/stages').then(r => r.stages || []).catch(() => [])]);
+    }
+    else {
+      const ok = o.kind === 'person' ? 'contact' : 'account';
+      [x, chans, touches, brief] = await Promise.all([_crmApi(path + encodeURIComponent(o.id)),
+        _crmApi('/channels?owner_kind=' + ok + '&owner_id=' + encodeURIComponent(o.id)),
+        _crmApi('/touches?' + (ok === 'contact' ? 'contact_id' : 'account_id') + '=' + encodeURIComponent(o.id)),
+        ok === 'contact' ? _crmApi('/contacts/' + encodeURIComponent(o.id) + '/brief').catch(() => null) : Promise.resolve(null)]);
+      if (ok === 'contact' && !_crm.seqs) _crm.seqs = await _crmApi('/sequences').catch(() => []);
+    }
+  } catch (e) { console.warn('[crm] drawer load failed', e); }
+  if (!_crm.open || _crm.open.id !== o.id || gen !== _crm.drawerGen) return;
+  // The owner may have started typing while this fetched (CI 45299042749: a
+  // refresh wiped a lookalike name typed during it). A re-render of the record
+  // already on screen yields to them; opening another record still renders.
+  const key = o.kind + ':' + o.id;
+  if (_crm.shown === key && _crmEditing()) return;
+  _crm.shown = key;
+  if (!x) { el.innerHTML = '<div class="cx-drawer" role="dialog"><div class="cx-dhead"><span class="crm-name">Not found</span><button class="cx-x" aria-label="Close" onclick="_crmClose()">&#x2715;</button></div></div>'; return; }
+  const p = (o.kind === 'deal' ? '/deals/' : path) + encodeURIComponent(o.id);
+  let h = '<div class="cx-drawer" role="dialog" aria-label="' + esc(x.name || x.title) + '"><div class="cx-dhead">'
+    + (o.kind !== 'deal' ? _crmGrade(x.icp_grade) : '') + '<span class="crm-name crm-dname">' + esc(x.name || x.title) + '</span>'
+    + '<button class="cx-x" aria-label="Close" onclick="_crmClose()">&#x2715;</button></div><div class="cx-dbody">';
+  if (o.kind === 'person') {
+    h += '<div class="crm-meta">' + esc([x.id, x.source ? 'added by ' + x.source : ''].filter(Boolean).join(' · ')) + '</div>';
+    h += _crmPersonBrief(x, chans, brief);
+    h += '<div class="crm-actions">' + _crmContactLinks(x) + '</div>';
+    if (x.unsubscribed_at || x.bounced_at) h += '<div class="crm-note">' + (x.unsubscribed_at ? 'Unsubscribed. ' : '') + (x.bounced_at ? 'Email bounced.' : '') + '</div>';
+    h += '<div class="cx-sec">Contact info</div><dl class="crm-kv">' + _crmField('Name', 'name', x.name, p) + _crmField('Email', 'email', x.email, p, 'email')
+      + _crmField('Phone', 'phone', x.phone, p, 'tel') + _crmField('Role', 'role', x.role, p) + _crmField('LinkedIn', 'linkedin', x.linkedin, p)
+      + _crmField('X', 'twitter', x.twitter, p) + _crmField('Location', 'location', x.location, p) + _crmField('Company', 'company', x.company, p)
+      + '<dt><label for="crmf-status">Status</label></dt><dd><select id="crmf-status" class="input" data-path="' + esc(p) + '" onchange="_crmSave(this.dataset.path,\'status\',this.value)">'
+      + ['', ..._CRM_STATUSES].map(st => '<option value="' + st + '"' + ((x.status || '') === st ? ' selected' : '') + '>' + (st ? esc(_crmLabel(st)) : 'Not set') + '</option>').join('') + '</select></dd></dl>';
+    if (x.account) h += '<div class="crm-meta">At <button class="crm-link" data-id="' + esc(x.account.id) + '" onclick="_crmOpen(\'company\',this.dataset.id)">' + esc(x.account.name) + '</button></div>';
+    h += _crmGradePicker(p, x.icp_grade, x.icp_reasons);
+    if ((x.tags || []).length) h += '<div class="cx-sec">Tags</div><div class="crm-meta">' + x.tags.map(esc).join(', ') + '</div>';
+    if ((x.deals || []).length) h += '<div class="cx-sec">Deals</div><div class="crm-stack">' + x.deals.map(d => '<div class="crm-row" role="button" tabindex="0" data-id="' + esc(d.id) + '" onclick="_crmOpen(\'deal\',this.dataset.id)"><div class="crm-main"><span class="crm-name">' + esc(d.title) + '</span><span class="crm-meta">' + esc(d.stage) + '</span></div></div>').join('') + '</div>';
+    if (x.account) h += _crmLookalikes(x.lookalikes, x.account.id);
+    h += _crmChannels(chans, 'contact', x.id) + _crmTouches(touches, 'contact', x.id);
+    h += _crmEnrollHtml(x.id, _crm.seqs, brief && brief.sequences);
+    h += _crmTimeline(x.interactions) + _crmLogForm(x.id);
+    if (x.notes) h += '<div class="cx-sec">Notes</div><div class="crm-ix-text">' + esc(x.notes) + '</div>';
+    h += _crmAskForm('person', x.id, x.name);
+  } else if (o.kind === 'company') {
+    h += '<div class="crm-meta">' + esc([x.id, x.source ? 'added by ' + x.source : ''].filter(Boolean).join(' · ')) + '</div>';
+    h += _crmCompanyFit(x, chans);
+    h += '<div class="crm-actions">' + _crmContactLinks(x) + '</div>';
+    h += '<div class="cx-sec">Company</div><dl class="crm-kv">' + _crmField('Name', 'name', x.name, p) + _crmField('Domain', 'domain', x.domain, p)
+      + _crmField('Industry', 'industry', x.industry, p) + _crmField('Size', 'size', x.size, p) + _crmField('Location', 'location', x.location, p)
+      + _crmField('LinkedIn', 'linkedin', x.linkedin, p) + '</dl>';
+    h += _crmGradePicker(p, x.icp_grade, x.icp_reasons);
+    h += '<div class="cx-sec">People</div><div class="crm-stack">' + ((x.people || []).map(pp => '<div class="crm-row" role="button" tabindex="0" data-id="' + esc(pp.id) + '" onclick="_crmOpen(\'person\',this.dataset.id)">'
+      + _crmGrade(pp.icp_grade) + '<div class="crm-main"><span class="crm-name">' + esc(pp.name) + '</span><span class="crm-meta">' + esc(pp.role || pp.email || '') + '</span></div></div>').join('') || '<div class="crm-meta">No people yet.</div>') + '</div>';
+    if ((x.deals || []).length) h += '<div class="cx-sec">Deals</div><div class="crm-stack">' + x.deals.map(d => '<div class="crm-row" role="button" tabindex="0" data-id="' + esc(d.id) + '" onclick="_crmOpen(\'deal\',this.dataset.id)"><div class="crm-main"><span class="crm-name">' + esc(d.title) + '</span><span class="crm-meta">' + esc(d.stage) + '</span></div></div>').join('') + '</div>';
+    h += _crmChannels(chans, 'account', x.id) + _crmTouches(touches, 'account', x.id);
+    h += _crmLookalikes(x.lookalikes, x.id) + _crmTimeline(x.activity) + _crmAskForm('company', x.id, x.name);
+  } else {
+    h += '<div class="crm-meta">' + esc([x.id, x.account_name, x.source ? 'added by ' + x.source : ''].filter(Boolean).join(' · ')) + '</div>';
+    h += '<dl class="crm-kv">' + _crmField('Title', 'title', x.title, p)
+      + '<dt><label for="crmf-stage">Stage</label></dt><dd><select id="crmf-stage" class="input" data-path="' + esc(p) + '" onchange="_crmSave(this.dataset.path,\'stage\',this.value)">'
+      + _CRM_STAGES.map(st => '<option' + (x.stage === st ? ' selected' : '') + '>' + st + '</option>').join('') + '</select></dd>'
+      + '<dt><label for="crmf-amount">Contract value</label></dt><dd><input id="crmf-amount" class="input" type="number" value="' + esc(x.amount != null ? x.amount : '') + '" data-path="' + esc(p) + '" onchange="_crmSave(this.dataset.path,\'amount\',this.value===\'\'?null:Number(this.value))"></dd>'
+      + '<dt><label for="crmf-mrr">MRR, if a subscription</label></dt><dd><input id="crmf-mrr" class="input" type="number" value="' + esc(x.mrr_usd != null ? x.mrr_usd : '') + '" data-path="' + esc(p) + '" onchange="_crmSave(this.dataset.path,\'mrr_usd\',this.value===\'\'?null:Number(this.value))"></dd>'
+      + _crmField('Close date', 'close_date', x.close_date, p, 'date') + _crmField('Next step', 'next_step', x.next_step, p) + _crmField('Owner', 'owner', x.owner, p)
+      + '<dt><label for="crmf-lost">Lost reason</label></dt><dd><select id="crmf-lost" class="input" data-path="' + esc(p) + '" onchange="_crmSave(this.dataset.path,\'lost_reason\',this.value)">'
+      + ['', ..._CRM_LOST_REASONS].map(r => '<option value="' + r + '"' + ((x.lost_reason || '') === r ? ' selected' : '') + '>' + (r ? esc(_crmLabel(r)) : 'Not lost') + '</option>').join('') + '</select></dd>'
+      + _crmField('App link', 'asset_url', x.asset_url, p, 'url') + '</dl>';
+    h += '<div class="crm-meta crm-wrap">A won deal needs its contract value and close date; a lost one, its reason. Proposal and won are the owner\'s to set.</div>';
+    if (/^https?:\/\//i.test(x.asset_url || '')) h += '<div class="crm-actions"><a class="btn" target="_blank" rel="noopener" href="' + esc(x.asset_url) + '">Open the app</a></div>';
+    if (stages.length) h += '<div class="cx-sec">Stage history</div><div class="crm-stack">' + stages.map(st => '<div class="crm-meta crm-wrap crm-stage-row">'
+      + esc([new Date(st.at * 1000).toLocaleDateString(), (st.from_stage ? st.from_stage + ' to ' : '') + st.to_stage, st.by, st.why].filter(Boolean).join(' · ')) + '</div>').join('') + '</div>';
+    if (x.account_id) h += '<div class="crm-actions"><button class="btn" data-id="' + esc(x.account_id) + '" onclick="_crmOpen(\'company\',this.dataset.id)">Open company</button></div>';
+    h += '<div class="cx-sec">Notes</div><textarea class="input crm-ta" aria-label="Deal notes" data-path="' + esc(p) + '" onchange="_crmSave(this.dataset.path,\'notes\',this.value)">' + esc(x.notes || '') + '</textarea>';
+  }
+  h += '</div></div>';
+  el.innerHTML = h;
+}
+
+// + New: what kind is on screen decides the form (a person, a company or a deal).
+function _crmNew() {
+  _crmOpen('new', _crm.view === 'companies' ? 'company' : _crm.view === 'deals' ? 'deal' : _crm.view === 'campaigns' ? 'campaign' : _crm.view === 'sequences' ? 'sequence' : 'person');
+}
+
+function _crmNewHtml(kind) {
+  const f = (id, ph, type = 'text') => '<input id="crm-new-' + id + '" class="input" type="' + type + '" placeholder="' + esc(ph) + '" aria-label="' + esc(ph) + '">';
+  let body = kind === 'sequence' ? f('name', 'Sequence name') + f('goal', 'Goal (book a meeting)') + f('mailboxes', 'From emails, comma separated (ethan@trymixpeek.com, ...)')
+    : kind === 'campaign' ? f('name', 'Campaign name') + f('goal', 'Goal (book IP check demos)') + f('use_case', 'Use case (ip-check, creative-dna)')
+    : kind === 'company' ? f('name', 'Company name') + f('domain', 'domain.com') + f('industry', 'Industry')
+    : kind === 'deal' ? f('title', 'Deal title') + f('account', 'Company name') + f('amount', 'Amount (USD)', 'number')
+    : f('name', 'Full name') + f('email', 'Email', 'email') + f('phone', 'Phone', 'tel') + f('company', 'Company') + f('role', 'Role') + f('linkedin', 'LinkedIn URL');
+  return '<div class="cx-drawer" role="dialog" aria-label="New ' + kind + '"><div class="cx-dhead"><span class="crm-name crm-dname">New ' + kind + '</span>'
+    + '<button class="cx-x" aria-label="Close" onclick="_crmClose()">&#x2715;</button></div><div class="cx-dbody"><div class="crm-form">' + body
+    + '<button class="btn primary" data-kind="' + kind + '" onclick="_crmCreate(this.dataset.kind)">Add</button></div></div></div>';
+}
+
+// The company for a name: the existing one (by name), else a new one.
+async function _crmAccountFor(name) {
+  name = (name || '').trim();
+  if (!name) return '';
+  const found = ((await _crmApi('/accounts?q=' + encodeURIComponent(name))) || []).find(a => a.name.toLowerCase() === name.toLowerCase());
+  if (found) return found.id;
+  return (await _crmApi('/accounts', { method: 'POST', body: JSON.stringify({ name }) })).id;
+}
+
+async function _crmCreate(kind) {
+  const v = (id) => ((document.getElementById('crm-new-' + id) || {}).value || '').trim();
+  try {
+    let id;
+    if (kind === 'sequence') {
+      if (!v('name')) throw new Error('name it');
+      // A first email step to edit; the builder adds the rest.
+      id = (await _crmApi('/sequences', { method: 'POST', body: JSON.stringify({ name: v('name'), goal: v('goal'), mailboxes: v('mailboxes'),
+        steps: [{ day: 0, channel: 'email', action: 'email', template: 'Subject: \n\nHi {first_name},\n\n' }] }) })).id;
+    } else if (kind === 'campaign') {
+      if (!v('name')) throw new Error('name it');
+      id = (await _crmApi('/campaigns', { method: 'POST', body: JSON.stringify({ name: v('name'), goal: v('goal'), use_case: v('use_case'), status: 'draft' }) })).id;
+    } else if (kind === 'company') {
+      if (!v('name')) throw new Error('name it');
+      id = (await _crmApi('/accounts', { method: 'POST', body: JSON.stringify({ name: v('name'), domain: v('domain'), industry: v('industry') }) })).id;
+    } else if (kind === 'deal') {
+      if (!v('title')) throw new Error('give it a title');
+      id = (await _crmApi('/deals', { method: 'POST', body: JSON.stringify({ title: v('title'), account_id: await _crmAccountFor(v('account')), amount: v('amount') ? Number(v('amount')) : null }) })).id;
+    } else {
+      if (!v('name')) throw new Error('name them');
+      id = (await _crmApi('/contacts', { method: 'POST', body: JSON.stringify({ name: v('name'), email: v('email'), phone: v('phone'), company: v('company'),
+        role: v('role'), linkedin: v('linkedin'), account_id: await _crmAccountFor(v('company')) }) })).id;
+    }
+    showToast('Added');
+    _crmOpen(kind === 'company' ? 'company' : kind === 'deal' ? 'deal' : kind === 'campaign' ? 'campaign' : kind === 'sequence' ? 'sequence' : 'person', id);
+    _crmLoad();
+  } catch (e) {
+    if (e.status === 409 && e.data && e.data.id) { showToast('Already in the CRM: opening it'); _crmOpen(kind === 'company' ? 'company' : 'person', e.data.id); return; }
+    showToast('Not added: ' + e.message, true);
+  }
+}
+
 // ── Habits tab ───────────────────────────────────────────────────────────────
 let _habits = [];
 const _HABIT_DAYS = ['S','M','T','W','T','F','S'];
@@ -45058,7 +49947,7 @@ async function _habitsToggle(idx, btn) {
 }
 
 async function _habitsAdd() {
-  const name = prompt('Habit name:');
+  const name = (await showPrompt('Habit name:', '', '', { trim: false }));
   if (!name || !name.trim()) return;
   _habits.push({ name: name.trim(), log: [], created: _habitsTodayKey() });
   _habitsRender();
@@ -45068,7 +49957,7 @@ async function _habitsAdd() {
 async function _habitsEdit(idx) {
   const h = _habits[idx];
   if (!h) return;
-  const name = prompt('Edit habit name:', h.name);
+  const name = (await showPrompt('Edit habit name:', '', h.name, { trim: false }));
   if (name === null) return;
   if (!name.trim()) return;
   h.name = name.trim();
@@ -45079,7 +49968,7 @@ async function _habitsEdit(idx) {
 async function _habitsDelete(idx) {
   const h = _habits[idx];
   if (!h) return;
-  if (!confirm('Delete "' + h.name + '"?')) return;
+  if (!(await showConfirm('Delete "' + h.name + '"?', 'Delete', true))) return;
   _habits.splice(idx, 1);
   _habitsRender();
   await _habitsSave();
@@ -46057,7 +50946,7 @@ function _mapSavePin() {
   const lat = parseFloat(document.getElementById('map-pin-lat').value);
   const lng = parseFloat(document.getElementById('map-pin-lng').value);
   if (!name) { document.getElementById('map-pin-name').focus(); return; }
-  if (isNaN(lat) || isNaN(lng)) { alert('Please enter valid coordinates.'); return; }
+  if (isNaN(lat) || isNaN(lng)) { showAlert('Please enter valid coordinates.'); return; }
   const tags = Array.from(document.querySelectorAll('#map-pin-tags-row input[type=checkbox]:checked')).map(function(cb) { return cb.value; });
   const status = document.getElementById('map-pin-status').value;
   const ratingV = document.getElementById('map-pin-rating').value;
@@ -46080,8 +50969,8 @@ function _mapSavePin() {
   _mapPutPin(pin);
 }
 
-function _mapDeletePin() {
-  if (!_mapEditingPin || !confirm('Delete this pin?')) return;
+async function _mapDeletePin() {
+  if (!_mapEditingPin || !(await showConfirm('Delete this pin?', 'Delete', true))) return;
   const id = _mapEditingPin;
   _mapClosePinModal();
   _mapRemovePin(id);
@@ -46131,8 +51020,8 @@ function _mapSaveTag() {
   _mapSave(); _mapCloseTagModal(); _mapRenderTags(); _mapRenderPins(); _mapRenderMarkers();
 }
 
-function _mapDeleteTag() {
-  if (!_mapEditingTag || !confirm('Delete this group? It will be removed from all pins.')) return;
+async function _mapDeleteTag() {
+  if (!_mapEditingTag || !(await showConfirm('Delete this group? It will be removed from all pins.', 'Delete', true))) return;
   const tagId = _mapEditingTag;
   const ids = _mapPins.filter(function(p) { return (p.tags||[]).indexOf(tagId) !== -1; }).map(function(p) { return p.id; });
   _mapTags = _mapTags.filter(function(t) { return t.id !== tagId; });
@@ -46226,9 +51115,9 @@ function _mapSaveList() {
   showToast('Saved list “' + name + '”');
 }
 
-function _mapDeleteList() {
+async function _mapDeleteList() {
   const l = _mapLists.find(function(x) { return x.id === _mapActiveList; });
-  if (!l || !confirm('Delete the list “' + l.name + '”? Its pins stay.')) return;
+  if (!l || !(await showConfirm('Delete the list “' + l.name + '”? Its pins stay.', 'Delete', true))) return;
   apiCall(API + '/api/map/lists/' + encodeURIComponent(l.id) + '/share', { method: 'DELETE' });
   _mapLists = _mapLists.filter(function(x) { return x.id !== l.id; });
   _mapActiveList = '';
@@ -46261,7 +51150,7 @@ async function _mapShareToggle() {
     await apiCall(API + '/api/map/lists/' + encodeURIComponent(id) + '/share', { method: 'DELETE' });
     showToast('Link turned off');
   } else {
-    if (!confirm('Anyone with the link will see this list’s pins: names, descriptions, groups, status and rating. Notes and visits stay private. Create the link?')) return;
+    if (!(await showConfirm('Anyone with the link will see this list’s pins: names, descriptions, groups, status and rating. Notes and visits stay private. Create the link?'))) return;
     // A list saved a moment ago may still be on its way to the server; sharing
     // before it lands answers "no saved list" (CI, 2026-10-24).
     if (_mapMetaSaving) await Promise.resolve(_mapMetaSaving).catch(function() {});
@@ -46333,9 +51222,9 @@ function _mapRenderBulkBar() {
 }
 
 function _mapBulkApply(op, value) { _mapBulk(Array.from(_mapSelected), op, value); }
-function _mapBulkDelete() {
+async function _mapBulkDelete() {
   const n = _mapSelected.size;
-  if (!n || !confirm('Delete ' + n + ' pin' + (n === 1 ? '' : 's') + '? Each one stays in the pin history.')) return;
+  if (!n || !(await showConfirm('Delete ' + n + ' pin' + (n === 1 ? '' : 's') + '? Each one stays in the pin history.', 'Delete', true))) return;
   _mapBulk(Array.from(_mapSelected), 'delete');
 }
 
@@ -46347,11 +51236,11 @@ async function _mapMerge(keep, drop) {
   return !!r;
 }
 
-function _mapMergeSelected() {
+async function _mapMergeSelected() {
   const ids = Array.from(_mapSelected);
   if (ids.length !== 2) return;
   const a = _mapPins.find(function(p) { return p.id === ids[0]; }), b = _mapPins.find(function(p) { return p.id === ids[1]; });
-  if (!a || !b || !confirm('Merge “' + b.name + '” into “' + a.name + '”? Groups and notes are combined.')) return;
+  if (!a || !b || !(await showConfirm('Merge “' + b.name + '” into “' + a.name + '”? Groups and notes are combined.', 'Merge', false))) return;
   _mapMerge(a.id, b.id);
 }
 
@@ -46449,7 +51338,7 @@ async function _mapPinHistory() {
 async function _mapLinkAllPlaces() {
   const n = _mapPins.filter(function(p) { return !p.placeId && !(p.placeLink && p.placeLink.status === 'no_match'); }).length;
   if (!n) { showToast('Every pin is already linked or checked'); return; }
-  if (!confirm('Look up ' + n + ' pin' + (n === 1 ? '' : 's') + ' on Google? Each is one Google Places request on your API key.')) return;
+  if (!(await showConfirm('Look up ' + n + ' pin' + (n === 1 ? '' : 's') + ' on Google? Each is one Google Places request on your API key.'))) return;
   const r = await apiCall(API + '/api/map/places/link', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ limit: n }) });
   const d = r ? await r.json().catch(function() { return null; }) : null;
   if (d) showToast('Linked ' + d.linked + ', no match ' + d.no_match + (d.failed ? ', failed ' + d.failed : ''));
@@ -47729,6 +52618,12 @@ function _schedAuditRow(r, live) {
     const gonePill = gone
       ? ' <span style="font-size:var(--fs-4xs);color:var(--red);border:1px solid var(--red);border-radius:var(--radius-sm);padding:0 var(--space-1);" title="This schedule no longer exists — visible only here">gone</span>'
       : '';
+    // The ledger record (P2 fold): who the server PROVED made the change.
+    // `by_who` is only what the write claimed; an anonymous record proves nothing.
+    const proven = r.ledger && r.ledger.actor && r.ledger.actor !== 'anonymous' ? r.ledger.actor : '';
+    const provenHtml = proven
+      ? ' <span class="sx-audit-proven" title="Ledger record #' + esc(String(r.ledger.seq)) + ': the actor the server verified">(proven: ' + esc(proven) + ')</span>'
+      : '';
     const diff = (r.old_value || r.new_value)
       ? '<div style="color:var(--dim);font-size:var(--fs-3xs);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;">'
         + (r.old_value ? esc(String(r.old_value).slice(0, 60)) + ' \u2192 ' : '')
@@ -47737,7 +52632,7 @@ function _schedAuditRow(r, live) {
     return '<div style="padding:var(--space-1) 0;border-bottom:1px solid var(--border);font-size:var(--fs-xs);">'
       + '<div style="display:flex;gap:var(--space-1-5);align-items:baseline;flex-wrap:wrap;">'
       + '<span style="font-weight:600;">' + esc(r.title || r.schedule_id || '?') + '</span>' + gonePill
-      + '<span style="color:var(--dim);">' + label + ' by </span>' + whoHtml
+      + '<span style="color:var(--dim);">' + label + ' by </span>' + whoHtml + provenHtml
       + '<span style="color:var(--dim);margin-left:auto;">' + timeAgo(Number(r.ts) || 0) + '</span>'
       + '</div>' + diff + '</div>';
 }
@@ -47965,7 +52860,9 @@ function _sxStatus(s, runs) {
   // disabled_reason / lock_reason (0125): say WHY it is off, and that a
   // worker cannot turn an owner-locked schedule back on.
   if (!s.enabled) return { key: 'paused', label: (s.sched_type === 'once' && s.last_run) ? 'Done' : 'Paused',
-    why: s.locked_by ? ('Disabled by the owner and locked: a worker cannot re-enable it. ' + (s.lock_reason || '')) : (s.disabled_reason || '') };
+    why: s.locked_by ? ('Disabled by the owner and locked: a worker cannot re-enable it. ' + (s.lock_reason || ''))
+      : s.disabled_reason === 'goal_check_worker_stopped' ? 'Paused while its worker is stopped; it resumes when the worker runs'
+      : (s.disabled_reason || '') };
   if (_sxClass(s) === 'unknown') return { key: 'unparsed', label: 'Unparsed' };
   // Pass/fail (schedule_check.rs): the check, not the delivery, says whether
   // the work is done, so a failing check outranks a delivered run.
@@ -48250,8 +53147,23 @@ function _sxToldHTML(s) {
     + (n.delivery ? '; ' + n.delivery : '');
   return `<span class="sx-told sx-sub" data-route="${esc(n.route || '')}" title="${esc(tip)}">${esc(t)}</span>`;
 }
+// A schedule a configuration key keeps in step (managed_by, migration 0181):
+// which key, and where the owner changes its command or interval.
+const _SX_MANAGED = {
+  'goal-check': { key: 'AMUX_GOAL_CHECK', what: 'Goal check',
+    how: 'Created by AMUX_GOAL_CHECK. Change the check or AMUX_GOAL_CHECK_INTERVAL_S in the worker\'s Scope tab; clearing the key removes this schedule. Pause, resume and Run now work here.' },
+};
+function _sxManaged(s) {
+  const m = s && s.managed_by;
+  return m ? (_SX_MANAGED[m] || { key: m, what: m, how: 'Kept in step with ' + m + '.' }) : null;
+}
+function _sxManagedHTML(s) {
+  const m = _sxManaged(s);
+  return m ? `<span class="sx-managed sx-sub" title="${esc(m.how)}">${esc(m.key)}</span>` : '';
+}
 function _sxSearchHay(s) {
-  return [s.title, s.session, s.command, s.schedule_expr, s.recurrence, s.id, _sxFreq(s), s.kind === 'shell' ? 'shell command' : 'worker prompt']
+  const m = _sxManaged(s);
+  return [s.title, s.session, s.command, s.schedule_expr, s.recurrence, s.id, _sxFreq(s), s.kind === 'shell' ? 'shell command' : 'worker prompt', m && m.key, m && m.what]
     .filter(Boolean).join(' ').toLowerCase();
 }
 
@@ -48264,7 +53176,7 @@ function _sxRowHTML(s, runMap, sessMap, scoped) {
   return `<div class="sx-row sched-item${sel ? ' selected' : ''}" data-sched-id="${id}" data-status="${st.key}" role="button" tabindex="0"
       onclick="openSchedDetail('${idJs}')" onkeydown="if(event.key==='Enter'&&event.target===this)openSchedDetail('${idJs}')">
     <label class="sx-cell sx-sel" onclick="event.stopPropagation()"><input type="checkbox" ${sel ? 'checked' : ''} onchange="_sxToggleSel('${idJs}',this.checked)" aria-label="Select ${esc(s.title)}"></label>
-    <div class="sx-cell sx-name">${_sxTypeIcon(s)}<div class="sx-name-text"><span class="sx-title">${esc(s.title)}</span><code class="sched-id-badge" title="Schedule id: click to copy" onclick="event.stopPropagation();_copySchedId('${idJs}')">${id}</code>${_sxToldHTML(s)}</div></div>
+    <div class="sx-cell sx-name">${_sxTypeIcon(s)}<div class="sx-name-text"><span class="sx-title">${esc(s.title)}</span><code class="sched-id-badge" title="Schedule id: click to copy" onclick="event.stopPropagation();_copySchedId('${idJs}')">${id}</code>${_sxManagedHTML(s)}${_sxToldHTML(s)}</div></div>
     ${scoped ? '' : `<div class="sx-cell sx-worker">${_sxWorkerChip(s, sessMap)}</div>`}
     <div class="sx-cell sx-freq"><span title="${esc(freqTitle)}">${esc(_sxFreq(s))}</span>${_schedLastRunHTML(s)}</div>
     <div class="sx-cell sx-nextc">${_sxNextCell(s, st)}</div>
@@ -48921,6 +53833,8 @@ function _sxRenderDetail() {
       ['Last run', _sxFmtWhen(s.last_run)],
       ['Total runs', esc(String(s.run_count || 0))],
     ];
+    const managed = _sxManaged(s);
+    if (managed) rows.push(['Managed by', `<span class="sx-managed">${esc(managed.key)}</span><div class="sx-dim sx-sub">${esc(managed.how)}</div>`]);
     if (_sxToldText(s)) rows.push(['Failure notice', _sxToldHTML(s)]);
     if (s.last_delivery) rows.push(['Last delivery', esc(s.last_delivery)]);
     if (s.last_refusal_reason) rows.push(['Last refusal', `<span class="sx-bad">${esc(s.last_refusal_reason)}</span>`]);
@@ -49755,6 +54669,12 @@ function _bindMdFileLinks(container) {
       return;
     }
     const w = e.target.closest && e.target.closest('.md-worker-link');
+    if (w && container.contains(w) && w.dataset.worker && !(e.metaKey || e.ctrlKey)) {
+      e.preventDefault();
+      e.stopPropagation();
+      _mdTaskOpen(w);
+      return;
+    }
     if (w && container.contains(w) && w.dataset.worker) {
       e.preventDefault();
       e.stopPropagation();
@@ -49893,7 +54813,31 @@ function _mdUseWikiLinks() {   // and math (the same marked.use call)
       return { type: 'workerMention', raw: m[0], name: m[1] };
     },
     renderer(t) {
-      return '<a href="#peek=' + encodeURIComponent(t.name) + '" class="md-worker-link" data-worker="' + esc(t.name) + '" title="Open ' + esc(t.name) + '">@' + esc(t.name) + '</a>';
+      return '<a href="#peek=' + encodeURIComponent(t.name) + '" class="md-worker-link" data-worker="' + esc(t.name) + '" title="Status and ask ' + esc(t.name) + ' (⌘-click opens it)">'
+        + '<span class="md-worker-dot" data-status="' + esc(_mdWorkerDotStatus(t.name)) + '" aria-hidden="true"></span>@' + esc(t.name) + '</a>';
+    },
+  }, {
+    // A file path written as plain text in a file's preview is a link to that
+    // file (owner, 2026-11-18: "file path is clickable and on mouseover shows
+    // a preview"). Absolute or ~/ paths only; trailing punctuation stays text.
+    // Same gate as @worker: a preview asked for it.
+    name: 'filePath', level: 'inline',
+    start(src) {
+      if (!_mdWorkerLinks) return undefined;
+      const m = /(^|[\s(])(?:~|\/(?:Users|home|Volumes|private|opt|tmp|var|etc))\//.exec(src);
+      return m ? m.index + m[1].length : undefined;
+    },
+    tokenizer(src) {
+      if (!_mdWorkerLinks) return undefined;
+      const m = /^(?:~|\/(?:Users|home|Volumes|private|opt|tmp|var|etc))\/[^\s<>()\[\]"'`]+/.exec(src);
+      if (!m) return undefined;
+      const path = m[0].replace(/[.,;:!?]+$/, '');
+      if (path.split('/').filter(Boolean).length < 2) return undefined;
+      return { type: 'filePath', raw: path, path };
+    },
+    renderer(t) {
+      const isDir = t.path.endsWith('/');
+      return '<a href="#" class="md-file-link md-path-link" data-file="' + esc(t.path) + '"' + (isDir ? ' data-dir="1"' : '') + ' title="' + esc(t.path) + '">' + esc(t.path) + '</a>';
     },
   }, {
     // #tag in the editor's preview: a chip, and a click finds the others.
@@ -51393,10 +56337,10 @@ async function _colMigrateAll(from, to, lane) {
   if (!n) { showToast('"' + fl + '" has no cards to migrate'); return; }
   // SAY HOW MANY, and say it is not undoable in one action — the same rule
   // AMUX-2491 set for the column delete dialog. The count is the decision.
-  if (!confirm('Migrate all ' + n + ' card' + (n === 1 ? '' : 's')
+  if (!(await showConfirm('Migrate all ' + n + ' card' + (n === 1 ? '' : 's')
       + (lane ? ' belonging to ' + lane : ' across ALL workers')
       + ' from "' + fl + '" to "' + tl + '"?\n\nEach move is recorded on the card, but there '
-      + 'is no single undo; reversing this means migrating them back.')) return;
+      + 'is no single undo; reversing this means migrating them back.'))) return;
   try {
     const r = await fetch(API + '/api/board/bulk-migrate', {
       method: 'POST',
@@ -52481,6 +57425,7 @@ function renderBoard() {
   _boardEnsureFull();
   // Skip re-render while a drag is in progress — queue it for when drag ends
   if (document.body.classList.contains('board-dragging')) { _boardRenderPending = true; return; }
+  if (_deferForSortableDrag(renderBoard, 'board')) return;
   renderBoardFilters();
   const container = document.getElementById('board-columns');
   // Global columns scroll horizontally. Keep activity above them, outside the
@@ -53880,6 +58825,7 @@ async function openBoardDetail(id) {
   }
   if (!detailIdentityCurrent()) return;
   boardDetailId = id;
+  _navVisit('card', id, item.title || id);
   // Render instantly from cache, then correct it from the server. Blocking the
   // modal on a fetch would make every card open feel slow for a field most
   // opens never edit.
@@ -55491,13 +60437,13 @@ async function _saveEventOnce(id) {
   try {
     const url = API + '/api/cal-events' + (id ? '/' + id : '');
     const r = await fetch(url, { method: id ? 'PATCH' : 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
-    if (!r.ok) { const e = await r.json().catch(() => ({})); alert(e.error || 'Save failed'); return; }
-  } catch (e) { alert('Save failed: ' + e.message); return; }
+    if (!r.ok) { const e = await r.json().catch(() => ({})); await showAlert(e.error || 'Save failed'); return; }
+  } catch (e) { await showAlert('Save failed: ' + e.message); return; }
   closeEventModal();
   await fetchCalEvents();
 }
 async function deleteEvent(id) {
-  if (!confirm('Delete this event?')) return;
+  if (!(await showConfirm('Delete this event?', 'Delete', true))) return;
   try { await fetch(API + '/api/cal-events/' + id, { method: 'DELETE' }); showToast('Event deleted'); } catch (e) { showToast('Delete failed'); }
   closeEventModal();
   await fetchCalEvents();
@@ -56953,6 +61899,7 @@ function connectSSE() {
     // On reconnect after being offline / zombie: catch up on anything we missed.
     // Note: _sseRetries is reset above, so we key off wasOffline alone.
     if (wasOffline) {
+      _outboxServerBack('sse_reconnect');
       setTimeout(_runDeltaSync, 200);
       _stateSync.catchUp().catch(error => _interactionDiagnostic({verdict:'sync_catchup_failed', error:String(error), measured:true, n_considered:1}));
       setTimeout(() => { fetchSessions(); fetchBoard(); }, 250);
@@ -56980,9 +61927,8 @@ function connectSSE() {
           _sessionsReadAt = Date.now();
           _peekChatStateSync();
           _sessionsSnapshotEpoch++;
-          // Quota-full store: drop the cache rather than let the throw break SSE handling
-          try { localStorage.setItem('amux_sessions_cache', j); localStorage.setItem('amux_sessions_cache_at', String(Date.now())); }
-          catch (e2) { try { localStorage.removeItem('amux_sessions_cache'); } catch (e3) {} }
+          // Throttled; a quota-full store drops the cache (see _saveSessionsCache)
+          _saveSessionsCache(j);
           render();
           // Keep an OPEN peek/worker view live on a session event, not only the
           // card/list. render() above refreshed the list; the open detail view
@@ -57032,6 +61978,9 @@ function connectSSE() {
           _fireAmuxAlert(a);
           if (a.type === 'steering_delivered' && a.session === peekSession) { if (_peekTab === 'steering') _steeringRender(); else _steeringUpdateBadge(); }
         }
+      } else if (msg.type === 'state' && msg.payload && msg.payload.entity_type
+                 && msg.payload.entity_type.kind === 'other' && /^crm_/.test(msg.payload.entity_type.data || '')) {
+        _crmOnEvent();
       } else if (msg.type === 'state' && msg.payload && msg.payload.entity_type
                  && msg.payload.entity_type.kind === 'other' && msg.payload.entity_type.data === 'conversation') {
         let ev = {};
@@ -57249,6 +62198,7 @@ function _resyncEverything() {
 function _onClientResume(reason) {
   peekCheckSelection({ type: 'resume' });
   if (document.hidden) { _peekPollStop('hidden'); return; }
+  _chatResume();
   _resumePendingUploads();
   // Resume the open-view poller if we're on a peek and it was paused while
   // hidden; also refetch the log and repaint the status badge so a tab that
@@ -57333,6 +62283,7 @@ loadBranding();
 
 // Initialize chrome tabs
 _chromeRender();
+{ const _ctb = document.getElementById('chrome-tabs-bar'); if (_ctb) _chromeTabDragSetup(_ctb); }
 // This browser tab owns its bar from its first load, so its reload reads its own.
 _chromeSave();
 _chromeUpdateOffsets();
@@ -57530,7 +62481,7 @@ _idb.get('offline_queue').then(async val => {
   if (offlineQueue.length || (val && val.length)) {
     setTimeout(() => {
       if (online && navigator.onLine !== false && (offlineQueue.length || drafts.length)) {
-        runSyncBanner(true);
+        if (!_outboxServerBack('startup')) runSyncBanner(true);
       }
     }, 4000);
   }
@@ -58828,6 +63779,7 @@ function _vaultGroupsOf(i) { return String(i.target || '').split(',').map(g => g
 const _vault = { items: [], workers: [], groups: [], keystore: '', tab: 'secrets', q: '', scope: '', group: '',
   worker: '', sort: 'name', prov: null, revealed: {}, timers: {}, loadErr: '' };
 const _VAULT_ICONS = {
+  copy: '<rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V5a2 2 0 0 1 2-2h10"/>',
   key: '<circle cx="8" cy="15" r="4"/><path d="M10.8 12.2L20 3M16 7l3 3M13.5 9.5l2 2"/>',
   card: '<rect x="3" y="6" width="18" height="12" rx="2"/><path d="M3 10h18"/>',
   shield: '<path d="M12 3l7 3v5c0 4.5-3 8-7 10-4-2-7-5.5-7-10V6z"/><path d="M9 12l2 2 4-4"/>',
@@ -59103,7 +64055,10 @@ function _vaultTableHtml(list, idPrefix) {
       return '<tr class="vault-row" data-id="' + esc(i.id) + '">'
         + '<td data-label="Name"><div class="vault-name"><code>' + esc(i.key) + '</code>' + _vaultIdBadge(i.id) + (i.note ? '<span class="ui-help">' + esc(i.note) + '</span>' : '') + '</div></td>'
         + '<td data-label="Value"><div class="vault-value"><span class="vault-mask' + (shown ? ' revealed' : '') + '" id="' + idPrefix + esc(i.id) + '">' + (shown ? esc(_vault.revealed[i.id]) : '••••••••••••') + '</span>'
-        + '<button class="vault-icon-btn" aria-label="' + (shown ? 'Hide ' : 'Reveal ') + esc(i.key) + '" aria-pressed="' + shown + '" title="' + (shown ? 'Hide' : 'Reveal (recorded in the audit log)') + '" onclick="_vaultReveal(\'' + escJs(i.id) + '\')">' + _vaultIcon(shown ? 'eyeOff' : 'eye') + '</button></div></td>'
+        + '<button class="vault-icon-btn" aria-label="' + (shown ? 'Hide ' : 'Reveal ') + esc(i.key) + '" aria-pressed="' + shown + '" title="' + (shown ? 'Hide' : 'Reveal (recorded in the audit log)') + '" onclick="_vaultReveal(\'' + escJs(i.id) + '\')">' + _vaultIcon(shown ? 'eyeOff' : 'eye') + '</button>'
+        // Copy only while revealed (owner, 2026-11-18): it reads the value by id, never from the markup.
+        + (shown ? '<button class="vault-icon-btn vault-copy" aria-label="Copy ' + esc(i.key) + '" title="Copy the value" onclick="_vaultCopy(\'' + escJs(i.id) + '\')">' + _vaultIcon('copy') + '</button>' : '')
+        + '</div></td>'
         + '<td data-label="Scope">' + _vaultChip(i.scope) + '</td>'
         + '<td data-label="Provisioned to">' + _vaultProvisionedTo(i) + forWorker + '</td>'
         + '<td data-label="Updated"><span title="' + esc(new Date((i.updated || 0) * 1000).toLocaleString()) + '">' + esc(timeAgo(i.updated)) + '</span><span class="ui-help"> · v' + esc(String(i.version || 1)) + '</span></td>'
@@ -59145,6 +64100,11 @@ function _vaultMenu(event, id) {
 function _vaultMask(id) {
   clearTimeout(_vault.timers[id]); delete _vault.timers[id];
   delete _vault.revealed[id];
+}
+function _vaultCopy(id) {
+  if (!Object.prototype.hasOwnProperty.call(_vault.revealed, id)) { showToast('Reveal it first'); return; }
+  const item = (_vault.items || []).find(x => x.id === id);
+  _copyTextWithToast(_vault.revealed[id], 'Copied ' + ((item && item.key) || 'the value'));
 }
 function _vaultMaskAll() { for (const id of Object.keys(_vault.revealed)) _vaultMask(id); }
 async function _vaultReveal(id) {
@@ -59427,8 +64387,157 @@ async function _vaultAudit(key) {
       + '<span class="vault-audit-what">' + line(x) + '</span><time class="ui-help" title="' + esc(new Date((x.ts || 0) * 1000).toLocaleString()) + '">' + esc(timeAgo(x.ts)) + '</time></li>').join('') + '</ol>'
       : '<p class="ui-help">Nothing recorded yet.</p>');
 }
+// ── Settings > This Mac: the Mac app's own settings, in the one Settings ──
+// The app answers through amuxSettings (desktop/amux-settings.swift
+// settingsAction) and calls _macSettingsState with what to draw; ⌘, and every
+// "Settings…" menu item open this tab (owner, 2026-11-25: "consolidate all our
+// settings"). A browser has no such bridge, so the tab stays hidden there.
+let _macSettings = null;
+function _macSettingsBridge() { return window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.amuxSettings; }
+function _macSettingsSend(action, name, value) {
+  const b = _macSettingsBridge();
+  if (b) b.postMessage({ action, name: name || '', value });
+}
+function _macSettingsTabSync() {
+  const t = document.getElementById('settings-tab-mac');
+  if (t) t.hidden = !_macSettingsBridge();
+}
+// The Mac app's Settings window (desktop/amux-settings.swift
+// SettingsWindowController) loads /?settings_window=1: Settings fills that
+// window and is all it shows, apart from every amux window (owner, 2026-11-27).
+// The app asks this before trusting the page; an older dashboard answers no.
+function _settingsWindowMode() { return /[?&]settings_window=/.test(location.search); }
+(function _settingsWindowBoot() {
+  if (!_settingsWindowMode()) return;
+  document.documentElement.classList.add('settings-window');
+  const boot = () => {
+    // This Mac first when the app is listening, else the last tab.
+    const mac = _macSettingsOpen();
+    if (!mac) { const m = document.getElementById('settings-menu'); if (m && !m.classList.contains('open')) toggleSettings(); }
+    console.info('[settings] verdict=settings_window_open mac_tab=' + mac);
+  };
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', boot); else setTimeout(boot, 0);
+})();
+// Called by the app (showSettings). True means the tab is open.
+function _macSettingsOpen() {
+  if (!_macSettingsBridge()) return false;
+  _macSettingsTabSync();
+  const menu = document.getElementById('settings-menu');
+  if (!menu) return false;
+  if (!menu.classList.contains('open')) toggleSettings();
+  _settingsTab('mac');
+  return true;
+}
+function _macSettingsState(s) {
+  _macSettings = s || null;
+  _macSettingsRender();
+}
+function _macToggleRow(key, label, hint) {
+  const on = !!(_macSettings.toggles || {})[key];
+  return '<div class="settings-row mac-set-row"><label class="mac-set-label" for="mac-set-' + key + '"><b>' + esc(label) + '</b>'
+    + (hint ? '<span class="ui-help">' + esc(hint) + '</span>' : '') + '</label>'
+    + '<label class="theme-toggle"><input type="checkbox" id="mac-set-' + key + '"' + (on ? ' checked' : '')
+    + ' onchange="_macSettingsSend(\'toggle\',\'' + key + '\',this.checked)"><span class="theme-track"><span class="theme-thumb"></span></span></label></div>';
+}
+let _macSettingsDraws = 0;
+function _macSettingsRender() {
+  const host = document.getElementById('mac-settings');
+  if (!host) return;
+  host.dataset.draws = String(++_macSettingsDraws);
+  const s = _macSettings;
+  if (!s) { host.innerHTML = '<p class="ui-help">Loading this Mac\'s settings…</p>'; return; }
+  const sec = (label, body) => '<div class="settings-section-label">' + esc(label) + '</div>' + body + '<div class="settings-sep"></div>';
+  const ws = s.workspaces || [];
+  const wsRows = ws.length ? ws.map(w => {
+    // A name can carry any character (a workspace saved on another Mac syncs here): escJs.
+    const n = "'" + escJs(w.name) + "'";
+    return '<div class="settings-row mac-set-row mac-set-stack"><div class="mac-set-label"><b>' + esc(w.name) + '</b><span class="ui-help">'
+      + esc(w.summary) + (w.open ? ' · open now' : '') + ' · saved ' + esc(w.saved) + '</span></div>'
+      + '<span class="mac-set-actions"><button class="btn primary" onclick="_macSettingsSend(\'open\',' + n + ')">Open</button>'
+      + '<button class="btn" title="Replace with the windows open now" onclick="_macSettingsSend(\'update\',' + n + ')">Update</button>'
+      + '<button class="btn" onclick="_macSettingsSend(\'rename\',' + n + ')">Rename</button>'
+      + '<button class="btn danger" onclick="_macSettingsSend(\'delete\',' + n + ')">Delete</button></span></div>';
+  }).join('') : '<p class="ui-help">No saved workspaces yet. Arrange your windows across your Desktops, then save them here.</p>';
+  const opt = (v, t, cur) => '<option value="' + esc(v) + '"' + (v === cur ? ' selected' : '') + '>' + esc(t) + '</option>';
+  const launch = [['last', 'Reopen the windows from last time'], ['new', 'Open one new window']]
+    .concat(ws.map(w => ['layout:' + w.name, 'Open workspace: ' + w.name])).map(o => opt(o[0], o[1], s.launch)).join('');
+  const split = [['right', 'To the right'], ['below', 'Below'], ['longer', "Along the pane's longer side"]].map(o => opt(o[0], o[1], s.split)).join('');
+  const perms = (s.permissions || []).map(p => {
+    const on = p.state === 'on';
+    return '<div class="settings-row mac-set-row" data-permission="' + esc(p.id || '') + '"><div class="mac-set-label"><b>' + esc(p.name || '') + '</b><span class="ui-help">' + esc(p.for || '') + '</span></div>'
+      + '<span class="mac-perm-state" data-state="' + esc(p.state || '') + '">' + (on ? 'On' : p.state === 'off' ? 'Off' : 'Not set up') + '</span>'
+      + (on ? '' : '<button class="btn" onclick="_macSettingsSend(\'permission\',\'' + escJs(p.id || '') + '\')">Turn On</button>') + '</div>';
+  }).join('');
+  const u = s.update || {};
+  // The app redraws this on every change from any window; a name being typed survives it.
+  const typing = document.getElementById('mac-ws-name');
+  const typed = typing ? typing.value : '', hadFocus = typing && document.activeElement === typing;
+  host.innerHTML =
+    sec('Workspaces', wsRows + '<div class="settings-row mac-set-row"><input class="input" id="mac-ws-name" placeholder="Name this workspace, e.g. Morning triage"'
+      + ' onkeydown="if(event.key===\'Enter\')_macSettingsSaveWs()"><button class="btn primary" id="mac-ws-save" onclick="_macSettingsSaveWs()">Save current windows</button></div>')
+    + sec('Computer use', _macToggleRow('computerUse', "Let workers use this Mac's apps",
+      "In the background, with their own cursor: your pointer and keyboard stay yours. Each worker may use only the apps you approve for it (AMUX_MAC_APPS in its Scope tab); terminals, password managers and System Settings stay off limits. ⌘⇧Esc stops it from any app. Now: " + (s.computerUseNow || '') + '.'))
+    + sec('Permissions', perms || '<p class="ui-help">No permissions to show.</p>')
+    + sec('Quick Ask', _macToggleRow('quickAsk', '⌥Space asks a worker from any app', 'A small panel to send a worker a message, with the window you were in or the text you selected attached if you want.'))
+    + sec('When amux opens', '<div class="settings-row mac-set-row"><select class="input" id="mac-set-launch" onchange="_macSettingsSend(\'launch\',\'\',this.value)">' + launch + '</select></div>'
+      + _macToggleRow('openAtLogin', 'Open amux at login', 'So a restart comes back to your windows on their Desktops. Now: ' + (s.openAtLoginNow || '') + '.')
+      + '<p class="ui-help">Each window goes back to its display and Desktop (' + (s.spacesCanMove ? 'available on this Mac' : 'not available on this macOS, so windows open on the current Desktop') + ').</p>')
+    + sec('Windows', _macToggleRow('menuBar', 'Show in menu bar', 'The amux icon, with who needs you, new windows, recording, computer use, pins and workspaces.')
+      + _macToggleRow('notifications', 'Notifications', 'Each new item waiting on you, and Messages addressed to you.')
+      + _macToggleRow('dockBadge', 'Show count on Dock icon', 'The number of items waiting on you.')
+      + _macToggleRow('zoomAllWindows', 'Zoom all windows together', 'Zoom in and out changes every amux window and tab. Off: only the tab you are in. Reset always puts every window back to 100%.')
+      + _macToggleRow('snapToGrid', 'Snap windows to a grid', 'While you drag, an outline shows where the window lands. Hold Option to place it freely.')
+      + '<div class="settings-row mac-set-row"><label class="mac-set-label" for="mac-set-split"><b>Split opens the new pane</b></label><select class="input" id="mac-set-split" onchange="_macSettingsSend(\'splitDirection\',\'\',this.value)">' + split + '</select></div>')
+    + _macStorageSection(s.storage, sec)
+    + _macLimitsSection(s.limits, sec)
+    + sec('Updates', '<div class="settings-row mac-set-row mac-set-stack"><div class="mac-set-label"><b>This app: ' + esc(u.built || '') + '</b><span class="ui-help" id="mac-upd-status" data-state="' + esc(u.state || '') + '">'
+      + esc(u.detail || 'Check whether a newer build is out.') + '</span></div><span class="mac-set-actions">'
+      + (u.canInstall ? '<button class="btn primary" id="mac-upd-install" onclick="_macSettingsSend(\'update-install\')"' + (u.busy ? ' disabled' : '') + '>Update and Relaunch</button>' : '')
+      + '<button class="btn" id="mac-upd-check" onclick="_macSettingsSend(\'update-check\')"' + (u.busy ? ' disabled' : '') + '>Check for Updates</button></span></div>')
+    + '<div class="settings-section-label">Server</div><div class="settings-row mac-set-row"><div class="mac-set-label"><b>' + esc(s.server || 'not connected') + '</b><span class="ui-help">Every window connects here.</span></div>'
+      + '<button class="btn" onclick="_macSettingsSend(\'server\')">Change…</button></div>';
+  const again = document.getElementById('mac-ws-name');
+  if (again && typed) again.value = typed;
+  if (again && hadFocus) again.focus();
+}
+// Saved page data (desktop/amux-storage.swift). WebKit's localStorage log for
+// the server reached 23 GB in the owner's app (2026-11-26) and every outbox read
+// stalled on it. Compact keeps every saved item and drops the log; the app also
+// does it by itself past 1 GB, at launch or while in the background.
+// The app's limits (desktop/amux-settings.swift appLimits), each an
+// AMUX_DESKTOP_* variable until 2026-11-26 (owner: "all should be configurable
+// in the ui"). An emptied field goes back to the default; a variable set in the
+// app's environment still wins and is shown as such.
+function _macLimitsSection(limits, sec) {
+  if (!limits || !limits.length) return '';
+  const rows = limits.map(l => {
+    const id = 'mac-limit-' + esc(l.key);
+    const note = l.fromEnv ? ' Set by ' + l.key + ' in the environment, which wins.' : (l.set ? '' : ' Default.');
+    return '<div class="settings-row mac-set-row"><label class="mac-set-label" for="' + id + '"><b>' + esc(l.label) + '</b><span class="ui-help">'
+      + esc((l.help || '') + note) + '</span></label><span class="mac-set-actions"><input class="input mac-limit-input" type="number" min="0" step="1" inputmode="numeric" id="' + id + '"'
+      + ' data-key="' + esc(l.key) + '" value="' + esc(String(Math.round(l.value))) + '" placeholder="' + esc(String(Math.round(l.default))) + '"' + (l.fromEnv ? ' disabled' : '')
+      + ' onchange="_macSettingsSend(\'limit\',this.dataset.key,this.value)"><span class="ui-help">' + esc(l.unit) + '</span></span></div>';
+  }).join('');
+  return sec('Memory and storage', rows);
+}
+function _macStorageSection(st, sec) {
+  if (!st) return '';
+  const size = st.measured ? st.size : 'not measured';
+  const help = st.large ? 'This is more than it should be and can slow amux down. Compacting keeps your queued messages, drafts and preferences, and every amux page reloads.'
+    : 'Queued messages, drafts and preferences this app keeps for the server. Compacting keeps all of them and every amux page reloads.';
+  return sec('Storage', '<div class="settings-row mac-set-row mac-set-stack"><div class="mac-set-label"><b id="mac-storage-size" data-bytes="' + esc(String(st.bytes || 0))
+    + '" data-large="' + (st.large ? '1' : '0') + '">Saved page data: ' + esc(size) + '</b><span class="ui-help" id="mac-storage-status">'
+    + esc(st.busy ? 'Compacting…' : (st.last || help)) + '</span></div><span class="mac-set-actions"><button class="btn' + (st.large ? ' primary' : '')
+    + '" id="mac-storage-compact" onclick="_macSettingsSend(\'compactStorage\')"' + (st.busy ? ' disabled' : '') + '>Compact</button></span></div>');
+}
+function _macSettingsSaveWs() {
+  const i = document.getElementById('mac-ws-name');
+  const v = i && i.value.trim();
+  if (v) { i.value = ''; _macSettingsSend('save', v); }
+}
 function _settingsTab(name) {
   if (name === 'integrations') setTimeout(() => { _chatgptAppLoad(); }, 0);
+  if (name === 'mac') { _macSettingsTabSync(); _macSettingsRender(); _macSettingsSend('state'); }
   const menu = document.getElementById('settings-menu');
   if (!menu) return;
   menu.querySelectorAll('.settings-tab-btn').forEach(b =>
@@ -59503,9 +64612,11 @@ function toggleSettings() {
   const open = menu.classList.toggle('open');
   if(!open) closeSettings();
   if (open) {
+    _macSettingsTabSync();
     // Restore the last-used settings tab (default: account) before painting.
     let savedTab = 'account';
     try { savedTab = localStorage.getItem('amux_settings_tab') || 'account'; } catch (e) {}
+    if (savedTab === 'mac' && !_macSettingsBridge()) savedTab = 'account';
     _settingsTab(savedTab);
     // Load the server-saved caps before painting, so the selects show the real
     // values rather than defaults that then silently change under the user.
@@ -59893,7 +65004,7 @@ async function _standingApprovalsLoad() {
   } catch (e) { usesEl.textContent = 'Could not load the FYI feed'; }
 }
 async function _standingApprovalRevoke(id, btn) {
-  if (!confirm('Revoke ' + id + '? Workers will escalate these asks to you again.')) return;
+  if (!(await showConfirm('Revoke ' + id + '? Workers will escalate these asks to you again.', 'Revoke', true))) return;
   if (btn) { btn.disabled = true; btn.textContent = 'Revoking…'; }
   try {
     const r = await fetch(API + '/api/approvals/standing/' + encodeURIComponent(id), { method: 'DELETE' });
@@ -59939,7 +65050,57 @@ async function sendTestAlert(btn) {
   if (btn) btn.disabled = false;
 }
 
+// Settings opens INSIDE the window, wherever the gear is. On a wide screen the
+// menu hung under the gear, so when the Needs-you approvals above the header
+// pushed the gear down (777px in an 832px Mac app window, 2026-11-25) the menu
+// started 55px from the bottom and the owner could not open Settings at all.
+// Under the gear when there is room for most of it, else beside the gear from
+// the top, so the gear stays clickable. A phone keeps its own CSS placement.
+function _settingsPlace() {
+  const menu = document.getElementById('settings-menu');
+  // The Settings window places it with CSS (html.settings-window).
+  if (!menu || _settingsWindowMode()) return;
+  const st = menu.style;
+  // The menu lives in the sticky header, whose stacking level (40) is under
+  // the held-email strip's (90): wherever they overlap the strip painted over
+  // the menu. While Settings is open the header sits above the strip, still
+  // under the overlays (100+, AF-390).
+  const header = menu.closest('.header-row');
+  if (!menu.classList.contains('open') || window.matchMedia('(max-width: 600px)').matches) {
+    st.position = st.top = st.right = st.maxHeight = st.maxWidth = '';
+    if (header) header.style.zIndex = '';
+    return;
+  }
+  if (header) header.style.zIndex = '95';
+  const vh = window.innerHeight, vw = document.documentElement.clientWidth;
+  const btn = document.getElementById('settings-btn');
+  const r = btn ? btn.getBoundingClientRect() : null;
+  const seen = r && r.width > 0 && r.bottom > 0 && r.top < vh;
+  // Below the in-page tab bar when there is one.
+  const floor = 8 + (parseFloat(getComputedStyle(document.documentElement).getPropertyValue('--chrome-tab-h')) || 0);
+  let top = floor, right = 12;
+  if (seen && vh - r.bottom - 18 >= Math.min(480, vh * 0.6)) { top = r.bottom + 6; right = vw - r.right; }
+  else if (seen) { right = Math.max(8, vw - r.left + 8); }
+  st.position = 'fixed';
+  st.top = Math.round(top) + 'px';
+  st.right = Math.round(right) + 'px';
+  st.maxHeight = Math.max(200, Math.round(vh - top - 12)) + 'px';
+  st.maxWidth = Math.max(260, Math.min(440, Math.round(vw - right - 8))) + 'px';
+}
+(function _settingsPlaceWatch() {
+  const go = () => {
+    const menu = document.getElementById('settings-menu');
+    if (!menu) return;
+    new MutationObserver(_settingsPlace).observe(menu, { attributes: true, attributeFilter: ['class'] });
+    window.addEventListener('resize', _settingsPlace);
+    document.addEventListener('scroll', _settingsPlace, { capture: true, passive: true });
+  };
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', go); else go();
+})();
+
 function closeSettings() {
+  // The Settings window is Settings: nothing in it closes it but the window's own close.
+  if (_settingsWindowMode()) return;
   document.getElementById('settings-menu').classList.remove('open');
   const banner=document.getElementById('amux-auth-withheld'); if(banner) banner.hidden=false;
 }
@@ -60030,7 +65191,7 @@ function saveSettingsNewServer() {
 // not outside: answering it used to close Settings under the user.
 document.addEventListener('click', function(e) {
   const wrap = document.querySelector('.settings-wrap');
-  if (wrap && !wrap.contains(e.target) && !e.target.closest?.('#modal-backdrop')) closeSettings();
+  if (wrap && !_settingsWindowMode() && !wrap.contains(e.target) && !e.target.closest?.('#modal-backdrop')) closeSettings();
 });
 
 // ── Default Model ────────────────────────────────────────────────────────────
@@ -60697,8 +65858,8 @@ async function startCheckout(billing) {
     });
     const d = await r.json();
     if (d.url) location.href = d.url;
-    else alert(d.error || 'Failed to start checkout');
-  } catch(e) { alert('Connection error'); }
+    else await showAlert(d.error || 'Failed to start checkout');
+  } catch(e) { await showAlert('Connection error'); }
 }
 
 async function openBillingPortal() {
@@ -60706,8 +65867,8 @@ async function openBillingPortal() {
     const r = await fetch('/api/stripe/portal', { method: 'POST' });
     const d = await r.json();
     if (d.url) location.href = d.url;
-    else alert(d.error || 'No billing account');
-  } catch(e) { alert('Connection error'); }
+    else await showAlert(d.error || 'No billing account');
+  } catch(e) { await showAlert('Connection error'); }
 }
 
 // Load team + billing whenever settings opens
@@ -61041,6 +66202,7 @@ async function _handleDeeplink(hash) {
         return;
       }
       if (attempt < 20) setTimeout(() => tryOpen(attempt + 1), 400);
+      else _peekBootReveal('worker_not_found', target);
     };
     tryOpen(0);
     return;
@@ -61249,6 +66411,7 @@ async function _handleDeeplink(hash) {
       _filesPath = parent;
       switchView('files');
       await openFilePreview(dpath);
+      _fileBootLinkPath = (_fileData && _fileData.path) || null;
       if (edit) {
         const ok = !!(_fileData && _fileData.path && _fileEditable(_fileData));
         if (ok) setFileViewMode('edit');
@@ -61268,11 +66431,8 @@ async function _handleDeeplink(hash) {
 // any open session peek. Bounded to 24h so a days-later open still lands on a
 // sane default rather than a stale heavy tab.
 const _UI_RESTORE_MAX_AGE = 24 * 3600 * 1000;
-// The hashes that name where to land. Restoring the last screen must not run
-// over any of them (both checks below read this one list). reconnect joined it
-// on 2026-11-08: a connector alert's link opened Connectors and its prompt,
-// then the restore reopened the last worker over them.
-const _DEEPLINK_HASH_RE = /^#(?:peek|issue|menu|view|path|edit|browser|bq|task|reconnect)=/;
+// _DEEPLINK_HASH_RE (the hashes that name where to land) is defined above the
+// in-page tab bar, which reads it at load.
 // Set in sessionStorage by a tab's first boot: a later boot of the same tab
 // (a reload, a discarded tab coming back) restores from its own state.
 const _UI_TAB_SEEN_KEY = 'amux_tab_seen';
@@ -63662,7 +68822,7 @@ async function _reclaimQuarantineSelected() {
     + 'Nothing is deleted. Files move to ~/.amux/quarantine and can be restored '
     + 'with one click. Space is NOT returned until you purge the batch.\n\n'
     + paths.slice(0, 12).join('\n') + (paths.length > 12 ? '\n…and ' + (paths.length - 12) + ' more' : '');
-  if (!confirm(msg)) return;
+  if (!(await showConfirm(msg))) return;
   const r = await fetch(API + '/api/reclaim/quarantine', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -63670,7 +68830,7 @@ async function _reclaimQuarantineSelected() {
   });
   const d = await r.json().catch(() => ({}));
   if (d.refused && d.refused.length) {
-    alert('Staged ' + (d.moved || 0) + ' item(s).\n\nRefused ' + d.refused.length + ':\n'
+    await showAlert('Staged ' + (d.moved || 0) + ' item(s).\n\nRefused ' + d.refused.length + ':\n'
       + d.refused.map(x => x.path + ': ' + x.reason).join('\n'));
   } else {
     showToast('Staged ' + (d.moved || 0) + ' item(s) · ' + _fmtBytes(d.bytes || 0));
@@ -63680,11 +68840,11 @@ async function _reclaimQuarantineSelected() {
 }
 
 async function _reclaimRestore(batchId) {
-  if (!confirm('Restore every file in this batch to its original location?')) return;
+  if (!(await showConfirm('Restore every file in this batch to its original location?', 'Restore', false))) return;
   const r = await fetch(API + '/api/reclaim/quarantine/' + encodeURIComponent(batchId) + '/restore', { method: 'POST' });
   const d = await r.json().catch(() => ({}));
   showToast('Restored ' + (d.restored || 0) + ' item(s)');
-  if (d.failed && d.failed.length) alert('Failed:\n' + d.failed.map(x => x.path + ' — ' + x.reason).join('\n'));
+  if (d.failed && d.failed.length) await showAlert('Failed:\n' + d.failed.map(x => x.path + ' — ' + x.reason).join('\n'));
   _reclaimLoad();
 }
 
@@ -63703,14 +68863,14 @@ async function _reclaimPurge(batchId, bytes) {
   const msg = 'PERMANENTLY DELETE this quarantine batch?\n\n'
     + 'Size: ' + _fmtBytes(bytes) + '\n\n'
     + 'This cannot be undone. Restore will no longer be possible.';
-  if (!confirm(msg)) return;
-  if (prompt('Type PURGE to confirm permanent deletion:') !== 'PURGE') { showToast('Cancelled'); return; }
+  if (!(await showConfirm(msg, 'Delete', true))) return;
+  if ((await showPrompt('Type PURGE to confirm permanent deletion:', '', '', { trim: false })) !== 'PURGE') { showToast('Cancelled'); return; }
   const r = await fetch(API + '/api/reclaim/quarantine/' + encodeURIComponent(batchId)
     + '?confirm=' + encodeURIComponent(batchId), { method: 'DELETE' });
   const d = await r.json().catch(() => ({}));
   // Report the REAL delta, and say so when it disappoints.
   showToast('Purged · free space +' + _fmtBytes(d.actually_freed || 0));
-  if (d.note) alert(d.note);
+  if (d.note) await showAlert(d.note);
   _reclaimLoad();
 }
 
@@ -63731,8 +68891,8 @@ async function _reclaimPurgeOld() {
     + ' staged more than ' + _RECLAIM_PURGE_AGE_DAYS + ' days ago?\n\n'
     + 'Staged size: ' + _fmtBytes(est) + '\n\n'
     + 'This cannot be undone. Restore will no longer be possible for these batches.';
-  if (!confirm(msg)) return;
-  if (prompt('Type PURGE to confirm permanent deletion:') !== 'PURGE') { showToast('Cancelled'); return; }
+  if (!(await showConfirm(msg, 'Delete', true))) return;
+  if ((await showPrompt('Type PURGE to confirm permanent deletion:', '', '', { trim: false })) !== 'PURGE') { showToast('Cancelled'); return; }
   let freed = 0, ok = 0;
   const failed = [], notes = new Set();
   for (const b of old) {
@@ -63748,7 +68908,7 @@ async function _reclaimPurgeOld() {
   }
   showToast('Purged ' + ok + ' of ' + old.length + ' batches · free space +' + _fmtBytes(freed));
   if (failed.length || notes.size) {
-    alert((failed.length ? 'Not purged (' + failed.length + '):\n' + failed.join('\n') + '\n\n' : '')
+    await showAlert((failed.length ? 'Not purged (' + failed.length + '):\n' + failed.join('\n') + '\n\n' : '')
       + [...notes].join('\n'));
   }
   _reclaimLoad();
@@ -64234,9 +69394,9 @@ async function _reclaimPurgeAllStaged() {
   const batches = (_reclaimQuarantine?.batches || []).filter(b => b.status === 'staged' && b.item_count > 0);
   const total = batches.reduce((a, b) => a + (b.bytes || 0), 0);
   if (!batches.length) { showToast('Nothing is staged'); return; }
-  if (!confirm('PERMANENTLY DELETE every quarantined file?\n\n' + batches.length + ' batch(es), ' + _fmtBytes(total)
-    + '\n\nThis cannot be undone. Use "Review or restore" first if anything in there is still needed.')) return;
-  if (prompt('Type PURGE to confirm permanent deletion:') !== 'PURGE') { showToast('Cancelled'); return; }
+  if (!(await showConfirm('PERMANENTLY DELETE every quarantined file?\n\n' + batches.length + ' batch(es), ' + _fmtBytes(total)
+    + '\n\nThis cannot be undone. Use "Review or restore" first if anything in there is still needed.', 'Delete', true))) return;
+  if ((await showPrompt('Type PURGE to confirm permanent deletion:', '', '', { trim: false })) !== 'PURGE') { showToast('Cancelled'); return; }
   let freed = 0, failed = 0;
   for (const b of batches) {
     const r = await fetch(API + '/api/reclaim/quarantine/' + encodeURIComponent(b.id)
@@ -64257,9 +69417,9 @@ async function _reclaimCleanSafe() {
   const paths = [...new Set(safe.flatMap(r => r.paths))].filter(p => !_reclaimIsProtectedPath(p));
   if (!paths.length) { showToast('Nothing rebuildable to clean'); return; }
   const est = safe.reduce((a, r) => a + (r.bytes || 0), 0);
-  if (!confirm('Delete ' + paths.length + ' rebuildable item(s), about ' + _fmtBytes(est) + '?\n\n'
+  if (!(await showConfirm('Delete ' + paths.length + ' rebuildable item(s), about ' + _fmtBytes(est) + '?\n\n'
     + 'Build output and caches only; they come back on the next build or download.\n\n'
-    + safe.slice(0, 10).map(r => '· ' + r.label + ' (' + _fmtBytes(r.bytes) + ')').join('\n'))) return;
+    + safe.slice(0, 10).map(r => '· ' + r.label + ' (' + _fmtBytes(r.bytes) + ')').join('\n'), 'Delete', true))) return;
   const btn = document.getElementById('reclaim-clean-safe');
   if (btn) { btn.disabled = true; btn.textContent = 'Cleaning…'; }
   const r = await fetch(API + '/api/reclaim/quarantine', {
@@ -66426,6 +71586,209 @@ let _dbMode = 'data';
 let _dbLimit = 50, _dbOffset = 0, _dbSort = '', _dbDir = 'asc';
 let _sqlSchemaLoaded = false;
 
+// ── Artifacts (api/artifacts.rs, docs/design/artifacts.md) ──
+// Doron, 2026-11-28: "Like Apps, I want an Artifacts tab: one in each worker's
+// detail view, and one top-level tab for all artifacts across workers. If I
+// made a deck I can visually see the deck." Both tabs render the same grid of
+// cards; a click opens the file in the file viewer (openFilePreview). An HTML
+// thumbnail is a sandbox="" frame: no script, an opaque origin, no pointer
+// events, so an artifact's own code never runs with the owner's session.
+const _ART_KINDS = [['all', 'All'], ['deck', 'Decks'], ['pdf', 'PDFs'], ['page', 'Pages'], ['doc', 'Docs'], ['image', 'Images'], ['video', 'Video']];
+const _ART_ICONS = { deck: '\u{1F4CA}', pdf: '\u{1F4C4}', page: '\u{1F310}', doc: '\u{1F4DD}', sheet: '\u{1F4C8}', image: '\u{1F5BC}', video: '\u{1F3AC}' };
+// A spreadsheet sits under Docs: there is no Sheets chip.
+const _artChip = k => k === 'sheet' ? 'doc' : k;
+const _ART_RENDER_CAP = 400;
+const _art = {
+  main: { rows: null, resp: null, err: '', kind: 'all', q: '', worker: '', gen: 0, retries: 0 },
+  peek: { rows: null, resp: null, err: '', kind: 'all', q: '', worker: '', gen: 0, retries: 0, sess: '' },
+};
+function _artRoot(where) { return document.getElementById(where === 'main' ? 'art-main' : 'art-peek'); }
+function _artShown(where) {
+  return where === 'main' ? activeView === 'artifacts' && !peekSession : !!peekSession && _peekTab === 'artifacts';
+}
+function _artRawUrl(p) { return _authUrl(API + '/api/file/raw?path=' + encodeURIComponent(p)); }
+function _artBarHtml(where) {
+  const chips = _ART_KINDS.map(([k, l]) => `<button type="button" data-kind="${k}" aria-pressed="${k === 'all'}" onclick="_artSetKind('${where}','${k}')">${l}<span class="art-n"></span></button>`).join('');
+  return `<div class="art-bar">`
+    + `<input class="input art-search" type="search" placeholder="Search artifacts" aria-label="Search artifacts" autocomplete="off" oninput="_artSearch('${where}',this.value)">`
+    + `<span class="art-seg" role="group" aria-label="Type">${chips}</span>`
+    + (where === 'main' ? `<select class="input art-worker" aria-label="Worker" onchange="_artSetWorker(this.value)"><option value="">All workers</option></select>` : '')
+    + `<span class="art-count" role="status" aria-live="polite"></span></div>`
+    + `<div class="art-scroll"><div class="art-grid"></div></div>`;
+}
+function _artThumbHtml(a) {
+  const icon = `<span class="art-ico" aria-hidden="true">${_ART_ICONS[a.kind] || _ART_ICONS.pdf}</span><span class="art-ext">${esc(String(a.ext || '').toUpperCase())}</span>`;
+  if (a.kind === 'image') return icon + `<img loading="lazy" decoding="async" alt="" src="${esc(_artRawUrl(a.path))}" onerror="this.remove()">`;
+  if (a.kind === 'video') return icon + `<video preload="metadata" muted playsinline tabindex="-1" aria-hidden="true" src="${esc(_artRawUrl(a.path))}#t=0.1"></video>`;
+  if (a.kind === 'page') {
+    const u = _htmlPreviewUrl(a.path);
+    // sandbox="" and NO allow-same-origin / allow-scripts: a still picture of the page.
+    if (u) return icon + `<iframe class="art-frame" sandbox="" loading="lazy" tabindex="-1" aria-hidden="true" referrerpolicy="no-referrer" title="" src="${esc(_authUrl(API + u))}"></iframe>`;
+  }
+  if (a.kind === 'pdf') return icon + '<canvas class="art-pdf" hidden></canvas>';
+  return icon;
+}
+function _artCardHtml(a, showWorker) {
+  const ws = (a.workers || []).join(', ');
+  const when = timeAgo(a.modified);
+  return `<article class="art-card" data-path="${esc(a.path)}" data-kind="${esc(a.kind)}" data-size="${Number(a.size) || 0}">`
+    + `<div class="art-thumb art-k-${esc(a.kind)}">${_artThumbHtml(a)}</div>`
+    + `<div class="art-meta"><div class="art-name">${esc(a.name)}</div>`
+    + `<div class="art-sub">${showWorker && ws ? '<span class="art-w">' + esc(ws) + '</span> · ' : ''}edited ${esc(when)}</div></div>`
+    + `<button type="button" class="art-open" aria-label="Open ${esc(a.name)}" title="${esc(a.path)}" onclick="_artOpen(this)"></button>`
+    + `</article>`;
+}
+function _artOpen(btn) {
+  const p = btn.closest('.art-card')?.dataset.path;
+  if (p) openFilePreview(p);
+}
+function _artSetKind(where, k) { _art[where].kind = k; _artRender(where); }
+function _artSearch(where, q) { _art[where].q = q; _artRender(where); }
+function _artSetWorker(w) { _art.main.worker = w; _artRender('main'); }
+function _artEmptyHtml(st, where) {
+  const why = st.resp && st.resp.complete === false ? ' Still looking: ' + esc((st.resp.incomplete_because || []).join('; ')) + '.' : '';
+  return `<div class="art-empty"><b>No artifacts ${where === 'main' ? 'yet' : 'from this worker yet'}.</b>`
+    + `<p>An artifact is a deck (pptx, key), PDF, HTML page, doc or sheet, image or video that a worker wrote,`
+    + ` or that changed in a worker's folder in the last ${Number(st.resp?.days) || 90} days. Notes (.md) and code are left out.`
+    + ` Ask a worker for one, say "make a one-pager PDF", and it shows here.${why}</p></div>`;
+}
+function _artRender(where) {
+  const st = _art[where];
+  const root = _artRoot(where);
+  if (!root) return;
+  if (!root.querySelector('.art-bar')) root.innerHTML = _artBarHtml(where);
+  const grid = root.querySelector('.art-grid');
+  const count = root.querySelector('.art-count');
+  const rows = st.rows || [];
+  const byKind = {};
+  rows.forEach(a => { const k = _artChip(a.kind); byKind[k] = (byKind[k] || 0) + 1; });
+  root.querySelectorAll('.art-seg button').forEach(b => {
+    const k = b.dataset.kind;
+    b.setAttribute('aria-pressed', String(k === st.kind));
+    const n = k === 'all' ? rows.length : (byKind[k] || 0);
+    b.querySelector('.art-n').textContent = st.rows && n ? String(n) : '';
+  });
+  const sel = root.querySelector('.art-worker');
+  if (sel) {
+    const ws = [...new Set(rows.flatMap(a => a.workers || []))].sort();
+    const want = ['', ...ws].join('\n');
+    if (sel.dataset.opts !== want) {
+      sel.dataset.opts = want;
+      sel.innerHTML = '<option value="">All workers</option>' + ws.map(w => `<option value="${esc(w)}">${esc(w)}</option>`).join('');
+    }
+    if (st.worker && !ws.includes(st.worker)) st.worker = '';
+    sel.value = st.worker;
+  }
+  let key, html;
+  if (st.err) { key = 'err:' + st.err; html = `<div class="art-empty">${esc(st.err)}</div>`; count.textContent = ''; }
+  else if (!st.rows) { key = 'loading'; html = '<div class="art-empty">Looking for artifacts&hellip;</div>'; count.textContent = ''; }
+  else {
+    const q = st.q.trim().toLowerCase();
+    const shown = rows.filter(a => (st.kind === 'all' || _artChip(a.kind) === st.kind)
+      && (!st.worker || (a.workers || []).includes(st.worker))
+      && (!q || (a.name + ' ' + a.path + ' ' + (a.workers || []).join(' ')).toLowerCase().includes(q)));
+    const partial = st.resp && st.resp.complete === false;
+    count.textContent = (shown.length === rows.length ? rows.length + (rows.length === 1 ? ' artifact' : ' artifacts') : shown.length + ' of ' + rows.length)
+      + (partial ? ' · still looking' : '') + (st.resp?.truncated ? ' · newest ' + rows.length : '');
+    count.title = partial ? (st.resp.incomplete_because || []).join('; ') : '';
+    const list = shown.slice(0, _ART_RENDER_CAP);
+    key = 'rows:' + where + ':' + list.map(a => a.path + '@' + a.modified).join('|');
+    if (!rows.length) html = _artEmptyHtml(st, where);
+    else if (!shown.length) html = '<div class="art-empty">No artifacts match. Clear the search or pick All.</div>';
+    else html = list.map(a => _artCardHtml(a, where === 'main' || (a.workers || []).length > 1)).join('')
+      + (shown.length > list.length ? `<div class="art-empty">Showing the newest ${list.length} of ${shown.length}. Search to narrow.</div>` : '');
+  }
+  // A refetch with the same answer leaves the cards (and their loaded previews) alone.
+  if (grid.dataset.key === key) return;
+  grid.dataset.key = key;
+  grid.innerHTML = html;
+  _artObservePdfs(grid);
+}
+async function _artLoad(where) {
+  const st = _art[where];
+  const sess = where === 'peek' ? peekSession : '';
+  if (where === 'peek') {
+    if (!sess) return;
+    if (st.sess !== sess) {
+      Object.assign(st, { rows: null, resp: null, err: '', kind: 'all', q: '', worker: '', retries: 0, sess });
+      const root = _artRoot('peek'); if (root) root.innerHTML = '';
+    }
+  }
+  const gen = ++st.gen;
+  _artRender(where);
+  const url = where === 'main' ? API + '/api/artifacts' : API + '/api/sessions/' + encodeURIComponent(sess) + '/artifacts';
+  let r, data = {};
+  try {
+    r = await fetch(url, { signal: AbortSignal.timeout(30000) });
+    data = await r.json().catch(() => ({}));
+  } catch (e) {
+    if (gen !== st.gen) return;
+    st.err = 'Could not reach the server for artifacts (' + (e && e.message || e) + ').';
+    _artRender(where);
+    return;
+  }
+  if (gen !== st.gen || (where === 'peek' && _peekStale(sess, 'artifacts'))) return;
+  if (r.status === 403) st.err = where === 'main'
+    ? 'Your access covers some workers, not all: open one of your workers and use its Artifacts tab.'
+    : 'This worker is outside your access.';
+  else if (!r.ok || !data.measured) st.err = 'Artifacts could not be listed: ' + (data.why_unmeasured || data.error || ('HTTP ' + r.status)) + '.';
+  else { st.err = ''; st.resp = data; st.rows = data.artifacts || []; }
+  _artRender(where);
+  // A reply cut short by its budget is continued, like the Files tab's worker filter.
+  if (data.complete === false && st.retries < 5) {
+    st.retries++;
+    setTimeout(() => { if (_artShown(where) && (where === 'main' || peekSession === sess)) _artLoad(where); }, 1500);
+  } else if (data.complete !== false) st.retries = 0;
+}
+// First pages of PDFs, drawn by the pdf.js the viewer already loads, only for
+// cards on screen and two at a time. A PDF that cannot be drawn keeps its icon.
+const _ART_PDF_MAX = 25 * 1024 * 1024;
+let _artPdfObs = null, _artPdfQueue = [], _artPdfBusy = 0, _artPdfFails = 0;
+function _artObservePdfs(grid) {
+  if (!('IntersectionObserver' in window)) return;
+  if (!_artPdfObs) _artPdfObs = new IntersectionObserver(entries => {
+    entries.forEach(e => {
+      if (!e.isIntersecting) return;
+      _artPdfObs.unobserve(e.target);
+      _artPdfQueue.push(e.target);
+    });
+    _artPdfPump();
+  }, { rootMargin: '200px' });
+  grid.querySelectorAll('.art-card[data-kind="pdf"]').forEach(c => {
+    if (Number(c.dataset.size) > 0 && Number(c.dataset.size) <= _ART_PDF_MAX) _artPdfObs.observe(c);
+  });
+}
+function _artPdfPump() {
+  while (_artPdfBusy < 2 && _artPdfQueue.length) {
+    const card = _artPdfQueue.shift();
+    if (!card.isConnected) continue;
+    _artPdfBusy++;
+    _artPdfThumb(card).catch(e => {
+      if (!_artPdfFails++) console.info('[artifacts] verdict=pdf_thumb_icon_kept', String(e && e.message || e));
+    }).finally(() => { _artPdfBusy--; _artPdfPump(); });
+  }
+}
+async function _artPdfThumb(card) {
+  const canvas = card.querySelector('canvas.art-pdf');
+  const box = card.querySelector('.art-thumb');
+  if (!canvas || !box) return;
+  const pdfjs = await _ensurePdfjs();
+  const doc = await pdfjs.getDocument({ url: _artRawUrl(card.dataset.path), disableAutoFetch: true }).promise;
+  try {
+    const page = await doc.getPage(1);
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const w = box.clientWidth || 240;
+    const base = page.getViewport({ scale: 1 });
+    const vp = page.getViewport({ scale: (w / base.width) * dpr });
+    canvas.width = Math.ceil(vp.width);
+    canvas.height = Math.ceil(vp.height);
+    await page.render({ canvasContext: canvas.getContext('2d'), viewport: vp }).promise;
+    canvas.hidden = false;
+  } finally {
+    doc.destroy();
+  }
+}
+
 // ── Apps tab, internal id 'pages' (api/pages.rs, pages-host.js, docs/research/pages.md) ──
 // An HTML app whose backend is a worker and its own SQLite file. The page
 // runs in a sandboxed frame mounted by pages-host.js, the same host the
@@ -67980,17 +73343,8 @@ const _TRASH_SVG = `<svg xmlns="http://www.w3.org/2000/svg" width="14" height="1
 
 // ── Pinned notes on home screen ──────────────────────────────────────────────
 
-// The CRM / People view was removed (AMUX-2590, Ethan 2026-08-09): its tab,
-// markup, styles and every _crm* function are gone from this client. The
-// serve-time AMUX-FEATURE-FLAGS CSS in static_files.rs stays as the one
-// greppable line to reverse.
-//
-// This comment used to add "the /api/crm endpoints still exist for agents".
-// That was FALSE when written: the routes went with the python server at
-// 792ce1f, so POST /api/crm/contacts answered 405 and GET /api/crm answered
-// 404, while 308 contacts sat in the tables migrations kept maintaining. It is
-// true now only because AMUX-2929 ported them back — the comment was a claim
-// about another file, and nothing checks those (ethos rule 6).
+// The CRM / People view was removed on 2026-08-09 (AMUX-2590) and came back on
+// 2026-11-23 as the CRM tab (docs/design/crm.md; search "── CRM tab").
 
 // ── Gmail Inbox tab ────────────────────────────────────────────────────────────
 let _gmailAccounts = [];
@@ -68325,7 +73679,7 @@ function _gmailToggleSidebar() {
 }
 
 async function _gmailConnectAccount() {
-  const account = prompt('Enter Gmail address to connect:');
+  const account = (await showPrompt('Enter Gmail address to connect:', '', '', { trim: false }));
   if (!account || !account.includes('@')) return;
   // Get auth URL
   const r = await fetch(API + '/api/gmail/auth?account=' + encodeURIComponent(account)).catch(()=>null);
@@ -69853,6 +75207,9 @@ async function _bwImportProfile() {
   html += '</div>';
   html += '<div style="margin-top:var(--space-1);"><label style="font-size:var(--fs-md);font-weight:500;">Destination profile name</label>';
   html += '<input id="bwi-dest" class="bw-in" style="width:100%;box-sizing:border-box;margin-top:var(--space-1);" placeholder="e.g. chrome-default" value="imported-chrome"></div>';
+  // Per site, as Athena imports: only the sign-ins a profile needs, not a whole browser's.
+  html += '<div class="bwi-sites-row"><label for="bwi-sites" class="bwi-sites-label">Only these sites <span class="bwi-sites-hint">(optional, comma-separated)</span></label>';
+  html += '<input id="bwi-sites" class="bw-in bwi-sites-input" placeholder="e.g. github.com, linear.app" value=""></div>';
 
   var ok = await showFormModal('Import browser profile', html, 'Import');
   if (!ok) return;
@@ -69864,6 +75221,7 @@ async function _bwImportProfile() {
   var profileName = parts[1];
   var dest = (document.getElementById('bwi-dest') || {}).value || '';
   dest = dest.trim();
+  var sites = ((document.getElementById('bwi-sites') || {}).value || '').split(/[\s,]+/).map(function (x) { return x.trim(); }).filter(Boolean);
   if (!dest) { showToast('Destination name is required'); return; }
 
   _bwStatus('Importing cookies...');
@@ -69871,7 +75229,7 @@ async function _bwImportProfile() {
     var r = await fetch('/api/browser/import', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ browser_id: browserId, profile_name: profileName, destination: dest })
+      body: JSON.stringify({ browser_id: browserId, profile_name: profileName, destination: dest, sites: sites })
     });
     var d = await r.json();
     if (d.error) {
@@ -69879,8 +75237,8 @@ async function _bwImportProfile() {
       _bwStatus('Import failed');
       return;
     }
-    var msg = 'Imported ' + d.imported_cookies + ' cookies into profile "' + esc(d.profile) + '"';
-    if (d.skipped_cookies) msg += ' (' + d.skipped_cookies + ' skipped)';
+    var msg = 'Imported ' + d.imported_cookies + ' cookies' + (sites.length ? ' for ' + sites.join(', ') : '') + ' into profile "' + esc(d.profile) + '"';
+    if (d.skipped_cookies) msg += ' (' + d.skipped_cookies + (sites.length ? ' for other sites left out)' : ' skipped)');
     showToast(msg);
     _bwStatus(msg);
     await _bwLoadProfiles();
@@ -69894,7 +75252,7 @@ async function _bwImportProfile() {
 
 async function _bwSaveProfile() {
   const suggested = _bwActiveProfile || '';
-  const name = prompt('Register the current site to which profile?\n(Logging in under this profile persists automatically.)', suggested);
+  const name = (await showPrompt('Register the current site to which profile?\n(Logging in under this profile persists automatically.)', '', suggested, { trim: false }));
   if (name === null) return;
   _bwStatus('Saving profile…');
   try {
@@ -70190,7 +75548,7 @@ async function _jrnlSave() {
 }
 
 async function _jrnlDelete(id) {
-  if (!confirm('Delete this journal entry?')) return;
+  if (!(await showConfirm('Delete this journal entry?', 'Delete', true))) return;
   await fetch('/api/journal/' + id, { method: 'DELETE' });
   showToast('Journal entry deleted');
   _jrnlActiveId = null;
@@ -70230,7 +75588,7 @@ function _jrnlViewMedia(url) {
 }
 
 function _jrnlGetLocation() {
-  if (!navigator.geolocation) { alert('Geolocation not supported'); return; }
+  if (!navigator.geolocation) { showAlert('Geolocation not supported'); return; }
   navigator.geolocation.getCurrentPosition(async (pos) => {
     document.getElementById('jrnl-ed-lat').value = pos.coords.latitude;
     document.getElementById('jrnl-ed-lng').value = pos.coords.longitude;
@@ -70241,7 +75599,7 @@ function _jrnlGetLocation() {
       const place = d.address ? [d.address.city || d.address.town || d.address.village || '', d.address.state || '', d.address.country || ''].filter(Boolean).join(', ') : '';
       if (place) document.getElementById('jrnl-ed-place').value = place;
     } catch(e) {}
-  }, (err) => { alert('Location error: ' + err.message); }, { enableHighAccuracy: true });
+  }, (err) => { showAlert('Location error: ' + err.message); }, { enableHighAccuracy: true });
 }
 
 // Calendar view
@@ -72646,6 +78004,8 @@ function _cvFindName(conv) {
   if (conv && conv.indexOf('w:') === 0) return conv.slice(2);
   // A worker's direct message with you (`d:<worker>|<you>`): the worker.
   if (conv && conv.indexOf('d:') === 0) return conv.slice(2).split('|')[0];
+  // Two workers' direct message (`ww:<a>|<b>`): both names.
+  if (conv && conv.indexOf('ww:') === 0) return conv.slice(3).split('|').join(' \u2194 ');
   // A direct message the list has not named (not loaded yet, or not in it):
   // the other person, never the raw id. "p:doron@z.com|ethan@x.com" was the
   // composer's placeholder on a phone and wrapped it to three rows.
@@ -72693,6 +78053,7 @@ function _cvNewCandidates() {
     ...(L.channels || []).map(c => ({ conv: c.conv, label: '#' + (c.title || c.name), kind: 'channel', ico: '<span class="cv-ico">#</span>' })),
     ...(L.people || []).filter(p => p.conv).map(p => ({ conv: p.conv, label: p.me ? p.name + ' (you)' : p.name, kind: 'person', ico: _cvAvatar(p.name, false, p.email) })),
     ...(L.direct || []).map(d => ({ conv: d.conv, label: d.worker, kind: 'direct message', ico: _cvAvatar(d.worker, true) })),
+    ...(L.pairs || []).map(d => ({ conv: d.conv, label: d.a + ' \u2194 ' + d.b, kind: 'workers\u2019 direct message', ico: _cvAvatar(d.a, true) })),
     ...(L.workers || []).map(w => ({ conv: w.conv, label: w.name, kind: 'worker', ico: _cvAvatar(w.name, true) })),
   ];
 }
@@ -72739,15 +78100,17 @@ function _cvRenderSide() {
     // Owners and admins manage channels from here (AA-52). The server refuses
     // everyone else, so this only hides a button nobody else could use.
     + (admin ? '<button type="button" class="cv-item" id="cv-manage-channels" onclick="_cvManageChannels()"><span class="cv-ico">+</span><span class="cv-lbl">Manage channels</span></button>' : '');
-  const ppl = (L.people || []), dms = (L.direct || []);
-  document.getElementById('cv-people-sec').style.display = ppl.length || dms.length ? '' : 'none';
+  const ppl = (L.people || []), dms = (L.direct || []), pairs = (L.pairs || []);
+  document.getElementById('cv-people-sec').style.display = ppl.length || dms.length || pairs.length ? '' : 'none';
   // Your own entry opens your notes to yourself, as in Slack (Ethan,
   // 2026-11-06: "i should also be able to open my own"). A worker that wrote
   // to you directly is listed here too, as its 1:1 with you.
   document.getElementById('cv-people').innerHTML = ppl.map(p => p.me && !p.conv
     ? '<div class="cv-item" style="cursor:default">' + _cvAvatar(p.name, false, p.email) + '<span class="cv-lbl">' + esc(p.name) + ' (you)</span><span class="cv-dot on"></span></div>'
     : _cvItem(p.conv, _cvAvatar(p.name, false, p.email), p.me ? p.name + ' (you)' : p.name, p.unread, p.mentions, '<span class="cv-dot' + (p.me || p.online ? ' on' : '') + '" title="' + (p.me || p.online ? 'online' : 'away') + '"></span>')).join('')
-    + dms.map(d => _cvItem(d.conv, _cvAvatar(d.worker, true), d.worker, d.unread, d.mentions, '<span class="cv-dm-tag" title="A direct message from this worker">DM</span>')).join('');
+    + dms.map(d => _cvItem(d.conv, _cvAvatar(d.worker, true), d.worker, d.unread, d.mentions, '<span class="cv-dm-tag" title="A direct message from this worker">DM</span>')).join('')
+    // Two workers' direct messages with each other (was the channel drawer).
+    + pairs.map(d => _cvItem(d.conv, _cvAvatar(d.a, true), d.a + ' \u2194 ' + d.b, d.unread, d.mentions, '<span class="cv-dm-tag" title="A direct message between two workers">DM</span>')).join('');
   const sess = (typeof sessions !== 'undefined' && Array.isArray(sessions)) ? sessions : [];
   document.getElementById('cv-workers').innerHTML = (L.workers || []).map(w => {
     const s = sess.find(x => x.name === w.name); const act = s && /active|working|running/i.test(String(s.status || ''));
@@ -73311,6 +78674,9 @@ function _cvRenderHead(sel, d) {
   } else if (sel.indexOf('d:') === 0) {
     const w = sel.slice(2).split('|')[0];
     meta.textContent = 'Direct message with ' + w + '. Only you and ' + w + ' can read this; messages here go to it.';
+  } else if (sel.indexOf('ww:') === 0) {
+    const ab = sel.slice(3).split('|');
+    meta.textContent = 'Direct message between ' + ab[0] + ' and ' + ab[1] + '. Each one\u2019s posts go to the other; yours go to the worker you @mention, or both.';
   } else {
     const ends = sel.slice(2).split('|');
     meta.textContent = ends.length === 2 && ends[0] === ends[1] ? 'Your notes to yourself. Only you can read this.' : 'Direct message';
@@ -73470,6 +78836,9 @@ function _cvDelivHtml(p) {
   const chips = want.map(w => {
     const d = got.find(x => x.worker === w);
     if (!d) return '<span>sending to ' + esc(w) + '…</span>';
+    // A post carried over from the retired worker channel files: what it
+    // reached then was never recorded, so say where it came from instead.
+    if (d.state === 'imported') return '<span title="' + esc(d.detail || '') + '">from the old channel with ' + esc(w) + '</span>';
     // Where its answer will be: here, its own thread (from a direct message), or its
     // terminal (an isolated worker gets the owner's words with no reply route).
     const where = d.reply === 'pane' ? '; it answers in its terminal' : d.reply === 'thread' ? '; it answers in its thread' : '';
@@ -74185,7 +79554,7 @@ async function _cvMaybeNotify(ev) {
   } catch (e) {}
   try {
     if ('Notification' in window && Notification.permission === 'granted' && document.hidden) {
-      const n = new Notification(title, { body, tag: 'conv-' + ev.conv, icon: '/icon-192.png' });
+      const n = new Notification(title, { body, tag: 'conv-' + ev.conv, icon: '/icon-notification-192.png', badge: '/icon-badge-96.png' });
       n.onclick = () => { window.focus(); location.hash = url; };
     }
   } catch (e) {}
@@ -77860,9 +83229,66 @@ function _cmdkActions() {
     { title: 'New card', sub: 'Add a card to the board', run: () => { switchView('board'); openBoardAdd(); } },
     { title: 'New schedule', sub: 'Run a prompt or command on a timer', run: () => { switchView('scheduler'); openSchedModal(); } },
     { title: 'New scratchpad note', sub: 'Scratchpad', run: () => { switchView('scratchpad'); _scratchpadNewNote(); } },
+    { title: 'Clipboard history', sub: 'What you copied on this Mac; copy any of it again', run: () => openClipboardHistory() },
     { title: 'Settings', sub: 'Dashboard settings', run: () => toggleSettings() },
     { title: 'Toggle light / dark mode', sub: 'Theme', run: () => toggleTheme() },
   ].map((a, i) => ({ kind: 'action', id: 'action-' + i, body: a.sub, ...a }));
+}
+
+// CLIPBOARD HISTORY (MSG-122477): what the owner copied on the Mac, newest
+// first, served by /api/clipboard. Copy puts an item back on the Mac's
+// clipboard and, where the browser allows it, on this device's too.
+const _clip = { q: '', items: [], watcher: null, timer: 0 };
+async function openClipboardHistory() {
+  _clip.q = '';
+  const done = showAlertHtml('Clipboard history',
+    '<input id="clip-q" class="input" type="search" placeholder="Search what you copied" autocomplete="off" oninput="_clip.q=this.value;_clipLoad()">' +
+    '<div id="clip-status" class="clip-status"></div><div id="clip-list" class="clip-list"></div>');
+  await _clipLoad();
+  clearInterval(_clip.timer);
+  _clip.timer = setInterval(() => { if (document.getElementById('clip-list')) _clipLoad(); else clearInterval(_clip.timer); }, 3000);
+  await done;
+  clearInterval(_clip.timer);
+}
+async function _clipLoad() {
+  let d = null;
+  try { const r = await fetch('/api/clipboard?limit=200&q=' + encodeURIComponent(_clip.q)); d = r.ok ? await r.json() : null; } catch (e) { d = null; }
+  const st = document.getElementById('clip-status'), list = document.getElementById('clip-list');
+  if (!list) return;
+  if (!d) { st.textContent = 'Could not load the clipboard history.'; return; }
+  _clip.items = d.items || []; _clip.watcher = d.watcher || null;
+  const w = _clip.watcher;
+  st.textContent = !w ? '' : w.watching
+    ? (d.total + ' item' + (d.total === 1 ? '' : 's') + (w.skipped_concealed ? ' · ' + w.skipped_concealed + ' password copies not kept' : ''))
+    : 'Not watching: ' + (w.why_not_watching || 'unknown');
+  if (!_clip.items.length) { list.innerHTML = '<div class="clip-empty">' + (_clip.q ? 'Nothing copied matches.' : 'Nothing copied yet. Copy something on the Mac and it shows here.') + '</div>'; return; }
+  list.innerHTML = _clip.items.map(it => {
+    const one = it.text.length > 400 ? it.text.slice(0, 400) + '…' : it.text;
+    const meta = [timeAgo(it.last_copied_at), it.source_app, it.copies > 1 ? it.copies + '×' : '', it.chars > 400 ? it.chars + ' chars' : ''].filter(Boolean).join(' · ');
+    return '<div class="clip-row' + (it.pinned ? ' pinned' : '') + '" data-id="' + it.id + '">' +
+      '<pre class="clip-text">' + esc(one) + '</pre>' +
+      '<div class="clip-foot"><span class="clip-meta">' + esc(meta) + '</span>' +
+      '<button class="btn primary" onclick="_clipCopy(' + it.id + ')">Copy</button>' +
+      '<button class="btn" onclick="_clipPin(' + it.id + ',' + (!it.pinned) + ')">' + (it.pinned ? 'Unpin' : 'Pin') + '</button>' +
+      '<button class="btn" aria-label="Forget this item" onclick="_clipForget(' + it.id + ')">Forget</button></div></div>';
+  }).join('');
+}
+async function _clipCopy(id) {
+  const it = _clip.items.find(x => x.id === id);
+  let mac = false, here = false;
+  try { const r = await fetch('/api/clipboard/' + id + '/copy', { method: 'POST' }); mac = r.ok; } catch (e) { console.warn('clipboard: the Mac copy failed', id, e); }
+  // A browser refuses writeText without a secure context or focus; the Mac copy still stands.
+  try { if (it && navigator.clipboard) { await navigator.clipboard.writeText(it.text); here = true; } } catch (e) { console.warn('clipboard: this device refused the copy', e); }
+  showToast(mac ? 'Copied on the Mac' + (here ? ' and here' : '') : here ? 'Copied here (the Mac clipboard did not answer)' : 'Could not copy');
+  _clipLoad();
+}
+async function _clipPin(id, pinned) {
+  await fetch('/api/clipboard/' + id + '/pin', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ pinned }) }).catch(() => {});
+  _clipLoad();
+}
+async function _clipForget(id) {
+  await fetch('/api/clipboard/' + id, { method: 'DELETE' }).catch(() => {});
+  _clipLoad();
 }
 
 function _cmdkViews() {
@@ -77914,17 +83340,87 @@ function _cmdkLocal() {
     ...(l.pin || []), ...(l.connector || []), ...(l.skill || []), ...(l.secret || []), ...(l.payment || [])];
 }
 
-// What you opened from here, and how often: { "kind:id": [count, lastMs, title] }.
-function _cmdkUsage() {
+// ── Where you went (owner, 2026-11-23) ──
+// Every worker, tab, file, group and card you open, from anywhere (not only
+// from here), kept on the server so the phone and the Mac share it
+// (api/palette_history.rs), plus which result you chose for what you typed.
+// { "kind:id": [count, lastMs, title] } and { query: { "kind:id": [picks, lastMs] } }.
+const _NAV = { usage: null, picks: {}, loadedAt: 0, loading: null, bootAt: Date.now(), last: {} };
+const _NAV_BOOT_MS = 3000;   // the page restoring its last view and worker is not a visit
+function _navLocalUsage() {
   try { return JSON.parse(localStorage.getItem(_CMDK_USAGE_KEY) || '{}') || {}; } catch (e) { return {}; }
+}
+function _navLoad(force) {
+  if (_NAV.loading) return _NAV.loading;
+  if (!force && _NAV.usage && Date.now() - _NAV.loadedAt < 60_000) return Promise.resolve();
+  _NAV.loading = fetch(API + '/api/palette/history', { headers: _authHeaders(), signal: AbortSignal.timeout(8000) })
+    .then(r => r.ok ? r.json() : Promise.reject(new Error('palette history ' + r.status)))
+    .then(d => {
+      const u = {}, p = {};
+      for (const v of d.visits || []) u[v.kind + ':' + v.id] = [v.visits, v.last_at, v.title];
+      for (const v of d.picks || []) (p[v.query] = p[v.query] || {})[v.kind + ':' + v.id] = [v.picks, v.last_at];
+      // A browser's history from before the server kept it goes up once.
+      const old = _navLocalUsage();
+      if (!Object.keys(u).length && Object.keys(old).length) {
+        const visits = Object.entries(old).map(([k, e]) => { const kind = k.split(':')[0]; return { kind, id: k.slice(kind.length + 1), title: e[2] || '', visits: e[0], last_at: e[1] }; });
+        fetch(API + '/api/palette/history/import', { method: 'POST', headers: _authHeaders({ 'Content-Type': 'application/json' }), body: JSON.stringify({ visits }) })
+          .catch(e => console.warn('[amux] palette history import failed', e));
+        Object.assign(u, old);
+      }
+      // A visit or a pick made while this read was in flight is kept.
+      for (const [k, e] of Object.entries(_NAV.usage || {})) if (!u[k] || u[k][1] < e[1]) u[k] = e;
+      for (const [q, hits] of Object.entries(_NAV.picks || {})) for (const [k, e] of Object.entries(hits)) {
+        const pq = (p[q] = p[q] || {});
+        if (!pq[k] || pq[k][1] < e[1]) pq[k] = e;
+      }
+      _NAV.usage = u; _NAV.picks = p; _NAV.loadedAt = Date.now();
+    })
+    .catch(e => { console.warn('[amux] palette history unavailable; using this browser\'s', e); if (!_NAV.usage) _NAV.usage = _navLocalUsage(); })
+    .finally(() => { _NAV.loading = null; });
+  return _NAV.loading;
+}
+// Read once the page has settled, so Cmd-K's first frame already has Recent.
+setTimeout(() => { _navLoad(); }, _NAV_BOOT_MS);
+// One open of kind:id, from anywhere. `query` is what was typed in Cmd-K, when
+// it was chosen there. The same thing again within 30 s is the same visit.
+function _navVisit(kind, id, title, query) {
+  if (!kind || !id) return;
+  const now = Date.now(), k = kind + ':' + id;
+  if (!query && now - _NAV.bootAt < _NAV_BOOT_MS) return;
+  if (!query && now - (_NAV.last[k] || 0) < 30_000) return;
+  _NAV.last[k] = now;
+  const u = _NAV.usage || (_NAV.usage = _navLocalUsage()), prev = u[k] || [0, 0, ''];
+  u[k] = [prev[0] + 1, now, title || prev[2]];
+  const q = String(query || '').trim().toLowerCase().replace(/\s+/g, ' ').slice(0, 40);
+  if (q) { const pq = (_NAV.picks[q] = _NAV.picks[q] || {}), pp = pq[k] || [0, 0]; pq[k] = [pp[0] + 1, now]; }
+  fetch(API + '/api/palette/visit', { method: 'POST', headers: _authHeaders({ 'Content-Type': 'application/json' }),
+    body: JSON.stringify({ kind, id: String(id), title: String(title || ''), query: q }), keepalive: true })
+    .then(r => { if (!r.ok) console.warn('[amux] palette visit not recorded', r.status); })
+    .catch(e => console.warn('[amux] palette visit not recorded', e));
+}
+// What you opened, and how often: { "kind:id": [count, lastMs, title] }.
+function _cmdkUsage() {
+  return _NAV.usage || _navLocalUsage();
+}
+// What you chose before for this query, or for a longer one it starts (typing
+// "de" on the way to "dec"): up to +900 over every match tier, a month halving it.
+function _cmdkPickBoost(q, it) {
+  if (!q || q.length < 2) return 0;
+  const k = it.kind + ':' + it.id;
+  let best = 0;
+  for (const [pq, hits] of Object.entries(_NAV.picks || {})) {
+    if (pq !== q && !pq.startsWith(q)) continue;
+    const e = hits[k];
+    if (!e) continue;
+    const days = Math.max(0, Date.now() - e[1]) / 86_400_000;
+    best = Math.max(best, Math.round(Math.min(900, 300 * Math.log2(1 + e[0])) * Math.pow(0.5, days / 30)) * (pq === q ? 1 : 0.8));
+  }
+  return best;
 }
 
 function _cmdkRecord(r) {
   if (!r.id || r.kind === 'more' || r.kind === 'hidden') return;
-  const u = _cmdkUsage(), k = r.kind + ':' + r.id, prev = u[k] || [0, 0, ''];
-  u[k] = [prev[0] + 1, Date.now(), r.title];
-  const keep = Object.entries(u).sort((a, b) => b[1][1] - a[1][1]).slice(0, 60);
-  try { localStorage.setItem(_CMDK_USAGE_KEY, JSON.stringify(Object.fromEntries(keep))); } catch (e) {}
+  _navVisit(r.kind, r.id, r.title, _cmdk.q);
 }
 
 // Up to +200 for something opened often and lately; a week halves it.
@@ -78057,8 +83553,9 @@ function _cmdkCompute() {
       const m = _cmdkMatch(it, q, toks);
       if (!m) continue;
       if (it.archived && !_cmdk.hidden) { _cmdk.hiddenLocal++; continue; }
-      scored.push([{ ...it, tier: m.tier, match: m.match,
-        snippet: m.match === 'body' ? _cmdkSnippet(String(it.body), toks) : '' }, m.tier * 10000 + _cmdkBoost(it, m, u)]);
+      const pick = _cmdkPickBoost(q, it);
+      scored.push([{ ...it, tier: m.tier, match: pick ? 'learned' : m.match,
+        snippet: m.match === 'body' ? _cmdkSnippet(String(it.body), toks) : '' }, (pick ? 60000 + pick : m.tier * 10000) + _cmdkBoost(it, m, u)]);
     }
     // A file you pinned shows once, as the pin.
     const pinned = new Set(scored.filter(([it]) => it.kind === 'pin' && it.body).map(([it]) => it.body));
@@ -78072,7 +83569,9 @@ function _cmdkCompute() {
       const it = { kind: h.kind, id: h.id, title: h.title, status: h.kind === 'file' ? '' : h.status, session: h.session, archived: h.archived,
         sub,
         tier, match: h.match || '', snippet: h.snippet || '' };
-      scored.push([it, tier * 10000 + (h.boost || 0) + _cmdkContext(it) + _cmdkFrecency(u, it)]);
+      const pick = _cmdkPickBoost(q, it);
+      if (pick) it.match = 'learned';
+      scored.push([it, (pick ? 60000 + pick : tier * 10000) + (h.boost || 0) + _cmdkContext(it) + _cmdkFrecency(u, it)]);
     }
     all = scored.sort((a, b) => b[1] - a[1]).slice(0, 40).map(([it]) => it);
   }
@@ -78235,6 +83734,7 @@ function openCmdk() {
   _cmdkRender();
   inp.focus();
   _cmdkLoadLists().then(() => { if (ov.classList.contains('active')) _cmdkRender(); });
+  _navLoad().then(() => { if (ov.classList.contains('active')) _cmdkRender(); });
 }
 
 function closeCmdk() {
@@ -78355,6 +83855,8 @@ const _HK_ACTIONS = {
   open_hotkeys: { label: 'Open Hotkeys', desc: 'Come back to this tab', ico: '⌘', tone: 'gray', run: () => switchView('hotkeys') },
   go_back: { label: 'Back', desc: 'Go back to the previous tab, worker, card or file', ico: '‹', tone: 'gray', run: () => navBack() },
   go_forward: { label: 'Forward', desc: 'Go forward again after going back', ico: '›', tone: 'gray', run: () => navForward() },
+  key_mode: { label: 'Key mode', desc: 'In a worker: arrows, Enter, Esc, Tab, Space, Backspace and y/n/1/2/3 go to the worker until you type something else',
+    ico: '⌨', tone: 'blue', run: () => _kmToggle() },
 };
 // Shortcuts bound elsewhere in amux. Shown so this tab is the whole map, and
 // so a new hotkey cannot silently shadow one of them.
@@ -78380,6 +83882,9 @@ const _HK_DEFAULTS = [
   { id: 'hk-back', action: 'go_back', type: 'keys', trigger: 'Mod+[', enabled: true, remove: true, indicator: false },
   { id: 'hk-forward', action: 'go_forward', type: 'keys', trigger: 'Mod+]', enabled: true, remove: true, indicator: false },
   { id: 'hk-record', action: 'record', type: 'keys', trigger: 'Alt+Shift+R', enabled: true, remove: true, indicator: false },
+  // ⌃; on a Mac (⌘; is taken by the system spelling menu), Ctrl+; elsewhere.
+  { id: 'hk-key-mode', action: 'key_mode', type: 'keys', trigger: /Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent || '') ? 'Ctrl+;' : 'Mod+;',
+    enabled: true, remove: true, indicator: false },
 ];
 let _hkList = _HK_DEFAULTS.map(h => Object.assign({}, h));
 let _hkLoaded = false;
@@ -78714,6 +84219,7 @@ function _hkOpenDialog(id) {
     + '<button type="button" class="btn" id="hk-record" onclick="_hkRecord()">Record shortcut</button></div>'
     + '<span class="ui-help" id="hk-trigger-help"></span></div>'
     + '<label class="sx-check" id="hk-remove-row"><input type="checkbox" id="hk-remove"><span><b>Remove the trigger text</b><span class="ui-help">Delete the typed trigger (like ##) when it fires</span></span></label>'
+    + '<label class="sx-check" id="hk-km-idle-row"><input type="checkbox" id="hk-km-idle"><span><b>Turn off after ' + (_KM_IDLE_MS / 1000) + ' seconds without a key</b><span class="ui-help">Off: key mode stays on until you press the shortcut again, type, or close the worker</span></span></label>'
     + '<label class="sx-check"><input type="checkbox" id="hk-indicator"><span><b>Show a small indicator</b><span class="ui-help">A short toast when it fires</span></span></label>'
     + '<div class="hk-modal-foot">'
     + (src ? '<button class="btn danger" onclick="_hkDelete()">' + (_HK_DEFAULTS.some(d => d.id === src.id) ? 'Remove' : 'Delete') + '</button>' : '')
@@ -78725,7 +84231,9 @@ function _hkOpenDialog(id) {
   ov.querySelector('#hk-trigger').value = e.trigger;
   ov.querySelector('#hk-remove').checked = !!e.remove;
   ov.querySelector('#hk-indicator').checked = !!e.indicator;
+  ov.querySelector('#hk-km-idle').checked = e.idle_off !== false;
   ov.querySelectorAll('input[name="hk-type"]').forEach(r => r.addEventListener('change', _hkTypeUI));
+  ov.querySelector('#hk-action').addEventListener('change', _hkTypeUI);
   _hkTypeUI();
   ov.classList.add('active');
   setTimeout(() => ov.querySelector('#hk-action').focus(), 0);
@@ -78735,6 +84243,7 @@ function _hkTypeUI() {
   document.getElementById('hk-trigger-label').textContent = text ? 'Text trigger' : 'Shortcut';
   document.getElementById('hk-record').hidden = text;
   document.getElementById('hk-remove-row').style.display = text ? '' : 'none';
+  document.getElementById('hk-km-idle-row').style.display = document.getElementById('hk-action').value === 'key_mode' ? '' : 'none';
   const act = _HK_ACTIONS[document.getElementById('hk-action').value];
   document.getElementById('hk-action').title = act ? act.desc : '';
   document.getElementById('hk-record').style.display = text ? 'none' : '';
@@ -78783,6 +84292,8 @@ async function _hkSaveDialog() {
     remove: document.getElementById('hk-remove').checked,
     indicator: document.getElementById('hk-indicator').checked,
   });
+  if (next.action === 'key_mode') next.idle_off = document.getElementById('hk-km-idle').checked;
+  else delete next.idle_off;
   delete next.isNew;
   const why = _hkConflict(next, _hkList);
   const t = document.getElementById('hk-trigger');
@@ -78811,3 +84322,1092 @@ async function _hkDelete() {
   showToast('Removed ' + _HK_ACTIONS[e.action].label + ' ' + e.trigger);
 }
 _hkLoad();
+
+// ── Social tab: the post queue (api/social_publish.rs, api/social_slots.rs) ──
+// Upcoming and recent queued posts grouped by day, with Reschedule and Cancel
+// on the rows that allow them, the last 30 days of results per account
+// (GET /api/social/analytics), and each account's posting slots. One row of
+// controls above the list; on a phone the extra actions fold behind the ⋯.
+let _sqData = null;          // {queue, analytics, slots, platforms, error}
+let _sqFilter = 'all';       // all | upcoming | recent | held | failed
+const _SQ_RECENT_DAYS = 14;
+const _SQ_FILTERS = [['all', 'All'], ['upcoming', 'Upcoming'], ['recent', 'Recent'], ['held', 'Awaiting approval'], ['failed', 'Failed']];
+const _SQ_STATUS = {
+  queued: ['cx-idle', 'queued'], held: ['cx-warn', 'awaiting approval'], publishing: ['cx-warn', 'publishing'],
+  posted: ['cx-ok', 'published'], failed: ['cx-bad', 'failed'], uncertain: ['cx-bad', 'uncertain'], cancelled: ['cx-idle', 'cancelled'],
+};
+const _SQ_LIVE = new Set(['queued', 'held', 'publishing']);
+const _SQ_PLATFORM = { x: 'X', linkedin: 'LinkedIn', instagram: 'Instagram', youtube: 'YouTube', devto: 'DEV' };
+function _sqPlat(p) { return _SQ_PLATFORM[p] || (p ? p.charAt(0).toUpperCase() + p.slice(1) : 'Other'); }
+function _sqAcctKey(p, a) { return p + '/' + (a || ''); }
+
+function _sqFit() {
+  const view = document.getElementById('social-view');
+  if (!view || view.style.display === 'none') return;
+  requestAnimationFrame(() => { window.scrollTo(0, 0); view.style.setProperty('--sq-top', Math.max(0, view.getBoundingClientRect().top) + 'px'); });
+}
+window.addEventListener('resize', _sqFit);
+
+async function _sqGet(path) {
+  const r = await fetch(API + path, { headers: _authHeaders() });
+  const d = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(d.error || ('HTTP ' + r.status));
+  return d;
+}
+
+async function _sqLoad() {
+  _sqFit();
+  const since = Math.floor(Date.now() / 1000) - _SQ_RECENT_DAYS * 86400;
+  const [q, a, s, p] = await Promise.allSettled([
+    _sqGet('/api/social/queue?status=all&limit=1000&since=' + since),
+    _sqGet('/api/social/analytics?days=30'),
+    _sqGet('/api/social/slots'),
+    _sqGet('/api/social'),
+  ]);
+  const errs = [[q, 'queue'], [a, 'analytics'], [s, 'slots']].filter(([x]) => x.status === 'rejected').map(([x, n]) => n + ': ' + x.reason.message);
+  _sqData = {
+    queue: q.status === 'fulfilled' ? (q.value.queue || []) : [],
+    analytics: a.status === 'fulfilled' ? a.value : null,
+    slots: s.status === 'fulfilled' ? (s.value.slots || []) : [],
+    platforms: p.status === 'fulfilled' ? (p.value.platforms || []) : [],
+    error: errs.join('; '),
+  };
+  _sqRender();
+}
+
+function _sqFilterSet(v) { _sqFilter = v; _sqRender(); }
+
+function _sqMoreToggle(e) {
+  if (e) e.stopPropagation();
+  const box = document.getElementById('sq-actions');
+  const btn = document.getElementById('sq-more-btn');
+  if (!box) return;
+  const open = !box.classList.contains('open');
+  box.classList.toggle('open', open);
+  if (btn) btn.setAttribute('aria-expanded', String(open));
+  if (open) setTimeout(() => document.addEventListener('pointerdown', _sqMoreOutside, true), 0);
+}
+function _sqMoreOutside(e) {
+  if (e.target.closest && (e.target.closest('#sq-actions') || e.target.closest('#sq-more-btn'))) return;
+  _sqMoreClose();
+}
+function _sqMoreClose() {
+  const box = document.getElementById('sq-actions');
+  if (box) box.classList.remove('open');
+  const btn = document.getElementById('sq-more-btn');
+  if (btn) btn.setAttribute('aria-expanded', 'false');
+  document.removeEventListener('pointerdown', _sqMoreOutside, true);
+}
+
+function _sqDayLabel(t) {
+  const d = new Date(t * 1000);
+  const day = new Date(d.getFullYear(), d.getMonth(), d.getDate());
+  const now = new Date();
+  const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+  const diff = Math.round((day - today) / 86400000);
+  if (diff === 0) return 'Today';
+  if (diff === 1) return 'Tomorrow';
+  if (diff === -1) return 'Yesterday';
+  return d.toLocaleDateString(undefined, { weekday: 'short', month: 'short', day: 'numeric' });
+}
+function _sqTime(t) { return new Date(t * 1000).toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' }); }
+
+// Every account the tab knows: from slots, the queue, analytics and each
+// platform's default account.
+function _sqAccounts() {
+  const d = _sqData || {};
+  const m = new Map();
+  const add = (p, a) => { if (p) { const k = _sqAcctKey(p, a); if (!m.has(k)) m.set(k, { platform: p, account: a || '' }); } };
+  (d.slots || []).forEach(s => add(s.platform, s.account));
+  (d.queue || []).forEach(r => add(r.platform, r.account));
+  ((d.analytics || {}).accounts || []).forEach(x => add(x.platform, x.account));
+  (d.platforms || []).filter(p => p.account && p.status === 'built').forEach(p => add(p.platform, p.account));
+  return [...m.values()].sort((x, y) => _sqAcctKey(x.platform, x.account).localeCompare(_sqAcctKey(y.platform, y.account)));
+}
+function _sqSlotsFor(p, a) { return ((_sqData || {}).slots || []).find(s => s.platform === p && (s.account || '') === (a || '')); }
+
+function _sqSummaryHtml() {
+  const an = (_sqData || {}).analytics;
+  const accts = _sqAccounts();
+  if (!accts.length) return '';
+  const byKey = new Map(((an || {}).accounts || []).map(x => [_sqAcctKey(x.platform, x.account), x]));
+  const fmt = n => n == null ? '–' : Number(n).toLocaleString();
+  const cards = accts.map(({ platform, account }) => {
+    const x = byKey.get(_sqAcctKey(platform, account));
+    const t = (x && x.totals) || {};
+    const sl = _sqSlotsFor(platform, account);
+    const slotTxt = sl && sl.times && sl.times.length
+      ? 'Slots: ' + sl.times.length + (sl.next_free_local ? ', next free ' + sl.next_free_local : '')
+      : 'No posting slots';
+    return '<div class="sq-acct" data-platform="' + esc(platform) + '" data-account="' + esc(account) + '">'
+      + '<div class="sq-acct-head"><span class="sq-acct-name">' + esc(_sqPlat(platform)) + (account ? ' · ' + esc(account) : '') + '</span>'
+      + '<button class="btn sq-slots-one" data-platform="' + esc(platform) + '" data-account="' + esc(account) + '"'
+      + ' aria-label="Posting slots for ' + esc(_sqPlat(platform) + ' ' + account) + '" onclick="_sqSlotsEditOne(this.dataset.platform,this.dataset.account)">Slots</button></div>'
+      + '<div class="sq-acct-nums">'
+      + '<span><b>' + fmt(x ? x.posts : 0) + '</b> posts</span>'
+      + '<span><b>' + fmt(t.impressions) + '</b> views</span>'
+      + '<span><b>' + fmt(t.likes) + '</b> likes</span>'
+      + '<span><b>' + fmt(t.comments) + '</b> comments</span>'
+      + '<span><b>' + fmt(t.shares) + '</b> shares</span>'
+      + (t.saves != null ? '<span><b>' + fmt(t.saves) + '</b> saves</span>' : '')
+      + '</div>'
+      + '<div class="sq-acct-slots">' + esc(slotTxt) + '</div>'
+      + '</div>';
+  }).join('');
+  const unmeasured = an ? '' : ' (results could not be loaded)';
+  return '<div class="sq-sec">Last 30 days' + esc(unmeasured) + '</div><div class="sq-sum" id="sq-summary">' + cards + '</div>';
+}
+
+function _sqRowHtml(r) {
+  const [pill, label] = _SQ_STATUS[r.status] || ['cx-idle', r.status];
+  const head = (r.caption || r.title || '').replace(/\s+/g, ' ').trim();
+  const canCancel = ['queued', 'held', 'failed', 'uncertain'].includes(r.status);
+  const canMove = ['queued', 'failed'].includes(r.status);
+  const meta = [];
+  if (r.url) meta.push('<a href="' + esc(r.url) + '" target="_blank" rel="noopener">' + esc(r.url) + '</a>');
+  if (r.error) meta.push(esc(r.error));
+  if (r.session) meta.push(esc(r.session));
+  return '<div class="sq-row' + (r.status === 'held' ? ' sq-held' : '') + '" data-id="' + esc(String(r.id)) + '" data-status="' + esc(r.status) + '">'
+    + '<div class="sq-main">'
+    + '<div class="sq-line"><span class="sq-when">' + esc(_sqTime(r.scheduled_at)) + '</span>'
+    + '<span class="sq-who">' + esc(_sqPlat(r.platform)) + (r.account ? ' · ' + esc(r.account) : '') + '</span>'
+    + '<span class="cx-pill ' + pill + '">' + esc(label) + '</span></div>'
+    + '<div class="sq-cap">' + esc(head.slice(0, 160) || '(no caption)') + '</div>'
+    + (meta.length ? '<div class="sq-meta">' + meta.join(' · ') + '</div>' : '')
+    + '</div>'
+    + (canCancel || canMove ? '<div class="sq-row-actions">'
+      + (canMove ? '<button class="btn sq-reschedule" data-id="' + esc(String(r.id)) + '" onclick="_sqReschedule(this.dataset.id)">Reschedule</button>' : '')
+      + (canCancel ? '<button class="btn danger sq-cancel" data-id="' + esc(String(r.id)) + '" onclick="_sqCancel(this.dataset.id)">Cancel</button>' : '')
+      + '</div>' : '')
+    + '</div>';
+}
+
+function _sqGroupHtml(rows) {
+  let h = '', last = '';
+  for (const r of rows) {
+    const day = _sqDayLabel(r.scheduled_at);
+    if (day !== last) { h += '<div class="sq-day">' + esc(day) + '</div>'; last = day; }
+    h += _sqRowHtml(r);
+  }
+  return h;
+}
+
+function _sqRender() {
+  const list = document.getElementById('sq-list');
+  const fl = document.getElementById('sq-filters');
+  const note = document.getElementById('sq-note');
+  if (!list || !fl || !note) return;
+  const d = _sqData || { queue: [] };
+  fl.innerHTML = _SQ_FILTERS.map(([v, label]) => '<button class="cx-filter sq-chip' + (_sqFilter === v ? ' on' : '') + '" data-v="' + v
+    + '" onclick="_sqFilterSet(this.dataset.v)">' + esc(label) + '</button>').join('');
+  note.textContent = d.error ? 'Could not load ' + d.error : '';
+  note.classList.toggle('sq-hidden', !d.error);
+  const now = Date.now() / 1000;
+  const all = d.queue || [];
+  const isUpcoming = r => _SQ_LIVE.has(r.status) || r.scheduled_at >= now;
+  const pick = {
+    all: () => true, upcoming: isUpcoming, recent: r => !isUpcoming(r),
+    held: r => r.status === 'held', failed: r => r.status === 'failed' || r.status === 'uncertain',
+  }[_sqFilter] || (() => true);
+  const rows = all.filter(pick);
+  const up = rows.filter(isUpcoming).sort((a, b) => a.scheduled_at - b.scheduled_at || a.id - b.id);
+  const past = rows.filter(r => !isUpcoming(r)).sort((a, b) => b.scheduled_at - a.scheduled_at || b.id - a.id);
+  let h = _sqSummaryHtml();
+  if (!rows.length) {
+    h += '<div class="sq-empty">' + (all.length ? 'No posts match this filter.'
+      : 'Nothing queued in the last ' + _SQ_RECENT_DAYS + ' days. Queue a post with <code>POST /api/social/posts</code> and <code>scheduled_at</code> (a time, or <code>"next"</code> for the next free slot).') + '</div>';
+  } else {
+    if (up.length) h += '<div class="sq-sec">Upcoming</div>' + _sqGroupHtml(up);
+    if (past.length) h += '<div class="sq-sec">Recent</div>' + _sqGroupHtml(past);
+  }
+  list.innerHTML = h;
+}
+
+// "YYYY-MM-DD HH:MM" in this browser's zone, as epoch seconds; anything else
+// (now, RFC 3339) goes to the server as typed.
+function _sqParseWhen(s) {
+  const m = /^(\d{4})-(\d{2})-(\d{2})[ T](\d{1,2}):(\d{2})$/.exec(s.trim());
+  if (!m) return s.trim();
+  const d = new Date(+m[1], +m[2] - 1, +m[3], +m[4], +m[5]);
+  return isNaN(d.getTime()) ? s.trim() : Math.floor(d.getTime() / 1000);
+}
+function _sqLocalInput(t) {
+  const d = new Date(t * 1000), p = n => String(n).padStart(2, '0');
+  return d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate()) + ' ' + p(d.getHours()) + ':' + p(d.getMinutes());
+}
+
+async function _sqPost(path, body) {
+  const r = await fetch(API + path, { method: 'POST', headers: _authHeaders({ 'Content-Type': 'application/json' }), body: JSON.stringify(body || {}) });
+  const d = await r.json().catch(() => ({}));
+  return { ok: r.ok, status: r.status, d };
+}
+
+async function _sqReschedule(id) {
+  const row = ((_sqData || {}).queue || []).find(r => String(r.id) === String(id));
+  const when = await showPrompt('New publish time (YYYY-MM-DD HH:MM, your local time, or "now")', 'YYYY-MM-DD HH:MM', row ? _sqLocalInput(row.scheduled_at) : '');
+  if (when == null || !when) return;
+  const res = await _sqPost('/api/social/queue/' + encodeURIComponent(id) + '/reschedule', { scheduled_at: _sqParseWhen(when) });
+  showToast(res.ok ? 'Rescheduled' : 'Not rescheduled: ' + (res.d.error || ('HTTP ' + res.status)));
+  await _sqLoad();
+}
+
+async function _sqCancel(id) {
+  const row = ((_sqData || {}).queue || []).find(r => String(r.id) === String(id));
+  const what = row ? _sqPlat(row.platform) + ' post for ' + _sqDayLabel(row.scheduled_at) + ' ' + _sqTime(row.scheduled_at) : 'this post';
+  if (!(await showConfirm('Cancel the ' + what + '? It will not be published.', 'Cancel post', true))) return;
+  const res = await _sqPost('/api/social/queue/' + encodeURIComponent(id) + '/cancel', {});
+  showToast(res.ok ? 'Post cancelled' : 'Not cancelled: ' + (res.d.error || ('HTTP ' + res.status)));
+  await _sqLoad();
+}
+
+async function _sqPutSlots(platform, account, times) {
+  const r = await fetch(API + '/api/social/slots/' + encodeURIComponent(platform) + '/' + encodeURIComponent(account || '_'), {
+    method: 'PUT', headers: _authHeaders({ 'Content-Type': 'application/json' }), body: JSON.stringify({ times }),
+  });
+  const d = await r.json().catch(() => ({}));
+  return r.ok ? null : (d.error || ('HTTP ' + r.status));
+}
+
+const _SQ_SLOT_HELP = 'Comma-separated, like "weekdays 09:00, weekdays 13:00" or "mon 09:00, sat 11:30". Empty clears them.';
+
+async function _sqSlotsEditOne(platform, account) {
+  const cur = _sqSlotsFor(platform, account);
+  const times = await showPrompt('Posting slots for ' + _sqPlat(platform) + (account ? ' · ' + account : '') + '. ' + _SQ_SLOT_HELP,
+    'weekdays 09:00, weekdays 13:00', cur && cur.times ? cur.times.join(', ') : '');
+  if (times == null) return;
+  const e = await _sqPutSlots(platform, account, times);
+  showToast(e ? 'Slots not saved: ' + e : 'Posting slots saved');
+  await _sqLoad();
+}
+
+// Every account's slots in one form, plus a blank row for an account the tab
+// does not know yet.
+async function _sqSlotsEdit() {
+  const accts = _sqAccounts();
+  const plats = ((_sqData || {}).platforms || []).filter(p => p.status === 'built').map(p => p.platform);
+  const rows = accts.map((a, i) => {
+    const cur = _sqSlotsFor(a.platform, a.account);
+    return '<div class="sq-slot-row"><label for="sq-slot-' + i + '">' + esc(_sqPlat(a.platform)) + (a.account ? ' · ' + esc(a.account) : '') + '</label>'
+      + '<input id="sq-slot-' + i + '" class="input" placeholder="weekdays 09:00, weekdays 13:00" value="' + esc(cur && cur.times ? cur.times.join(', ') : '') + '"></div>';
+  }).join('');
+  const add = '<div class="sq-slot-row"><label for="sq-slot-new-acct">Another account</label>'
+    + '<select id="sq-slot-new-plat" class="input" aria-label="Platform">' + (plats.length ? plats : Object.keys(_SQ_PLATFORM)).map(p => '<option value="' + esc(p) + '">' + esc(_sqPlat(p)) + '</option>').join('') + '</select>'
+    + '<input id="sq-slot-new-acct" class="input" placeholder="account (as posts name it)">'
+    + '<input id="sq-slot-new-times" class="input" aria-label="Times for the new account" placeholder="weekdays 09:00"></div>';
+  const ok = await showFormModal('Posting slots\n' + _SQ_SLOT_HELP, rows + add, 'Save');
+  if (!ok) return;
+  const jobs = [];
+  accts.forEach((a, i) => {
+    const el = document.getElementById('sq-slot-' + i);
+    const cur = _sqSlotsFor(a.platform, a.account);
+    const before = cur && cur.times ? cur.times.join(', ') : '';
+    if (el && el.value.trim() !== before) jobs.push([a.platform, a.account, el.value.trim()]);
+  });
+  const np = (document.getElementById('sq-slot-new-plat') || {}).value || '';
+  const na = ((document.getElementById('sq-slot-new-acct') || {}).value || '').trim();
+  const nt = ((document.getElementById('sq-slot-new-times') || {}).value || '').trim();
+  if (np && nt) jobs.push([np, na, nt]);
+  if (!jobs.length) return;
+  const errs = [];
+  for (const [p, a, t] of jobs) {
+    const e = await _sqPutSlots(p, a, t);
+    if (e) errs.push(_sqPlat(p) + (a ? ' ' + a : '') + ': ' + e);
+  }
+  showToast(errs.length ? 'Some slots not saved. ' + errs.join('; ') : 'Posting slots saved');
+  await _sqLoad();
+}
+
+// ── Outbound tab (api/outbound_feed.rs) ──────────────────────────────────────
+// Every message a worker wants to send to someone outside, on every channel,
+// in one place: held email drafts, chat-bridge replies, social posts and
+// browser-typed messages (an X or LinkedIn DM). The feed is a projection of
+// each kind's own record; deciding goes through each kind's own path
+// (/api/approvals/decide, or the email approve route for an edit or a
+// schedule), so this tab and the Needs-you cards can never disagree.
+let _obData = null;          // the last feed
+let _obConnectors = {};      // connector id -> connector, for "how it goes out"
+let _obState = 'needs';      // the view: needs | scheduled | approved | sent | declined | failed | all
+let _obChannel = '';         // channel filter, '' = all
+let _obWorker = '';          // worker filter, '' = all
+let _obQuery = '';           // search text
+let _obOpen = '';            // ref of the open item
+const _obSelected = new Set();   // refs ticked for a bulk decision
+const _obBusy = new Set();       // refs with a decision in flight
+let _obEditing = '';         // ref whose text is in an edit box (the poll does not repaint under it)
+// The owner's edited text, kept here rather than read back from the box. Any
+// repaint rebuilds the box, and Approve repaints to show "Working…" BEFORE it
+// sends: reading the box after that sent the worker's original draft as an
+// "edit" (owner, 2026-12-03: "I edited an email and it didnt send the edited one").
+let _obEditText = '';
+let _obTimer = null;
+
+const _OB_VIEWS = [
+  ['needs', 'Needs approval'], ['scheduled', 'Scheduled'], ['approved', 'Approved'],
+  ['sent', 'Sent'], ['declined', 'Declined'], ['failed', 'Failed'], ['all', 'All'],
+];
+const _OB_CHANNEL = {
+  email: ['✉', 'Email'], x: ['𝕏', 'X'], twitter: ['𝕏', 'X'], linkedin: ['in', 'LinkedIn'], slack: ['#', 'Slack'],
+  telegram: ['✈', 'Telegram'], discord: ['◎', 'Discord'], whatsapp: ['◔', 'WhatsApp'], whatsapp_app: ['◔', 'WhatsApp'],
+  imessage: ['◌', 'iMessage'], reddit: ['◉', 'Reddit'], hn: ['Y', 'Hacker News'], devto: ['D', 'DEV'], youtube: ['▶', 'YouTube'],
+};
+function _obChan(c) { return _OB_CHANNEL[c] || ['↗', c ? c.charAt(0).toUpperCase() + c.slice(1) : 'Other']; }
+const _OB_STATE_PILL = {
+  needs: ['cx-warn', 'needs approval'], scheduled: ['cx-idle', 'scheduled'], approved: ['cx-ok', 'approved'],
+  sent: ['cx-ok', 'sent'], declined: ['cx-idle', 'declined'], failed: ['cx-bad', 'failed'],
+};
+const _OB_EMAIL_ROUTE = '/api/email/' + 'approve/';
+
+function _obFit() {
+  const view = document.getElementById('outbound-view');
+  if (!view || view.style.display === 'none') return;
+  requestAnimationFrame(() => view.style.setProperty('--ob-top', Math.max(0, view.getBoundingClientRect().top) + 'px'));
+}
+window.addEventListener('resize', _obFit);
+
+function _obEnter() {
+  _obFit();
+  _obLoad();
+  if (!_obTimer) _obTimer = setInterval(() => { if (activeView === 'outbound' && !document.hidden) _obLoad(true); }, 30_000);
+}
+function _obLeave() { if (_obTimer) { clearInterval(_obTimer); _obTimer = null; } }
+
+// Whether amux is linked to the owner's WhatsApp (GET /api/whatsapp/status).
+let _obWa = null;
+
+async function _obLoad(quiet) {
+  if (!quiet || !_obWa) fetch(API + '/api/whatsapp/status', { headers: _authHeaders() })
+    .then(r => r.ok ? r.json() : null).then(w => { _obWa = w; if (w && !_obEditing && activeView === 'outbound') _obRender(); }).catch(() => {});
+  try {
+    const [r, rc] = await Promise.all([
+      fetch(API + '/api/outbound/feed', { headers: _authHeaders() }),
+      quiet && Object.keys(_obConnectors).length ? null : fetch(API + '/api/connectors', { headers: _authHeaders() }),
+    ]);
+    const d = await r.json().catch(() => ({}));
+    _obData = r.ok ? d : { items: [], counts: {}, channels: {}, error: d.why_unmeasured || d.error || ('HTTP ' + r.status) };
+    if (rc && rc.ok) {
+      const c = await rc.json().catch(() => ({}));
+      _obConnectors = {};
+      (c.connectors || []).forEach(x => { _obConnectors[x.id] = x; });
+    }
+  } catch (e) {
+    _obData = { items: [], counts: {}, channels: {}, error: e.message };
+  }
+  _obBadge();
+  // Never repaint under an edit: the box holds what the owner is changing.
+  if (_obEditing) return;
+  _obRender();
+}
+
+// The count of waiting items on the tab's own label.
+function _obBadge() {
+  const lbl = document.querySelector('#tab-outbound .tab-lbl');
+  if (!lbl) return;
+  const n = (_obData && _obData.counts && _obData.counts.needs) || 0;
+  let b = lbl.querySelector('.ob-tab-count');
+  if (!n) { if (b) b.remove(); return; }
+  if (!b) { b = document.createElement('span'); b.className = 'ob-tab-count'; lbl.appendChild(b); }
+  b.textContent = n > 99 ? '99+' : String(n);
+}
+
+function _obSetView(v) { _obState = v; _obSelected.clear(); _obOpen = ''; _obRender(); }
+function _obSetChannel(c) { _obChannel = _obChannel === c ? '' : c; _obRender(); }
+function _obSetWorker(w) { _obWorker = w; _obRender(); }
+function _obSearch(q) { _obQuery = (q || '').trim().toLowerCase(); _obRender(); }
+
+function _obVisible() {
+  const all = (_obData && _obData.items) || [];
+  return all.filter(it => (_obState === 'all' || it.state === _obState)
+    && (!_obChannel || it.channel === _obChannel)
+    && (!_obWorker || it.worker === _obWorker)
+    && (!_obQuery || [it.worker, it.to, it.subject, it.text, it.account, it.channel, it.reason, it.target]
+      .some(f => (f || '').toLowerCase().includes(_obQuery))));
+}
+
+function _obWho(it) {
+  if (it.crm && it.crm.name) return it.crm.name;
+  return it.to || it.target || it.account || (it.channel === 'email' ? '' : _obChan(it.channel)[1]);
+}
+function _obTitle(it) {
+  const t = it.subject || (it.text || '').split('\n').find(l => l.trim()) || '';
+  return t.length > 140 ? t.slice(0, 140) + '…' : t;
+}
+function _obWhen(it) {
+  if (it.state === 'scheduled' && it.scheduled_at) return 'sends ' + _apprWhenText(it.scheduled_at);
+  return timeAgo(Math.floor(it.sent_at || it.decided_at || it.created || 0));
+}
+
+// How this item goes out, and whether that route can send right now.
+function _obRoute(it) {
+  if (it.via === 'browser') return { ok: true, text: 'Typed by ' + (it.worker || 'the worker') + ' in the amux browser after you approve (the site has no API)', kind: 'browser' };
+  if (it.via === 'mac_app') return { ok: true, text: 'Sent through ' + (it.connector_label || 'the app on this Mac'), kind: 'mac_app' };
+  if (it.connector === 'whatsapp-native') {
+    const w = _obWa;
+    const linked = !!(w && (w.logged_in || (w.linked_on_disk && !w.logged_out)));
+    return { ok: w ? linked : null, kind: 'whatsapp',
+      text: linked ? 'Sent by amux from your WhatsApp account (a linked device), so it goes out while the Mac is locked'
+        : 'amux is not linked to your WhatsApp yet, so this would be typed into the WhatsApp app, which cannot happen while the Mac is locked' };
+  }
+  if (!it.connector) return { ok: true, text: 'Sent by API', kind: 'api' };
+  const c = _obConnectors[it.connector];
+  if (!c) return { ok: null, text: 'Sent with the ' + (it.connector_label || it.connector) + ' connector', kind: 'api' };
+  const ok = c.status === 'connected' || c.usable === true;
+  return { ok, text: (ok ? 'Sent with the ' : 'Needs the ') + (c.label || it.connector_label || it.connector) + ' connector'
+    + (ok ? '' : ' (' + String(c.status || 'not connected').replace(/_/g, ' ') + ')'), kind: 'api', connector: it.connector };
+}
+
+function _obRender() {
+  const view = document.getElementById('outbound-view');
+  if (!view || view.style.display === 'none') return;
+  const d = _obData || { items: [], counts: {}, channels: {} };
+  const counts = d.counts || {};
+  // Every message on record; the list itself is capped per source.
+  const total = d.n_considered || (d.items || []).length;
+  // Row 1: the views. One row; it scrolls sideways on a phone. An empty
+  // view other than the one open is left out, so the row stays short.
+  document.getElementById('ob-views').innerHTML = _OB_VIEWS.map(([k, label]) => {
+    const n = k === 'all' ? total : (counts[k] || 0);
+    if (k !== 'needs' && k !== 'all' && k !== _obState && !n) return '';
+    return '<button class="ob-view' + (_obState === k ? ' on' : '') + '" role="tab" aria-selected="' + (_obState === k) + '" data-v="' + k
+      + '" onclick="_obSetView(this.dataset.v)">' + esc(label) + '<span class="ob-count' + (k === 'needs' && n ? ' hot' : '') + '">' + n + '</span></button>';
+  }).join('');
+  // Row 2: channels (with how each goes out) and workers.
+  const chans = Object.entries(d.channels || {}).sort((a, b) => (b[1].needs - a[1].needs) || (b[1].total - a[1].total));
+  const workers = [...new Set((d.items || []).map(i => i.worker).filter(Boolean))].sort();
+  const chip = (c, info) => {
+    const [ico, name] = _obChan(c);
+    const r = _obRoute({ via: info.via, connector: info.connector, connector_label: info.connector_label });
+    const dot = r.ok === false ? ' ob-dot-bad' : (info.via === 'browser' ? ' ob-dot-browser' : ' ob-dot-ok');
+    return '<button class="cx-filter ob-chip' + (_obChannel === c ? ' on' : '') + '" data-c="' + esc(c) + '" title="' + esc(r.text) + '"'
+      + ' onclick="_obSetChannel(this.dataset.c)"><span class="ob-chip-ico">' + esc(ico) + '</span>' + esc(name)
+      + (info.needs ? ' <span class="ob-chip-n">' + info.needs + '</span>' : '') + '<span class="ob-dot' + dot + '" aria-hidden="true"></span></button>';
+  };
+  document.getElementById('ob-channels').innerHTML =
+    '<button class="cx-filter ob-chip' + (!_obChannel ? ' on' : '') + '" onclick="_obSetChannel(\'\')">All channels</button>'
+    + chans.map(([c, info]) => chip(c, info)).join('');
+  const ws = document.getElementById('ob-worker');
+  ws.innerHTML = '<option value="">All workers</option>' + workers.map(w => '<option value="' + esc(w) + '"' + (w === _obWorker ? ' selected' : '') + '>' + esc(w) + '</option>').join('');
+  const note = document.getElementById('ob-note');
+  note.textContent = d.error ? 'Could not load outbound: ' + d.error : '';
+  note.hidden = !d.error;
+  _obRenderList();
+  _obRenderDetail();
+}
+
+function _obRenderList() {
+  const list = document.getElementById('ob-list');
+  const rows = _obVisible();
+  if (_obOpen && !rows.some(r => r.ref === _obOpen)) _obOpen = '';
+  // Desktop opens the first item; a phone shows the list until one is tapped.
+  if (!_obOpen && rows.length && !window.matchMedia('(max-width: 600px)').matches) _obOpen = rows[0].ref;
+  for (const ref of [..._obSelected]) if (!rows.some(r => r.ref === ref && r.decidable)) _obSelected.delete(ref);
+  const decidable = rows.filter(r => r.decidable);
+  const head = document.getElementById('ob-list-head');
+  const allOn = decidable.length && decidable.every(r => _obSelected.has(r.ref));
+  head.innerHTML = (decidable.length ? '<input type="checkbox" class="ob-check" aria-label="Select all" ' + (allOn ? 'checked' : '')
+      + ' onchange="_obSelectAll(this.checked)">' : '')
+    + '<span class="ob-list-n">' + rows.length + ' ' + (_obState === 'needs' ? 'to review' : (rows.length === 1 ? 'message' : 'messages'))
+      + (_obCapped(rows.length) ? ' <span class="ob-dim">(the latest of ' + _obCapped(rows.length) + ')</span>' : '') + '</span>'
+    + (_obSelected.size ? '<span class="ob-bulk"><button class="btn primary" onclick="_obBulk(\'approve\')">Approve ' + _obSelected.size + '</button>'
+      + '<button class="btn" onclick="_obBulk(\'reject\')">Discard ' + _obSelected.size + '</button></span>' : '');
+  if (!rows.length) {
+    const empty = { needs: 'Nothing is waiting for you. When a worker wants to message someone outside, it shows up here first.',
+      scheduled: 'Nothing is scheduled.', approved: 'Nothing approved is still on its way.', sent: 'Nothing sent yet.' }[_obState] || 'Nothing here.';
+    list.innerHTML = '<div class="ob-empty">' + esc(_obQuery || _obChannel || _obWorker ? 'No messages match these filters.' : empty) + '</div>';
+    return;
+  }
+  list.innerHTML = rows.map(it => {
+    const [ico] = _obChan(it.channel);
+    const route = _obRoute(it);
+    const pill = _OB_STATE_PILL[it.state] || ['cx-idle', it.state];
+    return '<div class="ob-row' + (it.ref === _obOpen ? ' open' : '') + (it.state === 'needs' ? ' waiting' : '') + '" role="button" tabindex="0"'
+      + ' data-ref="' + esc(it.ref) + '" onclick="_obOpenItem(this.dataset.ref)" onkeydown="if(event.key===\'Enter\')_obOpenItem(this.dataset.ref)">'
+      + (it.decidable ? '<input type="checkbox" class="ob-check" aria-label="Select" ' + (_obSelected.has(it.ref) ? 'checked' : '')
+        + ' data-ref="' + esc(it.ref) + '" onclick="event.stopPropagation()" onchange="_obSelect(this.dataset.ref,this.checked)">' : '<span class="ob-check-gap"></span>')
+      + '<span class="ob-ico ob-ch-' + esc(it.channel) + '" aria-label="' + esc(_obChan(it.channel)[1]) + '">' + esc(ico) + '</span>'
+      + '<div class="ob-row-main">'
+      + '<div class="ob-row-top"><span class="ob-row-worker">' + esc(it.worker || 'unknown worker') + '</span>'
+      + '<span class="ob-row-when">' + esc(_obWhen(it)) + '</span></div>'
+      + '<div class="ob-row-title">' + esc((it.action ? it.action.charAt(0).toUpperCase() + it.action.slice(1) + ': ' : '') + _obTitle(it)) + '</div>'
+      + '<div class="ob-row-to">' + esc((it.account ? it.account + ' → ' : '') + _obWho(it))
+      + (route.ok === false ? ' <span class="ob-warn" title="' + esc(route.text) + '">' + (route.kind === 'whatsapp' ? 'not linked' : 'connector missing') + '</span>' : '')
+      + (it.state !== 'needs' && _obState === 'all' ? ' <span class="cx-pill ' + pill[0] + '">' + esc(pill[1]) + '</span>' : '')
+      + '</div></div></div>';
+  }).join('');
+}
+
+// The view's total when the list holds fewer (history is capped per source);
+// 0 when the list is the whole view or a filter narrows it.
+function _obCapped(shown) {
+  const d = _obData || {};
+  if (_obChannel || _obWorker || _obQuery) return 0;
+  const total = _obState === 'all' ? (d.n_considered || 0) : ((d.counts || {})[_obState] || 0);
+  return total > shown ? total : 0;
+}
+
+function _obSelect(ref, on) { if (on) _obSelected.add(ref); else _obSelected.delete(ref); _obRenderList(); }
+function _obSelectAll(on) { _obVisible().filter(r => r.decidable).forEach(r => on ? _obSelected.add(r.ref) : _obSelected.delete(r.ref)); _obRenderList(); }
+function _obOpenItem(ref) {
+  if (_obEditing && _obEditing !== ref) _obEditing = '';
+  _obOpen = ref;
+  document.getElementById('outbound-view').classList.add('ob-detail-open');
+  _obRenderList(); _obRenderDetail();
+  const d = document.getElementById('ob-detail'); if (d) d.scrollTop = 0;
+}
+function _obBack() { _obOpen = ''; _obEditing = ''; document.getElementById('outbound-view').classList.remove('ob-detail-open'); _obRender(); }
+function _obItem(ref) { return ((_obData && _obData.items) || []).find(i => i.ref === ref); }
+
+function _obField(label, value) {
+  return label && value ? '<div class="ob-field"><span class="ob-field-k">' + esc(label) + '</span><span class="ob-field-v">' + esc(value) + '</span></div>' : '';
+}
+
+function _obRenderDetail() {
+  const pane = document.getElementById('ob-detail');
+  const side = document.getElementById('ob-side');
+  const it = _obItem(_obOpen);
+  if (!it) {
+    pane.innerHTML = '<div class="ob-empty">Pick a message to see everything about it before it goes out.</div>';
+    side.innerHTML = '';
+    document.getElementById('outbound-view').classList.remove('ob-detail-open');
+    return;
+  }
+  const [ico, chName] = _obChan(it.channel);
+  const st = _OB_STATE_PILL[it.state] || ['cx-idle', it.state];
+  // Disabled while a decision is in flight, and for a moment after the last
+  // one opened this message (see _obSettleUntil).
+  const busy = _obBusy.has(it.ref) || Date.now() < _obSettleUntil;
+  const editing = _obEditing === it.ref;
+  const waited = it.state === 'needs' ? 'waiting ' + timeAgo(Math.floor(it.created)).replace(' ago', '') : '';
+  const q = esc(it.ref);
+  let actions = '';
+  if (it.decidable) {
+    actions = '<button class="btn primary ob-approve" ' + (busy ? 'disabled' : '') + ' data-ref="' + q + '" onclick="_obDecide(this.dataset.ref,\'approve\')">'
+        + (_obBusy.has(it.ref) ? 'Working…' : (editing ? 'Approve edited' : 'Approve')) + '</button>'
+      + (it.kind === 'email' || it.editable ? '<button class="btn ob-schedule" ' + (busy ? 'disabled' : '') + ' data-ref="' + q + '" onclick="_obSchedule(this.dataset.ref)">Schedule</button>'
+        + '<button class="btn ob-edit-btn" ' + (busy ? 'disabled' : '') + ' data-ref="' + q + '" onclick="_obEdit(this.dataset.ref)">' + (editing ? 'Cancel edit' : 'Edit') + '</button>' : '')
+      + '<button class="btn ob-discard" ' + (busy ? 'disabled' : '') + ' data-ref="' + q + '" onclick="_obDecide(this.dataset.ref,\'reject\')">Discard</button>';
+  } else if (it.cancellable) {
+    // A WhatsApp, iMessage or SMS message amux sends itself, approved or
+    // scheduled and not yet out: the owner can still call it off.
+    actions = '<button class="btn ob-discard ob-cancel" ' + (busy ? 'disabled' : '') + ' data-ref="' + q + '" onclick="_obCancel(this.dataset.ref)">Cancel send</button>';
+  }
+  const parent = it.parent && (it.parent.text || it.parent.author) ? it.parent : null;
+  const thread = Array.isArray(it.thread) ? it.thread : [];
+  const atts = Array.isArray(it.attachments) ? it.attachments : [];
+  const pendingEmail = it.kind === 'email' && (it.state === 'needs' || it.state === 'scheduled');
+  const body = editing
+    ? '<textarea id="ob-edit-box" class="input ob-edit" aria-label="Message text" oninput="_obEditText=this.value"' + (busy ? ' readonly' : '') + '>' + esc(_obEditText) + '</textarea>'
+      + '<div class="ob-hint">Approve sends what is in this box. The edit is recorded in the send ledger.</div>'
+    : '<div class="ob-body">' + esc(it.text || '(no text)') + '</div>';
+  const replying = it.kind === 'email' && it.action === 'reply all' ? 'to everyone on the thread'
+    : (it.kind === 'email' && it.action === 'reply' ? 'to the sender' : '');
+  pane.innerHTML = '<div class="ob-detail-head">'
+      + '<button class="btn ob-back" onclick="_obBack()" aria-label="Back to the list">‹</button>'
+      + '<span class="ob-ico ob-ch-' + esc(it.channel) + '">' + esc(ico) + '</span>'
+      + '<span class="ob-detail-title">' + esc(it.worker || 'unknown worker') + ' <span class="ob-dim">· ' + esc(it.action || 'message') + '</span></span>'
+      + (waited ? '<span class="ob-dim ob-waited">' + esc(waited) + '</span>' : '<span class="cx-pill ' + st[0] + '">' + esc(st[1]) + '</span>')
+      + '</div>'
+    + (actions ? '<div class="ob-actions">' + actions + '</div>' : '')
+    + '<div id="ob-sched-row" class="ob-sched" hidden></div>'
+    + '<div class="ob-fields">'
+      + _obField('From', it.account) + _obField('To', it.to || it.target) + _obField('Cc', it.cc)
+      + _obField('Subject', it.subject) + _obField('Where', it.target && it.to ? it.target : '')
+      + _obField('Replying', replying)
+      + _obField('Sends', it.state === 'scheduled' && it.scheduled_at ? _apprWhenText(it.scheduled_at) : '')
+    + '</div>'
+    + body
+    + '<div class="ob-tags"><span class="ob-tag">' + esc(ico + ' ' + chName) + '</span>'
+      + (it.worker ? '<button class="ob-tag ob-tag-link" data-w="' + esc(it.worker) + '" onclick="openPeek(this.dataset.w)">Worker: ' + esc(it.worker) + '</button>' : '')
+      + (it.card ? '<span class="ob-tag">Card ' + esc(it.card) + '</span>' : '') + '</div>'
+    + (it.draft_text ? '<details class="ob-section"><summary class="ob-section-h">' + esc(it.worker || 'The worker') + '\'s draft, before your edit</summary><div class="ob-quote">' + esc(it.draft_text) + '</div></details>' : '')
+    + (it.reason ? '<div class="ob-section"><div class="ob-section-h">Why ' + esc(it.worker || 'the worker') + ' is sending it</div><div class="ob-section-b">' + esc(it.reason) + '</div></div>' : '')
+    + (parent ? '<div class="ob-section"><div class="ob-section-h">What it answers</div><div class="ob-quote">'
+        + (parent.author ? '<div class="ob-quote-who">' + esc(parent.author) + (parent.subject ? ' · ' + esc(parent.subject) : '') + '</div>' : '')
+        + esc(String(parent.text || '').slice(0, 4000)) + '</div></div>' : '')
+    + (thread.length ? '<details class="ob-section"><summary class="ob-section-h">Recent thread (' + thread.length + ')</summary>'
+        + thread.map(m => '<div class="ob-quote"><div class="ob-quote-who">' + esc(m.author || m.who || '') + '</div>' + esc(String(m.text || m.body || '').slice(0, 2000)) + '</div>').join('') + '</details>' : '')
+    + (atts.length ? '<div class="ob-section"><div class="ob-section-h">Attachments (' + atts.length + ')</div>'
+        + atts.map(a => '<div class="ob-att"><span class="ob-att-name">' + esc(a.filename || 'attachment') + '</span>'
+            + (a.size ? '<span class="ob-dim">' + esc(_apprSize(a.size)) + '</span>' : '')
+            + (pendingEmail ? '<button class="btn" data-id="' + esc(it.id) + '" data-i="' + Number(a.index) + '" onclick="_obAttachment(this.dataset.id,this.dataset.i)">Open</button>' : '')
+            + '</div>').join('') + '</div>' : '')
+    + (it.result_url ? '<div class="ob-section"><div class="ob-section-h">Posted</div><a href="' + esc(it.result_url) + '" target="_blank" rel="noopener">' + esc(it.result_url) + '</a></div>' : '')
+    + (it.error ? '<div class="ob-section ob-error"><div class="ob-section-h">Error</div>' + esc(it.error) + '</div>' : '')
+    + (it.decision_reason ? '<div class="ob-section"><div class="ob-section-h">Decision note</div>' + esc(it.decision_reason) + '</div>' : '');
+  _obRenderSide(it);
+  if (editing) { const ta = document.getElementById('ob-edit-box'); if (ta && document.activeElement !== ta) ta.focus(); }
+}
+
+function _obRenderSide(it) {
+  const side = document.getElementById('ob-side');
+  const c = it.crm;
+  const route = _obRoute(it);
+  let html = '<div class="ob-card"><div class="ob-card-h">Recipient</div>';
+  if (c) {
+    html += '<div class="ob-person"><div class="ob-person-name">' + esc(c.name || '') + '</div>'
+      + (c.role ? '<div class="ob-dim">' + esc(c.role) + '</div>' : '')
+      + (c.email ? '<div class="ob-dim">' + esc(c.email) + '</div>' : '') + '</div>';
+  } else {
+    // A post or a thread has a URL, not a person: name the site, link the URL.
+    const url = /^https?:\/\//.test(it.target || '') ? it.target : '';
+    const name = it.to || (url ? _obChan(it.channel)[1] + ' ' + (it.action === 'comment' ? 'post' : 'page') : '') || 'unknown';
+    html += '<div class="ob-person"><div class="ob-person-name">' + esc(name) + '</div>'
+      + (url ? '<a class="ob-person-link" href="' + esc(url) + '" target="_blank" rel="noopener">' + esc(url) + '</a>' : '')
+      + '<div class="ob-dim">Not in the CRM</div></div>';
+  }
+  html += '</div>';
+  if (c) {
+    const a = c.account || {};
+    html += '<div class="ob-card"><div class="ob-card-h">CRM</div>'
+      + '<div class="ob-kv"><span>Company</span><span>' + esc(a.name || c.company || '-') + '</span></div>'
+      + (a.status || c.status ? '<div class="ob-kv"><span>Status</span><span>' + esc(a.status || c.status) + '</span></div>' : '')
+      + (a.industry ? '<div class="ob-kv"><span>Industry</span><span>' + esc(a.industry) + '</span></div>' : '')
+      + (c.last_touch ? '<div class="ob-kv"><span>Last touch</span><span>' + esc(String(c.last_touch).slice(0, 10)) + '</span></div>' : '')
+      + '<button class="btn ob-card-btn" onclick="switchView(\'crm\')">Open CRM</button></div>';
+  }
+  html += '<div class="ob-card"><div class="ob-card-h">How it goes out</div>'
+    + '<div class="ob-route' + (route.ok === false ? ' bad' : '') + '">' + esc(route.text) + '</div>'
+    + (route.ok === false && route.kind === 'whatsapp' ? '<button class="btn ob-card-btn" onclick="_obWaLink()">Link WhatsApp</button>'
+      : (route.ok === false ? '<button class="btn ob-card-btn" onclick="switchView(\'connectors\')">Connect it</button>' : ''))
+    + (it.via === 'browser' && it.state === 'approved' && it.window_until ? '<div class="ob-dim">The worker may post until ' + esc(new Date(it.window_until * 1000).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })) + '</div>' : '')
+    + '</div>';
+  html += '<div class="ob-card"><div class="ob-card-h">Worker</div>'
+    + '<div class="ob-kv"><span>Worker</span><span>' + esc(it.worker || '-') + '</span></div>'
+    + '<div class="ob-kv"><span>Asked</span><span>' + esc(new Date(it.created * 1000).toLocaleString([], { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })) + '</span></div>'
+    + (it.card ? '<div class="ob-kv"><span>Card</span><span>' + esc(it.card) + '</span></div>' : '')
+    + (it.worker ? '<button class="btn ob-card-btn" data-w="' + esc(it.worker) + '" onclick="openPeek(this.dataset.w)">Open worker</button>' : '') + '</div>';
+  html += '<div class="ob-card"><div class="ob-card-h">Scheduling</div><div class="ob-dim">'
+    + esc(it.scheduled_at ? (it.state === 'sent' ? 'Was due ' : 'Sends ') + _apprWhenText(it.scheduled_at)
+      : (it.sent_at ? 'Sent ' + new Date(it.sent_at * 1000).toLocaleString() : 'Not scheduled')) + '</div></div>';
+  side.innerHTML = html;
+}
+
+function _obEdit(ref) {
+  _obEditing = _obEditing === ref ? '' : ref;
+  const it = _obItem(ref);
+  _obEditText = _obEditing && it ? (it.text || '') : '';
+  _obRenderDetail();
+}
+
+async function _obAttachment(id, index) {
+  try {
+    const r = await fetch(API + '/api/email/approvals/' + encodeURIComponent(id) + '/attachments/' + encodeURIComponent(index), { headers: _authHeaders() });
+    if (!r.ok) { showToast('Could not open the attachment: HTTP ' + r.status); return; }
+    const url = URL.createObjectURL(await r.blob());
+    window.open(url, '_blank', 'noopener');
+    setTimeout(() => URL.revokeObjectURL(url), 60_000);
+  } catch (e) { showToast('Could not open the attachment: ' + e.message); }
+}
+
+function _obSchedule(ref) {
+  const row = document.getElementById('ob-sched-row');
+  if (!row) return;
+  if (!row.hidden) { row.hidden = true; row.innerHTML = ''; return; }
+  const when = new Date(); when.setDate(when.getDate() + 1); when.setHours(9, 0, 0, 0);
+  row.innerHTML = '<label class="ob-sched-form"><span>Send at</span>'
+    + '<input type="datetime-local" class="input" id="ob-sched-at" value="' + _apprLocalInput(when) + '" min="' + _apprLocalInput(new Date()) + '">'
+    + '<button class="btn primary" data-ref="' + esc(ref) + '" onclick="_obScheduleConfirm(this.dataset.ref,this)">Schedule send</button></label>';
+  row.hidden = false;
+}
+
+async function _obScheduleConfirm(ref, btn) {
+  const it = _obItem(ref);
+  const inp = document.getElementById('ob-sched-at');
+  const when = inp && inp.value ? new Date(inp.value) : null;
+  if (!it || !when || isNaN(when) || when.getTime() <= Date.now()) { showToast('Pick a time in the future'); return; }
+  if (btn) { btn.disabled = true; btn.textContent = 'Scheduling…'; }
+  const body = { send_at: when.getTime() / 1000 };
+  if (_obEditing === ref) body.body = _obEditText;
+  if (it.kind !== 'email') {
+    // A message amux sends itself: the approval carries the time and any edit.
+    const err = await _obDecideOne(it, 'approve', '', body);
+    if (!err) { _obEditing = ''; showToast('Scheduled: sends ' + _apprWhenText(body.send_at)); }
+    else showToast('Not scheduled: ' + err);
+    await _obLoad();
+    return;
+  }
+  const r = await _obEmailRelease(it.id, body);
+  if (r.ok && r.d.scheduled) { _obEditing = ''; showToast('Scheduled: sends ' + _apprWhenText(r.d.send_at)); }
+  else showToast('Not scheduled: ' + (r.d.error || ('HTTP ' + r.status)));
+  await _obLoad();
+}
+
+// The owner's release of a held email, the same request the approvals strip
+// makes: the X-Amux-Approver marker names the dashboard as the approver.
+async function _obEmailRelease(id, body) {
+  const headers = { ..._authHeaders(), 'X-Amux-Approver': 'dashboard' };
+  if (body) headers['Content-Type'] = 'application/json';
+  const r = await fetch(API + _OB_EMAIL_ROUTE + encodeURIComponent(id), { method: 'POST', headers, body: body ? JSON.stringify(body) : undefined });
+  return { ok: r.ok, status: r.status, d: await r.json().catch(() => ({})) };
+}
+
+// One decision through the item's own path. Returns '' on success, else why not.
+async function _obDecideOne(it, verb, reason, extra) {
+  // A CRM touch is decided with the CRM's own approve and skip, the same calls
+  // the CRM tab's Outbound view makes (owner, 2026-11-30: drafted touches were
+  // missing from this flow).
+  if (it.kind === 'crm') {
+    const url = API + '/api/crm/touches/' + encodeURIComponent(it.id) + (verb === 'approve' ? '/approve' : '');
+    const r = await fetch(url, verb === 'approve'
+      ? { method: 'POST', headers: { ..._authHeaders(), 'Content-Type': 'application/json' }, body: '{}' }
+      : { method: 'PATCH', headers: { ..._authHeaders(), 'Content-Type': 'application/json' }, body: JSON.stringify({ status: 'skipped', result: reason || 'Discarded in Outbound' }) });
+    const d = await r.json().catch(() => ({}));
+    return r.ok && d.ok !== false ? '' : (d.error || d.code || ('HTTP ' + r.status));
+  }
+  if (it.kind === 'email') {
+    if (verb === 'approve') {
+      const r = await _obEmailRelease(it.id, _obEditing === it.ref ? { body: _obEditText } : null);
+      return r.ok ? '' : (r.d.error || ('HTTP ' + r.status));
+    }
+    const r = await fetch(API + '/api/email/reject/' + encodeURIComponent(it.id), {
+      method: 'POST', headers: { ..._authHeaders(), 'X-Amux-Approver': 'dashboard', 'Content-Type': 'application/json' },
+      body: JSON.stringify(reason ? { reason } : {}),
+    });
+    const d = await r.json().catch(() => ({}));
+    return r.ok ? '' : (d.error || ('HTTP ' + r.status));
+  }
+  // A message amux sends itself takes the owner's edit (and a time, from
+  // Schedule) with the approval; outbound.rs decide_with applies them.
+  const edit = verb === 'approve' && it.editable ? { ...(_obEditing === it.ref ? { body: _obEditText } : {}), ...(extra || {}) } : {};
+  const r = await fetch(API + '/api/approvals/decide', {
+    method: 'POST', headers: { ..._authHeaders(), 'Content-Type': 'application/json' },
+    // The kind's own fields travel in `body` (approval_cards DecideBody).
+    body: JSON.stringify({ approval_ref: it.ref, decision: verb, reason: reason || undefined, body: Object.keys(edit).length ? edit : undefined }),
+  });
+  const d = await r.json().catch(() => ({}));
+  return r.ok && d.ok !== false ? '' : (d.error || d.code || ('HTTP ' + r.status));
+}
+
+// After a decision the next message opens with its Approve button where the
+// last one was. A double tap must not decide that one too, so decisions are
+// ignored for a moment after an advance.
+let _obSettleUntil = 0;
+const _OB_SETTLE_MS = 700;
+
+async function _obDecide(ref, verb) {
+  const it = _obItem(ref);
+  if (!it || _obBusy.has(ref)) return;
+  if (Date.now() < _obSettleUntil) { _interactionDiagnostic({ verdict: 'outbound_decide_ignored_after_advance', action: verb, measured: true, n_considered: 1 }); return; }
+  let reason = '';
+  if (verb === 'reject') {
+    const r = await showPrompt('Discard this ' + _obChan(it.channel)[1] + ' message? Nothing is sent. A note for ' + (it.worker || 'the worker') + ' (optional):', 'Why not');
+    if (r === null) return;
+    reason = String(r).trim();
+  }
+  _obBusy.add(ref); _obRenderDetail();
+  const err = await _obDecideOne(it, verb, reason);
+  _obBusy.delete(ref);
+  if (err) showToast((verb === 'approve' ? 'Not approved: ' : 'Not discarded: ') + err);
+  else {
+    showToast(verb === 'approve' ? (it.via === 'browser' ? 'Approved. ' + (it.worker || 'The worker') + ' may post it now.' : 'Approved') : 'Discarded. Nothing was sent.');
+    if (_obEditing === ref) _obEditing = '';
+    // Move to the next item, so a run of approvals is one click each.
+    const rows = _obVisible(); const i = rows.findIndex(r => r.ref === ref);
+    const next = rows[i + 1] || rows[i - 1];
+    _obOpen = next ? next.ref : '';
+    _obSettleUntil = Date.now() + _OB_SETTLE_MS;
+    setTimeout(() => { if (activeView === 'outbound' && !_obEditing) _obRenderDetail(); }, _OB_SETTLE_MS + 30);
+  }
+  await _obLoad();
+}
+
+// Link amux to the owner's WhatsApp as a device: WhatsApp issues a code the
+// owner types on the phone (Linked devices > Link with phone number instead).
+async function _obWaLink() {
+  const phone = await showPrompt('Your WhatsApp phone number, with country code. WhatsApp will give you a code to type on your phone.', '+1 555 123 4567');
+  if (phone === null || !String(phone).trim()) return;
+  const r = await fetch(API + '/api/whatsapp/link', { method: 'POST', headers: { ..._authHeaders(), 'Content-Type': 'application/json' }, body: JSON.stringify({ phone: String(phone).trim() }) });
+  const d = await r.json().catch(() => ({}));
+  const code = d.status && d.status.pair_code;
+  if (code) await showConfirm('On your phone: WhatsApp > Settings > Linked devices > Link a device > Link with phone number instead, then type ' + code + '.', 'Done', false);
+  else showToast('No code yet: ' + ((d.status && d.status.pair_error) || d.error || ('HTTP ' + r.status)));
+  _obWa = null; await _obLoad();
+}
+
+// Call off a scheduled (or approved, not yet sent) WhatsApp, iMessage or SMS
+// message. Nothing goes out and the worker is told.
+async function _obCancel(ref) {
+  const it = _obItem(ref);
+  if (!it || _obBusy.has(ref)) return;
+  const ok = await showConfirm('Cancel this ' + _obChan(it.channel)[1] + ' message? Nothing is sent.', 'Cancel send', true);
+  if (!ok) return;
+  _obBusy.add(ref); _obRenderDetail();
+  const r = await fetch(API + '/api/outbound/' + encodeURIComponent(it.id) + '/cancel', {
+    method: 'POST', headers: { ..._authHeaders(), 'Content-Type': 'application/json' }, body: '{}',
+  });
+  const d = await r.json().catch(() => ({}));
+  _obBusy.delete(ref);
+  showToast(r.ok ? 'Cancelled. Nothing was sent.' : 'Not cancelled: ' + (d.error || d.code || ('HTTP ' + r.status)));
+  await _obLoad();
+}
+
+async function _obBulk(verb) {
+  const refs = [..._obSelected];
+  if (!refs.length) return;
+  const ok = await showConfirm((verb === 'approve' ? 'Approve and send ' : 'Discard ') + refs.length + ' message' + (refs.length === 1 ? '' : 's') + '?',
+    verb === 'approve' ? 'Approve ' + refs.length : 'Discard ' + refs.length, verb !== 'approve');
+  if (!ok) return;
+  let failed = 0;
+  for (const ref of refs) {
+    const it = _obItem(ref);
+    if (!it) continue;
+    _obBusy.add(ref);
+    const err = await _obDecideOne(it, verb, '');
+    _obBusy.delete(ref);
+    if (err) failed++;
+    else _obSelected.delete(ref);
+  }
+  showToast((refs.length - failed) + ' ' + (verb === 'approve' ? 'approved' : 'discarded') + (failed ? ', ' + failed + ' failed (still selected)' : ''));
+  await _obLoad();
+}
+
+// ═══════ POLICIES ═══════
+// The Policies tab (owner, 2026-11-30: "create a global tab for it called
+// policies and have that be where they sit and they should be fully
+// configurable"). One editor for the capability policy every API write goes
+// through (api/policy.rs `enforce`): who (owner, workers, apps, unverified
+// callers, named workers, groups), what (primitives and actions), where
+// (resources and file paths), with exceptions, rate and cost limits. The
+// always-on rules are shown but not editable: amux-core enforces them under
+// any policy, and the use-case check proves it on every run.
+const _POL_PRINCIPALS = [['owner', 'You'], ['worker', 'Workers'], ['app', 'Published apps'], ['anonymous', 'Unverified callers']];
+const _POL_PRIMITIVES = [['board', 'Board'], ['workers', 'Workers'], ['groups', 'Groups'], ['schedules', 'Schedules'], ['files', 'Files'],
+  ['messages', 'Messages'], ['memories', 'Memories'], ['environment', 'Environment'], ['outbound', 'Outbound (email, posts, calls)'],
+  ['connectors', 'Connectors'], ['browser', 'Browser'], ['other', 'Anything else']];
+const _POL_ACTIONS = [['tool_use', 'Create or change'], ['delete', 'Delete'], ['file_write', 'Write files'], ['external_write', 'Send outside'],
+  ['connector_write', 'Change connectors'], ['git_push', 'Push code'], ['deploy', 'Deploy'], ['execute_task', 'Run a task'], ['capability_change', 'Change permissions']];
+const _POL_EFFECTS = [['deny', 'Refuse'], ['ask', 'Ask me first'], ['allow', 'Allow']];
+const _POL_BUILTINS = [
+  ['Only you change the policy', 'No worker, app or unverified caller can edit these rules, and no rule can grant it. You can always edit them, even after a rule that refuses everything.'],
+  ['Text never grants authority', 'Anything a worker read (a web page, an email, a file) cannot add a permission or approve an action.'],
+  ['Read text, then act outside: you approve', 'When a worker acts on text it read, sending, pushing, deploying or deleting waits for your approval. A rule can make that a refusal, never an allow.'],
+  ['Planners plan', 'A planning role can read and delegate but never runs work itself.'],
+  ['Running repository code needs your approval', 'Promoting a reconciliation runs code from the repository, so it always needs a one-time approval of that exact request.'],
+];
+const _pol = { policy: null, saved: '', path: '', cases: null, receipts: null, loading: false };
+function _polLabel(list, v) { const x = list.find(p => p[0] === v); return x ? x[1] : v; }
+function _polDirty() { return !!_pol.policy && JSON.stringify(_pol.policy) !== _pol.saved; }
+
+async function _polLoad() {
+  _pol.loading = true; _polRender();
+  try {
+    const r = await fetch(API + '/api/policy');
+    const d = await r.json();
+    if (!r.ok) throw new Error(d.error || ('HTTP ' + r.status));
+    const p = d.policy || {};
+    _pol.policy = { version: p.version || 'owner-1', default_effect: p.default_effect || 'allow',
+      combining: p.combining || 'first_match', rules: (p.rules || []).map(_polNormRule) };
+    _pol.saved = JSON.stringify(_pol.policy);
+    _pol.path = d.path || '';
+    _pol.error = '';
+  } catch (e) {
+    _pol.error = 'Could not load the policy: ' + e.message;
+  }
+  _pol.loading = false;
+  _polRender();
+  _polRunCases();
+  _polLoadReceipts();
+}
+function _polNormRule(r) {
+  const out = Object.assign({ enabled: true, actions: [], actors: [], principals: [], groups: [], primitives: [],
+    resource_prefixes: [], paths: [], except_actors: [], except_groups: [], except_paths: [], except_resource_prefixes: [] }, r);
+  if (out.enabled === undefined) out.enabled = true;
+  return out;
+}
+// A rule in one sentence: "Refuse workers in gtm: delete on the board".
+function _polSentence(r) {
+  const who = [];
+  if (r.principals.length) who.push(r.principals.map(p => _polLabel(_POL_PRINCIPALS, p).toLowerCase()).join(' or '));
+  if (r.actors.length) who.push(r.actors.join(', '));
+  if (r.groups.length) who.push((r.principals.length || r.actors.length ? '' : 'workers ') + 'in ' + r.groups.join(' or '));
+  const what = r.actions.length ? r.actions.map(a => _polLabel(_POL_ACTIONS, a).toLowerCase()).join(', ') : 'any change';
+  const on = r.primitives.length ? ' on ' + r.primitives.map(p => _polLabel(_POL_PRIMITIVES, p).replace(/ \(.*\)/, '').toLowerCase()).join(', ') : '';
+  const where = r.paths.length ? ' under ' + r.paths.join(', ') : (r.resource_prefixes.length ? ' at ' + r.resource_prefixes.join(', ') : '');
+  const ex = [].concat(r.except_actors, r.except_groups.map(g => 'group ' + g), r.except_paths, r.except_resource_prefixes);
+  const lim = [];
+  if (r.max_per_window) lim.push('at most ' + r.max_per_window + ' per ' + _polWindow(r.window_secs));
+  if (r.max_cost_microusd) lim.push('up to $' + (r.max_cost_microusd / 1e6).toFixed(2) + ' each');
+  return _polLabel(_POL_EFFECTS, r.effect) + ' ' + (who.join(' ') || 'everyone') + ': ' + what + on + where
+    + (ex.length ? ', except ' + ex.join(', ') : '') + (lim.length ? ' (' + lim.join(', ') + ')' : '');
+}
+function _polWindow(s) { return !s ? 'window' : s % 86400 === 0 ? (s / 86400 === 1 ? 'day' : s / 86400 + ' days') : s % 3600 === 0 ? (s / 3600 === 1 ? 'hour' : s / 3600 + ' hours') : s % 60 === 0 ? s / 60 + ' min' : s + ' s'; }
+
+function _polRender() {
+  const root = document.getElementById('policies-body');
+  if (!root) return;
+  const saveBtn = document.getElementById('pol-save');
+  if (saveBtn) { saveBtn.disabled = !_polDirty(); saveBtn.textContent = _polDirty() ? 'Save' : 'Saved'; }
+  if (_pol.loading && !_pol.policy) { root.innerHTML = '<div class="pol-empty">Loading policies…</div>'; return; }
+  if (_pol.error && !_pol.policy) { root.innerHTML = '<div class="pol-empty">' + esc(_pol.error) + ' <button class="btn" onclick="_polLoad()">Retry</button></div>'; return; }
+  const p = _pol.policy;
+  const rules = p.rules.map((r, i) => '<div class="pol-rule' + (r.enabled ? '' : ' off') + '" data-rule="' + esc(r.id) + '">'
+    + '<label class="pol-switch" title="' + (r.enabled ? 'On: click to switch off' : 'Off: click to switch on') + '"><input type="checkbox" ' + (r.enabled ? 'checked' : '') + ' onchange="_polToggle(' + i + ',this.checked)" aria-label="Rule on"></label>'
+    + '<span class="pol-effect pol-' + esc(r.effect) + '">' + esc(_polLabel(_POL_EFFECTS, r.effect)) + '</span>'
+    + '<div class="pol-rule-text"><div class="pol-sentence">' + esc(_polSentence(r)) + '</div>'
+    + '<div class="pol-why">' + esc(r.id) + (r.rationale ? ' · ' + esc(r.rationale) : '') + '</div></div>'
+    + '<div class="pol-rule-btns">'
+    + (p.combining === 'first_match' ? '<button class="btn pol-mini" title="Move up" aria-label="Move up" ' + (i ? '' : 'disabled') + ' onclick="_polMove(' + i + ',-1)">↑</button>'
+      + '<button class="btn pol-mini" title="Move down" aria-label="Move down" ' + (i < p.rules.length - 1 ? '' : 'disabled') + ' onclick="_polMove(' + i + ',1)">↓</button>' : '')
+    + '<button class="btn pol-mini" onclick="_polEdit(' + i + ')">Edit</button>'
+    + '<button class="btn pol-mini danger" onclick="_polDelete(' + i + ')">Delete</button></div></div>').join('');
+  const cases = _pol.cases;
+  let caseHtml = '<div class="pol-empty">Checking…</div>';
+  if (cases && cases.measured === false) caseHtml = '<div class="pol-empty">Not checked: ' + esc(cases.why_unmeasured || 'unknown') + '</div>';
+  else if (cases) {
+    const fails = cases.results.filter(r => !r.pass);
+    caseHtml = '<div class="pol-case-sum ' + (fails.length ? 'bad' : 'good') + '">' + cases.passed + ' of ' + cases.n_considered + ' checks pass'
+      + (cases.policy === 'draft' ? ' for your unsaved changes' : '') + '</div>'
+      + (fails.length ? fails : cases.results).slice(0, fails.length ? 50 : 200).map(r => '<div class="pol-case ' + (r.pass ? 'pass' : 'fail') + '">'
+        + '<span class="pol-case-mark">' + (r.pass ? '✓' : '✗') + '</span><div><div>' + esc(r.story) + '</div>'
+        + '<div class="pol-why">' + esc(r.kind === 'guarantee' ? 'Always, under ' + r.under : 'Example policy') + ' · expects ' + esc(_polLabel(_POL_EFFECTS, r.expect))
+        + (r.pass ? '' : ', got ' + esc(_polLabel(_POL_EFFECTS, r.got)) + (r.rule_id ? ' (' + esc(r.rule_id) + ')' : '')) + '</div></div></div>').join('');
+  }
+  const rec = _pol.receipts;
+  const recHtml = !rec ? '<div class="pol-empty">Loading…</div>' : !rec.length ? '<div class="pol-empty">Nothing refused or held recently.</div>'
+    : rec.map(x => '<div class="pol-rec"><span class="pol-effect pol-' + esc(x.effect === 'rate_limited' ? 'ask' : x.effect) + '">' + esc(x.effect === 'rate_limited' ? 'Rate limited' : _polLabel(_POL_EFFECTS, x.effect)) + '</span>'
+      + '<div><div>' + esc(x.actor) + ' · ' + esc(x.action.replace(/_/g, ' ')) + ' · <code>' + esc(x.resource.slice(0, 80)) + '</code></div>'
+      + '<div class="pol-why">' + esc(x.rule_id || 'default') + ' · ' + esc(x.rationale) + ' · ' + esc(timeAgo(Date.parse(x.created_at) / 1000)) + '</div></div></div>').join('');
+  root.innerHTML =
+    '<section class="pol-sec"><div class="pol-row">'
+    + '<label>When no rule matches <select class="input" id="pol-default" onchange="_polSet(\'default_effect\',this.value)">'
+    + _POL_EFFECTS.map(e => '<option value="' + e[0] + '"' + (p.default_effect === e[0] ? ' selected' : '') + '>' + e[1] + '</option>').join('') + '</select></label>'
+    + '<label>When rules disagree <select class="input" id="pol-combining" onchange="_polSet(\'combining\',this.value)">'
+    + '<option value="deny_overrides"' + (p.combining === 'deny_overrides' ? ' selected' : '') + '>The strictest rule wins</option>'
+    + '<option value="first_match"' + (p.combining === 'first_match' ? ' selected' : '') + '>The first rule in the list wins</option></select></label></div></section>'
+    + '<section class="pol-sec"><h3>Your rules <span class="pol-count">' + p.rules.length + '</span></h3>'
+    + (rules || '<div class="pol-empty">No rules yet. Everything follows the always-on rules and the default above.</div>') + '</section>'
+    + '<section class="pol-sec"><h3>Always on</h3>' + _POL_BUILTINS.map(b => '<div class="pol-builtin"><div class="pol-sentence">' + esc(b[0]) + '</div><div class="pol-why">' + esc(b[1]) + '</div></div>').join('') + '</section>'
+    + '<section class="pol-sec"><h3>Try a request</h3><div class="pol-try">'
+    + '<select class="input" id="pol-try-who">' + _POL_PRINCIPALS.map(x => '<option value="' + x[0] + '"' + (x[0] === 'worker' ? ' selected' : '') + '>' + x[1] + '</option>').join('') + '</select>'
+    + '<input class="input" id="pol-try-actor" placeholder="Worker name">'
+    + '<input class="input" id="pol-try-groups" placeholder="Groups (comma separated)">'
+    + '<select class="input" id="pol-try-prim">' + _POL_PRIMITIVES.map(x => '<option value="' + x[0] + '">' + x[1] + '</option>').join('') + '</select>'
+    + '<select class="input" id="pol-try-action">' + _POL_ACTIONS.map(x => '<option value="' + x[0] + '">' + x[1] + '</option>').join('') + '</select>'
+    + '<input class="input" id="pol-try-path" placeholder="Resource or file path (optional)">'
+    + '<button class="btn primary" onclick="_polTry()">Check</button></div><div id="pol-try-out" class="pol-why"></div></section>'
+    + '<section class="pol-sec"><h3>Use cases <button class="btn pol-mini" onclick="_polRunCases()">Run again</button></h3><div id="pol-cases">' + caseHtml + '</div></section>'
+    + '<section class="pol-sec"><h3>Recently refused or held <button class="btn pol-mini" onclick="_polLoadReceipts()">Refresh</button></h3>' + recHtml + '</section>'
+    + (_pol.path ? '<div class="pol-why pol-path">Saved to ' + esc(_pol.path) + '</div>' : '');
+}
+
+function _polSet(k, v) { _pol.policy[k] = v; _polRender(); _polRunCases(); }
+function _polToggle(i, on) { _pol.policy.rules[i].enabled = on; _polRender(); _polRunCases(); }
+function _polMove(i, d) { const r = _pol.policy.rules; const j = i + d; if (j < 0 || j >= r.length) return; [r[i], r[j]] = [r[j], r[i]]; _polRender(); _polRunCases(); }
+async function _polDelete(i) {
+  const r = _pol.policy.rules[i];
+  if (!(await showConfirm('Delete the rule "' + r.id + '"? It stops applying when you save.', 'Delete', true))) return;
+  _pol.policy.rules.splice(i, 1); _polRender(); _polRunCases();
+}
+function _polChecks(name, list, picked) {
+  return '<div class="pol-checks" data-field="' + name + '">' + list.map(x => '<label><input type="checkbox" value="' + x[0] + '"' + (picked.includes(x[0]) ? ' checked' : '') + '> ' + esc(x[1]) + '</label>').join('') + '</div>';
+}
+function _polField(id, label, value, hint) {
+  return '<label class="pol-field"><span>' + esc(label) + '</span><input class="input" id="' + id + '" value="' + esc(value || '') + '"' + (hint ? ' placeholder="' + esc(hint) + '"' : '') + '></label>';
+}
+async function _polEdit(i) {
+  const isNew = i < 0;
+  const r = isNew ? _polNormRule({ id: '', effect: 'deny', rationale: '' }) : _polNormRule(JSON.parse(JSON.stringify(_pol.policy.rules[i])));
+  const list = v => (v || []).join(', ');
+  const html = '<div class="pol-form">'
+    + _polField('pol-f-id', 'Name', r.id, 'e.g. gtm-no-card-delete')
+    + '<label class="pol-field"><span>Decision</span><select class="input" id="pol-f-effect">' + _POL_EFFECTS.map(e => '<option value="' + e[0] + '"' + (r.effect === e[0] ? ' selected' : '') + '>' + e[1] + '</option>').join('') + '</select></label>'
+    + _polField('pol-f-why', 'Why (shown when it applies)', r.rationale, 'e.g. gtm keeps its history')
+    + '<div class="pol-fh">Who</div>' + _polChecks('principals', _POL_PRINCIPALS, r.principals)
+    + _polField('pol-f-actors', 'Only these workers', list(r.actors), 'names, comma separated; empty = any')
+    + _polField('pol-f-groups', 'Only workers in these groups', list(r.groups), 'empty = any group')
+    + '<div class="pol-fh">What</div>' + _polChecks('primitives', _POL_PRIMITIVES, r.primitives)
+    + _polChecks('actions', _POL_ACTIONS, r.actions)
+    + '<div class="pol-fh">Where</div>'
+    + _polField('pol-f-paths', 'File paths starting with', list(r.paths), 'e.g. ~/Dev/amux/.git')
+    + _polField('pol-f-res', 'API paths starting with', list(r.resource_prefixes), 'e.g. /api/board')
+    + '<div class="pol-fh">Except</div>'
+    + _polField('pol-f-xactors', 'Not these workers', list(r.except_actors))
+    + _polField('pol-f-xgroups', 'Not these groups', list(r.except_groups))
+    + _polField('pol-f-xpaths', 'Not file paths starting with', list(r.except_paths), 'e.g. ~/Dev/')
+    + _polField('pol-f-xres', 'Not API paths starting with', list(r.except_resource_prefixes))
+    + '<div class="pol-fh">Limits</div>'
+    + _polField('pol-f-max', 'At most this many', r.max_per_window || '', 'e.g. 30')
+    + '<label class="pol-field"><span>Per</span><select class="input" id="pol-f-win">' + [[60, 'minute'], [3600, 'hour'], [86400, 'day']].map(w => '<option value="' + w[0] + '"' + ((r.window_secs || 3600) === w[0] ? ' selected' : '') + '>' + w[1] + '</option>').join('') + '</select></label>'
+    + _polField('pol-f-cost', 'Most an action may cost (USD)', r.max_cost_microusd ? (r.max_cost_microusd / 1e6) : '', 'e.g. 1.00')
+    + '<label class="pol-field pol-inline"><input type="checkbox" id="pol-f-on"' + (r.enabled ? ' checked' : '') + '> On</label>'
+    + '</div>';
+  if (!(await showFormModal(isNew ? 'New rule' : 'Edit rule', html, isNew ? 'Add rule' : 'Done'))) return;
+  const val = id => (document.getElementById(id)?.value || '').trim();
+  const split = id => val(id).split(',').map(x => x.trim()).filter(Boolean);
+  const picked = f => Array.from(document.querySelectorAll('.pol-checks[data-field="' + f + '"] input:checked')).map(x => x.value);
+  const next = _polNormRule({
+    id: val('pol-f-id') || ('rule-' + (_pol.policy.rules.length + 1)), effect: val('pol-f-effect'), rationale: val('pol-f-why') || 'set by the owner',
+    enabled: !!document.getElementById('pol-f-on')?.checked, principals: picked('principals'), primitives: picked('primitives'), actions: picked('actions'),
+    actors: split('pol-f-actors'), groups: split('pol-f-groups'), paths: split('pol-f-paths'), resource_prefixes: split('pol-f-res'),
+    except_actors: split('pol-f-xactors'), except_groups: split('pol-f-xgroups'), except_paths: split('pol-f-xpaths'), except_resource_prefixes: split('pol-f-xres'),
+  });
+  const max = parseInt(val('pol-f-max'), 10), cost = parseFloat(val('pol-f-cost'));
+  if (max > 0) { next.max_per_window = max; next.window_secs = parseInt(val('pol-f-win'), 10) || 3600; } else { delete next.max_per_window; delete next.window_secs; }
+  if (cost > 0) next.max_cost_microusd = Math.round(cost * 1e6); else delete next.max_cost_microusd;
+  const clash = _pol.policy.rules.findIndex((x, j) => x.id === next.id && j !== i);
+  if (clash >= 0) { showToast('Another rule is already named ' + next.id); return; }
+  if (isNew) _pol.policy.rules.push(next); else _pol.policy.rules[i] = next;
+  _polRender(); _polRunCases();
+}
+// The server expands ~ in a rule's paths when it saves or checks them.
+function _polForServer() { return JSON.parse(JSON.stringify(_pol.policy)); }
+async function _polSave() {
+  if (!_polDirty()) return;
+  const p = _polForServer();
+  p.version = 'owner-' + new Date().toISOString().slice(0, 19).replace(/[-:T]/g, '');
+  try {
+    const r = await fetch(API + '/api/policy', { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(p) });
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(d.error || ('HTTP ' + r.status));
+    _pol.policy.version = p.version;
+    _pol.saved = JSON.stringify(_pol.policy);
+    showToast('Policies saved. They apply to the next request.');
+    _polRender(); _polRunCases();
+  } catch (e) {
+    showToast('Could not save: ' + e.message);
+  }
+}
+let _polCasesGen = 0;
+async function _polRunCases() {
+  if (!_pol.policy) return;
+  const gen = ++_polCasesGen;
+  try {
+    const r = _polDirty()
+      ? await fetch(API + '/api/policy/use-cases', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(_polForServer()) })
+      : await fetch(API + '/api/policy/use-cases');
+    const d = await r.json();
+    if (gen !== _polCasesGen) return;
+    _pol.cases = d;
+  } catch (e) {
+    if (gen !== _polCasesGen) return;
+    _pol.cases = { measured: false, why_unmeasured: e.message };
+  }
+  const el = document.getElementById('pol-cases');
+  if (el) _polRender();
+}
+async function _polLoadReceipts() {
+  try {
+    const d = await (await fetch(API + '/api/policy/receipts?limit=300')).json();
+    _pol.receipts = (d.items || []).filter(x => x.effect !== 'allow').slice(0, 40);
+  } catch (e) { _pol.receipts = []; }
+  _polRender();
+}
+async function _polTry() {
+  const v = id => (document.getElementById(id)?.value || '').trim();
+  const who = v('pol-try-who'), prim = v('pol-try-prim'), action = v('pol-try-action'), where = v('pol-try-path');
+  const ctx = { actor: who === 'owner' || who === 'anonymous' ? 'api-anonymous' : (v('pol-try-actor') || (who === 'app' ? 'app:site' : 'worker')),
+    action, resource: where.startsWith('/api/') ? where : '/api/' + prim, trust: 'trusted',
+    reversible: !['delete', 'external_write', 'connector_write', 'git_push', 'deploy'].includes(action), cost_microusd: 0,
+    capability_expansion: action === 'capability_change', principal: who,
+    groups: v('pol-try-groups').split(',').map(x => x.trim()).filter(Boolean), primitive: prim,
+    path: where && !where.startsWith('/api/') ? where : null };
+  const out = document.getElementById('pol-try-out');
+  try {
+    const r = await fetch(API + '/api/policy/evaluate', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(ctx) });
+    const d = await r.json();
+    if (!r.ok) throw new Error(d.error || ('HTTP ' + r.status));
+    const dec = d.decision;
+    out.innerHTML = '<span class="pol-effect pol-' + esc(dec.effect === 'rate_limited' ? 'ask' : dec.effect) + '">' + esc(_polLabel(_POL_EFFECTS, dec.effect)) + '</span> '
+      + esc(dec.rule_id || 'no rule matched: the default') + ' · ' + esc(dec.rationale)
+      + (_polDirty() ? ' <b>(the saved policy; save to check your changes)</b>' : '');
+  } catch (e) { out.textContent = 'Could not check: ' + e.message; }
+}

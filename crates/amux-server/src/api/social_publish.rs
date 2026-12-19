@@ -39,7 +39,7 @@ pub const MAX_ATTEMPTS: i64 = 3;
 
 /// Every platform with a publisher, in the order `GET /api/social` lists them.
 /// The metrics windows are read for exactly these.
-pub const PUBLISHERS: &[&str] = &["youtube", "devto", "linkedin"];
+pub const PUBLISHERS: &[&str] = &["youtube", "devto", "linkedin", "x", "instagram"];
 
 /// What to post: the request, with the account already resolved.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -49,6 +49,9 @@ pub struct Draft {
     pub account: String,
     #[serde(default)]
     pub file: String,
+    /// More media for one post (an Instagram carousel, several X images).
+    #[serde(default)]
+    pub files: Vec<String>,
     #[serde(default)]
     pub caption: String,
     #[serde(default)]
@@ -142,10 +145,11 @@ pub fn publisher(platform: &str) -> Option<&'static dyn Publisher> {
     match platform {
         "youtube" => Some(&social::YouTube),
         "devto" => Some(&super::social_devto::DevTo),
-        "linkedin" => Some(&super::social_browser::LinkedIn),
-        // Not in PUBLISHERS yet: it reads no metrics, and the windows job would
-        // retry a read that cannot succeed on every pass.
-        "x" => Some(&super::social_browser::X),
+        // The native API when the connector credential is set, the amux
+        // browser otherwise (social_native::backend_for).
+        "linkedin" => Some(&super::social_native::LinkedInPublisher),
+        "x" => Some(&super::social_native::XPublisher),
+        "instagram" => Some(&super::social_native::Instagram),
         _ => None,
     }
 }
@@ -185,11 +189,35 @@ fn group_id() -> String {
 
 /// Queue drafts to publish at `when`. Every draft is checked first, so a bad
 /// one refuses the whole request and nothing is half-queued.
-pub async fn enqueue(state: &AppState, ctx: &SocialCtx, headers: &HeaderMap, drafts: Vec<Draft>, when: i64) -> Response {
+/// A worker's post that would be public: it waits for the owner. With
+/// AMUX_SOCIAL_PUBLIC off nothing goes public (a private upload or a draft),
+/// and the owner's own posts carry no worker header.
+pub fn needs_owner(ctx: &SocialCtx, headers: &HeaderMap, drafts: &[Draft]) -> bool {
+    !social::caller(headers).trim().is_empty()
+        && social::env_val(ctx, "AMUX_SOCIAL_PUBLIC").as_deref() == Some("1")
+        && drafts.iter().any(|d| d.privacy.as_deref() != Some("private"))
+}
+
+/// When queued rows publish: one time for every draft, or each draft in its
+/// account's next free posting slot (api/social_slots.rs), read in the given
+/// zone or else the schedule's own.
+#[derive(Clone, Debug)]
+pub enum When {
+    At(i64),
+    NextSlot(Option<String>),
+}
+
+pub async fn enqueue(state: &AppState, ctx: &SocialCtx, headers: &HeaderMap, drafts: Vec<Draft>, when: When, reason: &str) -> Response {
     let at = social::now();
-    if when < at - 60 {
-        return social::err(StatusCode::BAD_REQUEST, format!("scheduled_at {when} is in the past (now {at})"));
+    if let When::At(w) = when {
+        if w < at - 60 {
+            return social::err(StatusCode::BAD_REQUEST, format!("scheduled_at {w} is in the past (now {at})"));
+        }
     }
+    let slot_tz = match &when {
+        When::NextSlot(tz) => Some(tz.clone()),
+        When::At(_) => None,
+    };
     for d in &drafts {
         let Some(p) = publisher(&d.platform) else {
             return social::not_built(&d.platform);
@@ -199,22 +227,56 @@ pub async fn enqueue(state: &AppState, ctx: &SocialCtx, headers: &HeaderMap, dra
             return f.response();
         }
     }
+    // Refuse before anything is written when an account cannot take a slotted
+    // post. The pick itself is redone inside the write, where it is atomic.
+    if let Some(tz) = &slot_tz {
+        let conn = match state.store.read() {
+            Ok(c) => c,
+            Err(e) => return social::err(StatusCode::SERVICE_UNAVAILABLE, e.to_string()),
+        };
+        for d in &drafts {
+            if let Err(r) = super::social_slots::pick(&conn, &d.platform, &d.account, tz.as_deref(), at) {
+                let msg = r.message(&d.platform, &d.account);
+                tracing::warn!(platform = %d.platform, account = %d.account, measured = true, n_considered = 1, verdict = "social_slot_refused", "{msg}");
+                let code = if matches!(r, super::social_slots::Refusal::BadZone(_)) { StatusCode::BAD_REQUEST } else { StatusCode::CONFLICT };
+                return (code, Json(json!({"ok": false, "error": msg, "platform": d.platform, "account": d.account,
+                    "refusal": r.kind()}))).into_response();
+            }
+        }
+    }
     let group = group_id();
     let session = social::caller(headers);
+    let held = needs_owner(ctx, headers, &drafts);
     let rows: Vec<(String, String, String)> = drafts
         .iter()
         .map(|d| (d.platform.clone(), d.account.clone(), serde_json::to_string(d).unwrap_or_default()))
         .collect();
     let (g, s) = (group.clone(), session.clone());
+    let ids = std::sync::Arc::new(std::sync::Mutex::new(Vec::<(i64, i64)>::new()));
+    let idw = ids.clone();
+    let fixed = match when {
+        When::At(w) => Some(w),
+        When::NextSlot(_) => None,
+    };
+    let tzw = slot_tz.clone().flatten();
     let written = state
         .store
         .write_async(move |conn| {
             for (platform, account, draft) in &rows {
+                // A slot is picked here, after the rows this request already
+                // wrote, so two drafts for one account take different slots.
+                let when = match fixed {
+                    Some(w) => w,
+                    None => super::social_slots::pick(conn, platform, account, tzw.as_deref(), at)
+                        .map(|(t, _, _)| t)
+                        .map_err(|r| rusqlite::Error::ToSqlConversionFailure(r.message(platform, account).into()))?,
+                };
                 conn.execute(
-                    "INSERT INTO social_queue (group_id, platform, account, draft, scheduled_at, next_attempt_at, session, created_at, updated_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?5, ?6, ?7, ?7)",
-                    rusqlite::params![g, platform, account, draft, when, s, at],
+                    "INSERT INTO social_queue (group_id, platform, account, draft, scheduled_at, next_attempt_at, session, created_at, updated_at, status)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?5, ?6, ?7, ?7, ?8)",
+                    rusqlite::params![g, platform, account, draft, when, s, at, if held { "held" } else { "queued" }],
                 )?;
+                idw.lock().unwrap_or_else(|e| e.into_inner()).push((conn.last_insert_rowid(), when));
             }
             Ok(crate::db::WriteOutcome { applied: true, events: vec![] })
         })
@@ -222,15 +284,100 @@ pub async fn enqueue(state: &AppState, ctx: &SocialCtx, headers: &HeaderMap, dra
     if let Err(e) = written {
         return social::err(StatusCode::INTERNAL_SERVER_ERROR, format!("queue write failed: {e}"));
     }
+    let placed = ids.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let when = placed.iter().map(|(_, t)| *t).min().unwrap_or(at);
+    let slots: Vec<Value> = if let Some(tz) = &slot_tz {
+        placed
+            .iter()
+            .zip(drafts.iter())
+            .map(|((id, t), d)| {
+                let zone_name = tz.clone().or_else(|| state.store.read().ok().and_then(|c| super::social_slots::load(&c, &d.platform, &d.account)).map(|(_, z)| z)).unwrap_or_default();
+                let local = super::social_slots::zone(&zone_name).map(|z| super::social_slots::local_text(*t, &z)).unwrap_or_default();
+                tracing::info!(id, platform = %d.platform, account = %d.account, scheduled_at = t, local = %local, measured = true, n_considered = 1,
+                    verdict = "social_slot_assigned", "social post put in the account's next free slot");
+                json!({"id": id, "platform": d.platform, "account": d.account, "scheduled_at": t, "local": local})
+            })
+            .collect()
+    } else {
+        vec![]
+    };
+    if held {
+        for ((id, _), d) in placed.iter().zip(drafts.iter()) {
+            let c = crate::api::outbound::context(&d.platform, "post", &d.account, "", "", d.title.as_deref().unwrap_or(""), &d.caption, &session,
+                &json!({"reason": reason, "notes": if d.file.is_empty() { String::new() } else { format!("attached file: {}", d.file) }}));
+            crate::api::approval_cards::file(crate::api::approval_cards::Ask {
+                kind: "social",
+                item_id: id.to_string(),
+                requester: session.clone(),
+                title: format!("{session}: {} post as {}: {}", d.platform, d.account, d.caption.chars().take(70).collect::<String>().replace('\n', " ")),
+                question: format!("Publish {session}'s {} post as {}?", d.platform, d.account),
+                unblocks: "The post is published at its scheduled time exactly as written. Rejecting cancels it; nothing is posted.".into(),
+                desc: crate::api::outbound::context_desc(&c),
+                ask_type: "customer_outbound",
+                expires_at: None,
+                meta: json!({"outbound": c, "group": group}),
+            })
+            .await;
+        }
+        tracing::info!(group = %group, n = drafts.len(), session = %session, measured = true, n_considered = drafts.len(),
+            verdict = "social_held", "social: a worker's public post waits for the owner's approval");
+    }
     let queued = match state.store.read() {
         Ok(conn) => queue_rows(&conn, &QueueQuery { group: Some(group.clone()), ..Default::default() }),
         Err(e) => return social::err(StatusCode::SERVICE_UNAVAILABLE, e.to_string()),
     };
     tracing::info!(group = %group, n = drafts.len(), scheduled_at = when, session = %session, verdict = "social_queued", "social post queued");
     (StatusCode::ACCEPTED, Json(json!({
-        "ok": true, "group_id": group, "scheduled_at": when, "queued": queued,
-        "published_by": "the social-publish job, within a minute of scheduled_at",
+        "ok": true, "group_id": group, "scheduled_at": when, "queued": queued, "held_for_owner": held,
+        "slots": if slot_tz.is_some() { json!(slots) } else { Value::Null },
+        "published_by": if held { "the social-publish job, once the owner approves it and scheduled_at has come" }
+            else { "the social-publish job, within a minute of scheduled_at" },
     }))).into_response()
+}
+
+/// The owner's decision on a held post: approve queues it for its time,
+/// reject cancels it. A worker never decides.
+pub async fn decide(state: &AppState, headers: &HeaderMap, id: i64, approve: bool, note: Option<String>) -> Response {
+    if let Some(w) = crate::api::capabilities::acting_worker(&crate::config::amux_home(), headers) {
+        return social::err(StatusCode::FORBIDDEN, format!("{w} is a worker; only a person decides a held post"));
+    }
+    if let Some(r) = crate::api::approval_cards::duties("social", &id.to_string(), headers) {
+        return r;
+    }
+    let by = match crate::api::human_proof::check(headers, "social_decide") {
+        crate::api::human_proof::Verdict::Refused => return crate::api::human_proof::refusal("social_decide"),
+        crate::api::human_proof::Verdict::Proven(p) => p.actor(),
+        crate::api::human_proof::Verdict::Unproven => "owner (unproven)".to_string(),
+    };
+    let resp = if approve {
+        transition(state, id,
+            "UPDATE social_queue SET status = 'queued', next_attempt_at = MAX(scheduled_at, ?2), updated_at = ?2 WHERE id = ?1 AND status = 'held'",
+            vec![id.into(), social::now().into()], "approve").await
+    } else {
+        transition(state, id, "UPDATE social_queue SET status = 'cancelled', updated_at = ?2 WHERE id = ?1 AND status = 'held'",
+            vec![id.into(), social::now().into()], "reject").await
+    };
+    if resp.status().is_success() {
+        let decision = if approve { "approved" } else { "rejected" };
+        crate::api::approval_cards::resolved("social", &id.to_string(), decision, &by, note).await;
+        tracing::info!(id, decision, by = %by, measured = true, n_considered = 1, verdict = "social_decided",
+            "social: the owner decided a held post");
+    }
+    resp
+}
+
+#[derive(Deserialize, Default)]
+pub struct DecideBody {
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+pub async fn approve_route(State(state): State<AppState>, headers: HeaderMap, Path(id): Path<i64>, b: Option<Json<DecideBody>>) -> Response {
+    decide(&state, &headers, id, true, b.and_then(|Json(b)| b.reason)).await
+}
+
+pub async fn reject_route(State(state): State<AppState>, headers: HeaderMap, Path(id): Path<i64>, b: Option<Json<DecideBody>>) -> Response {
+    decide(&state, &headers, id, false, b.and_then(|Json(b)| b.reason)).await
 }
 
 #[derive(Deserialize, Default)]
@@ -241,6 +388,10 @@ pub struct QueueQuery {
     pub group: Option<String>,
     #[serde(default)]
     pub limit: Option<i64>,
+    /// Only rows scheduled at or after this epoch second (the dashboard's
+    /// recent-and-upcoming window).
+    #[serde(default)]
+    pub since: Option<i64>,
 }
 
 const QUEUE_COLS: &str = "id, group_id, platform, account, draft, scheduled_at, status, attempts, next_attempt_at, error, post_row, post_id, url, session, created_at, updated_at, notes";
@@ -260,13 +411,13 @@ fn queue_json(r: &rusqlite::Row) -> rusqlite::Result<Value> {
 
 fn queue_rows(conn: &rusqlite::Connection, q: &QueueQuery) -> Vec<Value> {
     let sql = format!(
-        "SELECT {QUEUE_COLS} FROM social_queue WHERE (?1 IS NULL OR status = ?1) AND (?2 IS NULL OR group_id = ?2)
+        "SELECT {QUEUE_COLS} FROM social_queue WHERE (?1 IS NULL OR status = ?1) AND (?2 IS NULL OR group_id = ?2) AND (?4 IS NULL OR scheduled_at >= ?4)
          ORDER BY scheduled_at, id LIMIT ?3"
     );
     let limit = q.limit.unwrap_or(200).clamp(1, 2000);
     let status = q.status.clone().filter(|s| s != "all");
     conn.prepare(&sql)
-        .and_then(|mut st| Ok(st.query_map(rusqlite::params![status, q.group, limit], queue_json)?.flatten().collect()))
+        .and_then(|mut st| Ok(st.query_map(rusqlite::params![status, q.group, limit, q.since], queue_json)?.flatten().collect()))
         .unwrap_or_default()
 }
 
@@ -309,14 +460,19 @@ async fn transition(state: &AppState, id: i64, sql: &'static str, params: Vec<ru
 }
 
 pub async fn cancel(State(state): State<AppState>, Path(id): Path<i64>) -> Response {
-    transition(
+    let resp = transition(
         &state,
         id,
-        "UPDATE social_queue SET status = 'cancelled', updated_at = ?2 WHERE id = ?1 AND status IN ('queued', 'failed', 'uncertain')",
+        "UPDATE social_queue SET status = 'cancelled', updated_at = ?2 WHERE id = ?1 AND status IN ('queued', 'held', 'failed', 'uncertain')",
         vec![id.into(), social::now().into()],
         "cancel",
     )
-    .await
+    .await;
+    // A held post cancelled before the owner decided: its card closes with it.
+    if resp.status().is_success() {
+        crate::api::approval_cards::resolved("social", &id.to_string(), "rejected", "cancelled", Some("the post was cancelled".into())).await;
+    }
+    resp
 }
 
 #[derive(Deserialize)]
@@ -551,3 +707,36 @@ async fn record_posted(state: &AppState, c: &Claimed, p: Published) {
         Ok(crate::db::WriteOutcome { applied: true, events: vec![] })
     }).await;
 }
+
+#[cfg(test)]
+mod hold_tests {
+    use super::*;
+
+    fn ctx(pairs: &'static [(&'static str, &'static str)]) -> SocialCtx {
+        SocialCtx {
+            env: std::sync::Arc::new(move |k: &str| pairs.iter().find(|(n, _)| *n == k).map(|(_, v)| v.to_string())),
+            oauth_home: None,
+            ..SocialCtx::live()
+        }
+    }
+
+    fn draft(privacy: Option<&str>) -> Draft {
+        Draft { platform: "x".into(), account: "ethan".into(), caption: "hello".into(), privacy: privacy.map(String::from), ..Default::default() }
+    }
+
+    /// Owner, 2026-11-25: every direct outbound goes through the approval
+    /// flow. A worker's post that would be public waits; the owner's own
+    /// post, a private one, and anything while posting is private do not.
+    #[test]
+    fn only_a_workers_public_post_waits_for_the_owner() {
+        let public = ctx(&[("AMUX_SOCIAL_PUBLIC", "1")]);
+        let mut worker = HeaderMap::new();
+        worker.insert("x-amux-session", HeaderValue::from_static("gtm"));
+        assert!(needs_owner(&public, &worker, &[draft(None)]));
+        assert!(needs_owner(&public, &worker, &[draft(Some("private")), draft(Some("public"))]), "one public draft is enough");
+        assert!(!needs_owner(&public, &worker, &[draft(Some("private"))]));
+        assert!(!needs_owner(&public, &HeaderMap::new(), &[draft(None)]), "the owner's own post is not held");
+        assert!(!needs_owner(&ctx(&[]), &worker, &[draft(None)]), "with posting private nothing goes public");
+    }
+}
+

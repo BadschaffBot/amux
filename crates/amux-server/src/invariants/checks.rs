@@ -946,6 +946,16 @@ pub fn deploy_lag_threshold_s() -> i64 {
         .unwrap_or(1_800)
 }
 
+/// How long a red main may hold deploys before the hold itself fails the
+/// check (AF-1582). Shorter holds pass as CI in progress.
+pub fn deploy_red_hold_threshold_s() -> i64 {
+    std::env::var("AMUX_DEPLOY_RED_HOLD_S")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .filter(|n| *n > 0)
+        .unwrap_or(3_600)
+}
+
 /// DOES THE SERVED COMMIT ADVANCE WHEN origin/main MOVES? (AMUX-4957)
 ///
 /// The check that would have caught AMUX-4947 on day one and did not exist.
@@ -994,6 +1004,7 @@ pub fn served_commit_is_current(
         "gate_verdict": lag.gate_verdict,
         "gate_target": lag.gate_target,
         "target_wait_s": lag.target_wait_s,
+        "red_hold_threshold_s": deploy_red_hold_threshold_s(),
     });
     // The builder's own clock (AF-1055): with a green target named, judge it by
     // how long THAT has waited, not by how long main has been ahead.
@@ -1001,14 +1012,24 @@ pub fn served_commit_is_current(
         Some(w) => w > threshold_s,
         None => !lag.target_is_served,
     };
-    if lag.oldest_unserved_age_s <= threshold_s || lag.restart_pending.is_some() || !builder_late {
+    // A red main that has held deploys this long fails on its own (AF-1582):
+    // 2026-12-03 main's rust stayed red 7.7 h and the server sat on one commit
+    // for 9 h, while this passed because the served commit was the newest
+    // green one and the CI watcher that was meant to report it was paused.
+    let red_hold_s = deploy_red_hold_threshold_s();
+    let red_held_long = lag.gate_hold.is_some() && lag.oldest_unserved_age_s > red_hold_s;
+    if !red_held_long
+        && (lag.oldest_unserved_age_s <= threshold_s || lag.restart_pending.is_some() || !builder_late)
+    {
         // Behind, but not yet longer than a build plausibly takes.
         return vec![InvariantResult::pass(ID).evidence(evidence)];
     }
     let why = match (&lag.gate_hold, lag.target_wait_s) {
         (Some(hold), _) => format!(
-            "The builder is not the fault: {hold}. Fix main's CI (scripts/main-ci-watch.sh \
-             keeps a card on the amux lane for it); the server follows once a commit is green."
+            "The builder is not the fault: {hold}, past the {red_hold_s}s a red main may hold \
+             deploys (AMUX_DEPLOY_RED_HOLD_S). Fix main's CI: the newest failed run on main names \
+             the test; scripts/main-ci-watch.sh carries it to a card only while its schedule is \
+             enabled. The server follows once a commit is green."
         ),
         (None, Some(w)) => format!(
             "The builder has had a green commit to ship for {w}s and has not; check \
@@ -1174,7 +1195,7 @@ pub fn reviewer_is_independent(cards: &[(String, String, String)]) -> Vec<Invari
 ///
 /// ```text
 /// SECONDS       _amux_request_log.ts, session_events.ts, token_ledger.ts
-/// MILLISECONDS  cmd_history.ts, interaction_log.ts
+/// MILLISECONDS  cmd_history.ts, _amux_ledger.ts (and interaction_log.ts, dropped 2026-11-26)
 /// ```
 ///
 /// This has now cost four separate sessions. Two on one evening wrote
@@ -1212,8 +1233,40 @@ pub const TIMESTAMP_COLUMNS: &[(&str, &str, bool)] = &[
     // off the migrations. 44 numeric timestamp columns; 5 are milliseconds and
     // they are the whole trap.
     ("_amux_invariant_incident", "resolved_at", false),
+    // 0169: the CRM (api/crm.rs, api/crm_accounts.rs) writes epoch seconds.
+    ("crm_contacts", "icp_scored_at", false),
+    // 0190: the owner approved a person's own copy (api/crm_outbound.rs approve_copy), epoch seconds.
+    ("crm_enrollments", "copy_approved_at", false),
+    ("crm_contacts", "unsubscribed_at", false),
+    ("crm_contacts", "bounced_at", false),
+    ("crm_accounts", "icp_scored_at", false),
+    ("crm_lookalikes", "found_at", false),
+    ("crm_deal_stages", "at", false),
+    ("crm_touches", "accepted_at", false),
+    // 0186: the CRM sender (runtime_jobs/crm_sender.rs) writes epoch seconds.
+    ("crm_mailboxes", "dns_checked_at", false),
+    ("crm_warmup", "sent_at", false),
+    ("crm_warmup", "checked_at", false),
+    ("crm_warmup", "replied_at", false),
+    // 0170: api/crm_agent.rs writes epoch seconds.
+    ("crm_channels", "last_checked_at", false),
+    ("crm_channels", "last_changed_at", false),
+    ("crm_touches", "approved_at", false),
+    ("crm_touches", "done_at", false),
+    ("crm_touches", "due_announced_at", false),
+    // 0175: api/outbound.rs writes now_f64() as i64, epoch seconds.
+    ("outbound_requests", "created_at", false),
+    ("outbound_requests", "decided_at", false),
+    ("outbound_requests", "window_until", false),
+    ("outbound_requests", "done_at", false),
+    // 0194: the scheduled send time and the next retry, epoch seconds.
+    ("outbound_requests", "send_at", false),
+    ("outbound_requests", "next_try_at", false),
     // api/history.rs (pin_message) writes epoch milliseconds.
     ("message_pins", "pinned_at", true),
+    // api/palette_history.rs writes Date-style epoch milliseconds (now_ms).
+    ("nav_visits", "last_at", true),
+    ("nav_picks", "last_at", true),
     // 0158: api/calls.rs writes now_f64() epoch seconds.
     ("calls", "requested_at", false),
     ("calls", "approved_at", false),
@@ -1285,6 +1338,8 @@ pub const TIMESTAMP_COLUMNS: &[(&str, &str, bool)] = &[
     ("social_queue", "claimed_at", false),
     ("social_queue", "created_at", false),
     ("social_queue", "updated_at", false),
+    // Posting slots (0192): social_slots.rs writes social::now(), epoch seconds.
+    ("social_slots", "updated_at", false),
     // Map store (0128): map_store::now() is epoch seconds as f64.
     ("map_meta", "updated_at", false),
     ("map_pins", "created_at", false),
@@ -1403,7 +1458,9 @@ pub const TIMESTAMP_COLUMNS: &[(&str, &str, bool)] = &[
     ("guard_verdicts", "ts", false),
     // 28cdee7b added the table; `record` stamps chrono::Utc::now().timestamp(), which is seconds.
     ("host_metrics", "ts", false),
-    ("interaction_log", "ts", true),
+    // 0189: the clipboard history (runtime_jobs/clipboard.rs) writes epoch seconds.
+    ("clipboard_history", "first_copied_at", false),
+    ("clipboard_history", "last_copied_at", false),
     ("issue_files", "added_at", false),
     ("issue_tags", "added_at", false),
     // SECONDS, like every other `issues` timestamp. Set from `row.updated`,
@@ -1478,6 +1535,20 @@ pub const TIMESTAMP_COLUMNS: &[(&str, &str, bool)] = &[
     // against a `now` of 1789414183.
     ("task_attempts", "ended_at", false),
     ("task_attempts", "started_at", false),
+    // Declared when 0176 moved these tables into migrations. SECONDS, MEASURED
+    // on the live database 2026-11-26: task_episodes MAX(started_at) 1795727552,
+    // card_budgets MAX(started_at) 1791495908.0, file_visits MAX(last_at)
+    // 1795726148.6. _amux_brex_spend has no live rows yet; api/brex.rs writes
+    // both columns with timestamp_millis(), so they are MILLISECONDS.
+    ("task_episodes", "started_at", false),
+    ("task_episodes", "start_captured_at", false),
+    ("task_episodes", "ended_at", false),
+    ("task_episodes", "end_captured_at", false),
+    ("card_budgets", "started_at", false),
+    ("card_budgets", "exhausted_at", false),
+    ("file_visits", "last_at", false),
+    ("_amux_brex_spend", "posted_at", true),
+    ("_amux_brex_spend", "created_at", true),
     ("token_ledger", "ts", false),
     ("skill_usage", "ts", false), // transcript timestamps, stored as unix seconds (AMUX-5340)
     ("trace_archive", "archived_at", false), // measured 2026-09-27: 1790517771..1790535244 over 5405 rows
@@ -3114,6 +3185,63 @@ pub const BOUNDARY_GUARD: InstalledScript = InstalledScript {
     committed_path: "scripts/hooks/boundary-guard.py",
     noun: "boundary guard",
 };
+
+/// The read-only gate boundaries.toml's tenant-workload-gate names by its
+/// installed path (`gate_command`). mixpeek-dev booted on 2026-11-24 with the
+/// guard and registry updated and no gate (cloud/desktop/update.sh never copied
+/// it), and this Mac had none either, so a worker told to run it found nothing.
+/// Absence is a FAIL here, unlike the other installed scripts, because the
+/// guard's own refusal points at this file.
+pub const TENANT_GATE: InstalledScript = InstalledScript {
+    id: "hooks.tenant_gate_installed",
+    runtime_path: "~/.amux/hooks/tenant-gate.sh",
+    committed_path: "scripts/tenant-gate.sh",
+    noun: "tenant gate",
+};
+
+/// [`installed_script_matches_committed`] for the tenant gate, with a missing
+/// or non-executable file failing loudly instead of reading Unknown.
+/// `executable` is None when the mode could not be read.
+pub fn tenant_gate_installed(
+    baked_src: &str,
+    head_src: Option<&str>,
+    worktree_src: Option<&str>,
+    runtime: Result<String, std::io::Error>,
+    executable: Option<bool>,
+) -> Vec<InvariantResult> {
+    let spec = &TENANT_GATE;
+    let remedy = format!(
+        "install it from a checkout at origin/main: install -m 755 {} {} (./install.sh and \
+         cloud/desktop/update.sh both do this)",
+        spec.committed_path, spec.runtime_path
+    );
+    match runtime {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            vec![InvariantResult::fail(
+                spec.id,
+                format!("{} installed at {}", spec.noun, spec.runtime_path),
+                format!(
+                    "no {} at {}: the tenant-workload-gate refusal tells workers to run it there and \
+                     they find nothing. {remedy}",
+                    spec.noun, spec.runtime_path
+                ),
+            )
+            .evidence(json!({"runtime_path": spec.runtime_path, "committed_path": spec.committed_path, "missing": true}))]
+        }
+        Err(e) => installed_script_matches_committed(spec, baked_src, head_src, worktree_src, Err(e.to_string())),
+        Ok(text) => {
+            if executable == Some(false) {
+                return vec![InvariantResult::fail(
+                    spec.id,
+                    format!("{} at {} is executable", spec.noun, spec.runtime_path),
+                    format!("{} at {} is not executable, so running it by path fails. {remedy}", spec.noun, spec.runtime_path),
+                )
+                .evidence(json!({"runtime_path": spec.runtime_path, "executable": false}))];
+            }
+            installed_script_matches_committed(spec, baked_src, head_src, worktree_src, Ok(text))
+        }
+    }
+}
 
 /// The push gate every land goes through (AF-1129). A landed change to it
 /// reached no real push until a manual install, so the script-tests leg ran only
@@ -8705,6 +8833,31 @@ mod negative_controls {
         );
     }
 
+    /// mixpeek-dev 2026-11-24: a missing tenant gate is a Fail naming the remedy,
+    /// never the Unknown a missing guard reads as; a non-executable one fails;
+    /// the committed bytes pass and older bytes drift.
+    #[test]
+    fn a_missing_tenant_gate_fails_loudly() {
+        let src = "#!/usr/bin/env bash\necho gate\n";
+        let missing = tenant_gate_installed(
+            src,
+            Some(src),
+            Some(src),
+            Err(std::io::Error::from(std::io::ErrorKind::NotFound)),
+            None,
+        );
+        assert_eq!(missing[0].invariant_id, "hooks.tenant_gate_installed");
+        assert_eq!(missing[0].status, Status::Fail, "{:?}", missing[0]);
+        assert!(missing[0].observed.contains("install -m 755 scripts/tenant-gate.sh"), "{}", missing[0].observed);
+        let noexec = tenant_gate_installed(src, Some(src), Some(src), Ok(src.into()), Some(false));
+        assert_eq!(noexec[0].status, Status::Fail);
+        assert!(noexec[0].observed.contains("not executable"));
+        let ok = tenant_gate_installed(src, Some(src), Some(src), Ok(src.into()), Some(true));
+        assert_eq!(ok[0].status, Status::Pass);
+        let old = tenant_gate_installed(src, Some(src), Some(src), Ok("# older\n".into()), Some(true));
+        assert_eq!(old[0].status, Status::Fail);
+    }
+
     /// AMUX-3033: an identical runtime guard passes, a hand-edit is DETECTED as a
     /// Fail (the whole point — an unreviewed fleet-wide edit must not hide), and
     /// an unreadable runtime (a container that never installed it) is Unknown,
@@ -9479,7 +9632,6 @@ mod negative_controls {
             "cmd_history.queued_at",
             "cmd_history.delivered_at",
             "cmd_history.ts",
-            "interaction_log.ts",
             "dictation_history.ts",
         ] {
             assert!(
@@ -11444,6 +11596,28 @@ mod served_commit_tests {
         assert_eq!(served_commit_is_current(Some(&ci), "", 1800)[0].status, Status::Pass);
         assert_eq!(served_commit_is_current(Some(&lag(1, 1811)), "", 1800)[0].status, Status::Fail,
             "no target named: the age rule still applies");
+    }
+
+    /// AF-1582: a red main holding deploys passes as CI in progress for an
+    /// hour, then fails on its own and names the hold, even though the served
+    /// commit is the newest green one.
+    #[test]
+    fn a_red_main_holding_deploys_past_an_hour_fails_and_names_the_hold() {
+        let gate = serde_json::json!({"verdict": "ci_gate_held_back", "tip": "f11341d00f13",
+            "tip_state": "failure", "target": "8991a0fce82d4909", "held": 6});
+        let mut l = lag(6, 3_000);
+        l.served = "8991a0fce82d".into();
+        l.target_is_served = true;
+        l.gate_hold = gate_hold_reason(&gate, &l.served);
+        assert!(l.gate_hold.is_some());
+        assert_eq!(served_commit_is_current(Some(&l), "", 1_800)[0].status, Status::Pass,
+            "under the red-hold limit it is CI in progress");
+        l.oldest_unserved_age_s = 3_601;
+        let r = served_commit_is_current(Some(&l), "", 1_800);
+        assert_eq!(r[0].status, Status::Fail, "{:?}", r[0]);
+        assert!(r[0].observed.contains("the 6 newer commit(s)") && r[0].observed.contains("3600s a red main"),
+            "{}", r[0].observed);
+        assert_eq!(r[0].evidence["red_hold_threshold_s"], 3_600);
     }
 
     /// AF-1055: 1849 s behind at 07:45 on 2026-10-30, but the green target had

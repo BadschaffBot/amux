@@ -123,6 +123,7 @@ pub fn routes() -> Router<AppState> {
         .route("/save-profile", post(save_profile))
         .route("/agent", post(agent))
         .nest("/import", super::browser_import::routes())
+        .nest("/watch", super::browser_watch::routes())
         // Unknown /api/browser paths answer the route CATALOG (ported from
         // Python). EXPLICIT wildcard routes, not `.fallback()`: in the full
         // composition the static SPA catch-all (`/{*path}`) out-competes a
@@ -1684,8 +1685,25 @@ fn start_status(e: &anyhow::Error) -> StatusCode {
 /// retrying it opens another tab in the human's Chrome. Keep the ordinary
 /// failure shape unchanged; enrich only the typed pre-spawn refusal.
 fn start_failure(e: &anyhow::Error) -> (StatusCode, Value) {
+    start_failure_in(e, &chrome::amux_home())
+}
+
+fn start_failure_in(e: &anyhow::Error, home: &std::path::Path) -> (StatusCode, Value) {
     let status = start_status(e);
     let mut body = json!({ "error": with_cause(e) });
+    // GitHub #468: a missing profile named no way forward, so one worker
+    // retried the same start 132 times in a week. Name the profiles that exist.
+    if let Some(missing) = e.downcast_ref::<chrome::ProfileMissing>() {
+        let names: Vec<String> = chrome::list_profiles(home, false).into_iter().map(|p| p.name).collect();
+        tracing::warn!(target: "browser", profile = %missing.profile, n_profiles = names.len(),
+            verdict = "browser_profile_missing", measured = true, n_considered = names.len(),
+            "browser start named a profile with no directory; the refusal lists the ones that exist");
+        body["error_code"] = json!("browser_profile_missing");
+        body["retryable"] = json!(false);
+        body["profile"] = json!(missing.profile);
+        body["profiles"] = json!(names);
+        body["pick_with"] = json!("amux browser for <url> names the one profile for a site");
+    }
     if let Some(conflict) = e.downcast_ref::<chrome::ExternalProfileInUse>() {
         body["error_code"] = json!("human_chrome_profile_in_use");
         body["retryable"] = json!(false);
@@ -2566,15 +2584,7 @@ pub(crate) fn profile_jar(dir: &std::path::Path) -> Option<crate::integrations::
 /// AMUX_BROWSER_DEFAULT_PROFILE (process env, then worker > group > global),
 /// else the registry's primary profile, else `default`.
 pub(crate) fn default_browser_profile(worker: &str) -> (String, &'static str) {
-    let scoped = std::env::var("AMUX_BROWSER_DEFAULT_PROFILE").ok().filter(|v| !v.trim().is_empty()).or_else(|| {
-        (!worker.is_empty()).then(|| {
-            crate::api::session_verbs::scoped_setting_in(
-                &crate::api::session_verbs::home(),
-                worker,
-                "AMUX_BROWSER_DEFAULT_PROFILE",
-            )
-        }).flatten()
-    });
+    let scoped = crate::environment::resolve(crate::environment::Scope::Lane(worker), "AMUX_BROWSER_DEFAULT_PROFILE");
     let reg = chrome::registry_load(&chrome::amux_home());
     crate::integrations::browser_logins::default_profile_for(scoped, &reg)
 }
@@ -3959,11 +3969,22 @@ pub(crate) async fn drive(state: &AppState, session: &str, verb: &str, body: Val
     drive_status(state, session, verb, body).await.map_err(|(_, e)| e)
 }
 
+tokio::task_local! {
+    /// Set while the server drives the browser itself ([`drive_status`]), so
+    /// the outbound gate can tell its own publishers from a worker's request.
+    static SERVER_DRIVE: ();
+}
+
 /// [`drive`] with the reply's status kept beside the error, so a caller can
 /// pass a refusal on as one (a 409 for a profile another session holds)
 /// instead of reporting it as amux failing (AF-1065). A failure before any
 /// reply carries 502.
 pub(crate) async fn drive_status(state: &AppState, session: &str, verb: &str, body: Value)
+    -> Result<Value, (StatusCode, String)> {
+    SERVER_DRIVE.scope((), drive_status_inner(state, session, verb, body)).await
+}
+
+async fn drive_status_inner(state: &AppState, session: &str, verb: &str, body: Value)
     -> Result<Value, (StatusCode, String)> {
     let bad = |e: String| (StatusCode::BAD_GATEWAY, e);
     let mut headers = HeaderMap::new();
@@ -4139,6 +4160,16 @@ async fn action_inner(
         Ok(x) => x,
         Err(r) => return r,
     };
+    // A worker's write into a site that messages people outside needs the
+    // owner's approval of that message first (api/outbound.rs). The server's
+    // own publishers (drive) hold their own approval.
+    if SERVER_DRIVE.try_with(|_| ()).is_err() {
+        if let Some(worker) = headers.get("x-amux-session").and_then(|v| v.to_str().ok()).map(str::trim).filter(|w| !w.is_empty()) {
+            if let Some(refused) = super::outbound::browser_gate(&state, worker, &page.url, &action, &body) {
+                return refused;
+            }
+        }
+    }
     crate::integrations::browser::touch_verb_for_session(&session);
     let ten = Duration::from_secs(10);
     let mut audit = action_audit_fields(&body, &page.url);
@@ -6032,6 +6063,14 @@ mod tests {
             ),
             "{message}"
         );
+        // GitHub #468: the refusal names the profiles that do exist.
+        std::fs::create_dir_all(home.path().join("playwright-auth/profiles/ethan")).unwrap();
+        let (status, body) = start_failure_in(&missing, home.path());
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert_eq!(body["error_code"], "browser_profile_missing");
+        assert_eq!(body["retryable"], false);
+        assert_eq!(body["profile"], "no-such-profile");
+        assert_eq!(body["profiles"], json!(["ethan"]));
         let wrapped = chrome::import_chrome_profile(home.path(), &chrome_dir, "no-such-profile")
             .unwrap_err()
             .context("while starting the browser");

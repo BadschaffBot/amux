@@ -52,6 +52,50 @@ const USER_AGENT_CHARS: usize = 300;
 const CLIENT_CHARS: usize = 160;
 const QUERY_CHARS: usize = 500;
 const CONTENT_TYPE_CHARS: usize = 120;
+
+/// Query parameters whose VALUE is a credential. The dashboard sends the
+/// owner bearer as `_token=` on every stream URL (a browser EventSource
+/// cannot set a header), and OAuth callbacks carry `code` and `state`. The
+/// request log is readable by every worker through `/api/logs`, so a stored
+/// value there is the owner's credential handed to any worker. The key and
+/// its position stay, so a row still says a token was sent.
+const SECRET_QUERY_KEYS: &[&str] = &[
+    "_token", "token", "access_token", "refresh_token", "id_token", "auth", "api_key", "apikey",
+    "key", "password", "secret", "client_secret", "code", "state", "sig", "signature",
+];
+const REDACTED: &str = "[redacted]";
+
+static SECRET_QUERY_RE: std::sync::LazyLock<Option<regex::Regex>> = std::sync::LazyLock::new(|| {
+    let keys = SECRET_QUERY_KEYS.iter().map(|k| regex::escape(k)).collect::<Vec<_>>().join("|");
+    // A key at the start of the text or after ?, & or a JSON quote, then its
+    // value up to the next separator.
+    regex::Regex::new(&format!(r#"(?i)(^|[?&"])({keys})=([^&"\s\\]*)"#))
+        .map_err(|e| {
+            tracing::error!(target: "amux::request_log", measured = false, n_considered = 0,
+                verdict = "query_redaction_unavailable", "the query redaction pattern did not build ({e}); queries are dropped whole");
+        })
+        .ok()
+});
+
+/// Replace each credential-bearing query value with `[redacted]`. Used on
+/// the way in (so new rows never hold one) and on the way out (so rows
+/// written before this existed are not served). Without the pattern the
+/// whole text is withheld, never passed through.
+pub(crate) fn redact_secrets(text: &str) -> std::borrow::Cow<'_, str> {
+    if !text.contains('=') {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    let Some(re) = SECRET_QUERY_RE.as_ref() else {
+        return std::borrow::Cow::Borrowed(REDACTED);
+    };
+    re.replace_all(text, |c: &regex::Captures| {
+        if c[3].is_empty() || &c[3] == REDACTED {
+            c[0].to_string()
+        } else {
+            format!("{}{}={REDACTED}", &c[1], &c[2])
+        }
+    })
+}
 // AMUX-3132: 500 cut the gate-not-acknowledged 409 body mid-object. That body
 // carries the DISCRIMINATOR — `gate` (required), `missing` (the unmet subset),
 // and `you_sent` (the caller's own gate_checked) — but a full gate refusal with
@@ -270,9 +314,17 @@ impl RequestLogger {
                             // The COUNT is the point (mandate: "count logged"):
                             // a sweep whose effect is invisible is a sweep
                             // nobody can verify fired.
+                            // `batch_full` says a backlog is draining across
+                            // sweeps (AMUX-4750's cap), not that retention
+                            // stopped at what it found.
                             tracing::info!(
+                                verdict = "request_log_retention",
                                 deleted,
                                 retain_days,
+                                batch_cap = RETENTION_BATCH_ROWS,
+                                batch_full = deleted as i64 >= RETENTION_BATCH_ROWS,
+                                measured = true,
+                                n_considered = deleted,
                                 "request-log retention sweep"
                             );
                             // Worker tool calls (audit.rs) keep the same window
@@ -381,6 +433,9 @@ pub async fn middleware(State(logger): State<RequestLogger>, req: Request, next:
     if !should_log(&path) {
         return next.run(req).await;
     }
+    // RC-13: per-route counters count only what the request log records, so
+    // non-/api paths (ids in /pub, /pages, /f) cannot become labels.
+    super::route_metrics::record(req.method().as_str(), &path);
     let ts = unix_now();
     let started = std::time::Instant::now();
     let method = req.method().as_str().to_string();
@@ -505,7 +560,7 @@ pub async fn middleware(State(logger): State<RequestLogger>, req: Request, next:
         meta.insert("command_kind".into(), json!(kind));
     }
     if !query.is_empty() {
-        meta.insert("query".into(), json!(truncate_chars(&query, QUERY_CHARS)));
+        meta.insert("query".into(), json!(truncate_chars(&redact_secrets(&query), QUERY_CHARS)));
     }
     if !content_type.is_empty() {
         meta.insert("content_type".into(), json!(content_type));
@@ -1171,7 +1226,7 @@ fn row_to_event(r: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
     let resp_bytes: Option<i64> = r.get(11)?;
     let answered_by: String = r.get(12)?;
     let error_body: Option<String> = r.get(13)?;
-    let req_meta: Option<String> = r.get(14)?;
+    let req_meta: Option<String> = r.get::<_, Option<String>>(14)?.map(|m| redact_secrets(&m).into_owned());
     let client: Option<String> = r.get(15)?;
     let session = worker
         .clone()
@@ -1824,24 +1879,8 @@ pub const ROUTE_TABLE: &[RouteEntry] = &[
         methods: &["GET", "PATCH", "DELETE"],
     },
     RouteEntry {
-        path: "/api/messages",
-        methods: &["GET", "POST"],
-    },
-    RouteEntry {
         path: "/api/messages/accountability",
         methods: &["GET"],
-    },
-    RouteEntry {
-        path: "/api/messages/{id}",
-        methods: &["GET"],
-    },
-    RouteEntry {
-        path: "/api/messages/{id}/ack",
-        methods: &["POST"],
-    },
-    RouteEntry {
-        path: "/api/messages/{id}/acted",
-        methods: &["POST"],
     },
     RouteEntry {
         path: "/api/schedules",
@@ -1911,11 +1950,16 @@ pub const ROUTE_TABLE: &[RouteEntry] = &[
     },
     RouteEntry {
         path: "/api/policy",
-        methods: &["GET"],
+        methods: &["GET", "PUT"],
     },
     RouteEntry {
         path: "/api/policy/evaluate",
         methods: &["POST"],
+    },
+    // -- the policy use cases, for the saved policy (GET) or a draft (POST)
+    RouteEntry {
+        path: "/api/policy/use-cases",
+        methods: &["GET", "POST"],
     },
     RouteEntry {
         path: "/api/policy/approvals",
@@ -2006,6 +2050,22 @@ pub const ROUTE_TABLE: &[RouteEntry] = &[
         methods: &["GET"],
     },
     RouteEntry {
+        path: "/api/clipboard",
+        methods: &["GET", "DELETE"],
+    },
+    RouteEntry {
+        path: "/api/clipboard/{id}",
+        methods: &["DELETE"],
+    },
+    RouteEntry {
+        path: "/api/clipboard/{id}/copy",
+        methods: &["POST"],
+    },
+    RouteEntry {
+        path: "/api/clipboard/{id}/pin",
+        methods: &["POST"],
+    },
+    RouteEntry {
         path: "/api/prefs",
         methods: &["GET", "POST"],
     },
@@ -2063,6 +2123,18 @@ pub const ROUTE_TABLE: &[RouteEntry] = &[
     RouteEntry {
         path: "/api/palette",
         methods: &["GET"],
+    },
+    RouteEntry {
+        path: "/api/palette/history",
+        methods: &["GET"],
+    },
+    RouteEntry {
+        path: "/api/palette/visit",
+        methods: &["POST"],
+    },
+    RouteEntry {
+        path: "/api/palette/history/import",
+        methods: &["POST"],
     },
     RouteEntry {
         path: "/api/pinned",
@@ -2337,6 +2409,10 @@ pub const ROUTE_TABLE: &[RouteEntry] = &[
     RouteEntry {
         path: "/api/email/approvals",
         methods: &["GET"],
+    },
+    RouteEntry {
+        path: "/api/email/approvals/{id}/edit",
+        methods: &["POST"],
     },
     RouteEntry {
         path: "/api/email/approvals/{id}/attachments/{index}",
@@ -2708,6 +2784,18 @@ pub const ROUTE_TABLE: &[RouteEntry] = &[
         methods: &["POST"],
     },
     RouteEntry {
+        path: "/api/browser/watch",
+        methods: &["GET"],
+    },
+    RouteEntry {
+        path: "/api/browser/watch/start",
+        methods: &["POST"],
+    },
+    RouteEntry {
+        path: "/api/browser/watch/stop",
+        methods: &["POST"],
+    },
+    RouteEntry {
         path: "/api/computer/start",
         methods: &["POST"],
     },
@@ -2755,6 +2843,30 @@ pub const ROUTE_TABLE: &[RouteEntry] = &[
         path: "/api/computer/stop",
         methods: &["POST"],
     },
+    RouteEntry {
+        path: "/api/computer/mac/status",
+        methods: &["GET"],
+    },
+    RouteEntry {
+        path: "/api/computer/mac/tools",
+        methods: &["GET"],
+    },
+    RouteEntry {
+        path: "/api/computer/mac/call",
+        methods: &["POST"],
+    },
+    RouteEntry {
+        path: "/api/computer/mac/activity",
+        methods: &["GET"],
+    },
+    RouteEntry {
+        path: "/api/computer/mac/broker/next",
+        methods: &["GET"],
+    },
+    RouteEntry {
+        path: "/api/computer/mac/broker/result",
+        methods: &["POST"],
+    },
     // -- file viewer / files / fs
     RouteEntry {
         path: "/api/file",
@@ -2786,6 +2898,10 @@ pub const ROUTE_TABLE: &[RouteEntry] = &[
     },
     RouteEntry {
         path: "/api/file/history",
+        methods: ANY,
+    },
+    RouteEntry {
+        path: "/api/file/creator",
         methods: ANY,
     },
     RouteEntry {
@@ -2821,44 +2937,44 @@ pub const ROUTE_TABLE: &[RouteEntry] = &[
         methods: &["POST"],
     },
     RouteEntry {
-        path: "/api/files/mdai",
+        path: "/api/debug/legacy-routes",
         methods: &["GET"],
     },
     RouteEntry {
-        path: "/api/files/mdai/run",
+        path: "/api/mdai",
+        methods: &["GET"],
+    },
+    RouteEntry {
+        path: "/api/mdai/run",
         methods: &["POST"],
     },
     RouteEntry {
-        path: "/api/files/mdai/history",
+        path: "/api/mdai/history",
         methods: &["GET"],
     },
     RouteEntry {
-        path: "/api/files/mdai/graph",
+        path: "/api/mdai/graph",
         methods: &["GET"],
     },
     RouteEntry {
-        path: "/api/files/mdai/chat",
+        path: "/api/mdai/chat",
         methods: &["GET", "POST"],
     },
     RouteEntry {
-        path: "/api/files/mdai/connect",
+        path: "/api/mdai/connect",
         methods: &["POST"],
     },
     RouteEntry {
-        path: "/api/files/mdai/active",
+        path: "/api/mdai/active",
         methods: &["GET"],
     },
     RouteEntry {
-        path: "/api/files/mdai/cancel",
+        path: "/api/mdai/cancel",
         methods: &["POST"],
     },
     RouteEntry {
-        path: "/api/files/mdai/doc",
+        path: "/api/mdai/doc",
         methods: &["GET", "PUT"],
-    },
-    RouteEntry {
-        path: "/api/files/mdai/chat",
-        methods: &["GET", "POST"],
     },
     RouteEntry {
         path: "/api/fs/mkdir",
@@ -3023,7 +3139,40 @@ pub const ROUTE_TABLE: &[RouteEntry] = &[
         methods: &["POST"],
     },
     RouteEntry {
+        path: "/api/social/queue/{id}/approve",
+        methods: &["POST"],
+    },
+    RouteEntry {
+        path: "/api/social/queue/{id}/reject",
+        methods: &["POST"],
+    },
+    RouteEntry {
         path: "/api/social/queue/{id}/reschedule",
+        methods: &["POST"],
+    },
+    // Posting slots and per-account analytics (api/social_slots.rs).
+    RouteEntry {
+        path: "/api/social/slots",
+        methods: &["GET"],
+    },
+    RouteEntry {
+        path: "/api/social/slots/{platform}/{account}",
+        methods: &["GET", "PUT"],
+    },
+    RouteEntry {
+        path: "/api/social/analytics",
+        methods: &["GET"],
+    },
+    RouteEntry {
+        path: "/api/social/tokens",
+        methods: &["GET"],
+    },
+    RouteEntry {
+        path: "/api/social/tokens/refresh",
+        methods: &["POST"],
+    },
+    RouteEntry {
+        path: "/api/social/{platform}/{verb}",
         methods: &["POST"],
     },
     // -- New Worker / Connect modals (api/worker_create.rs, AMUX-2871)
@@ -3173,6 +3322,18 @@ pub const ROUTE_TABLE: &[RouteEntry] = &[
         path: "/api/sessions/{name}/quota",
         methods: &["GET"],
     },
+    // -- the files a worker created or edited, from its transcripts (worker_files::files_written)
+    RouteEntry {
+        path: "/api/sessions/{name}/files-written",
+        methods: &["GET"],
+    },
+    // -- the documents one worker made: what it wrote plus its folder (artifacts::worker_artifacts)
+    RouteEntry {
+        path: "/api/sessions/{name}/artifacts",
+        methods: &["GET"],
+    },
+    // -- the documents every worker made, by deepest folder (artifacts::all_artifacts)
+    RouteEntry { path: "/api/artifacts", methods: &["GET"] },
     // -- every worker's tasks, oldest first (sessions_legacy::task_list, the Tasks tab)
     RouteEntry {
         path: "/api/task-history",
@@ -3359,6 +3520,174 @@ pub const ROUTE_TABLE: &[RouteEntry] = &[
         path: "/api/crm/followups",
         methods: &["GET"],
     },
+    RouteEntry {
+        path: "/api/crm/accounts",
+        methods: &["GET", "POST"],
+    },
+    RouteEntry {
+        path: "/api/crm/accounts/{id}",
+        methods: &["GET", "PATCH", "DELETE"],
+    },
+    RouteEntry {
+        path: "/api/crm/accounts/{id}/interactions",
+        methods: &["POST"],
+    },
+    RouteEntry {
+        path: "/api/crm/deals",
+        methods: &["GET", "POST"],
+    },
+    RouteEntry {
+        path: "/api/crm/deals/{id}",
+        methods: &["GET", "PATCH", "DELETE"],
+    },
+    RouteEntry {
+        path: "/api/crm/lookalikes",
+        methods: &["POST", "DELETE"],
+    },
+    RouteEntry {
+        path: "/api/crm/summary",
+        methods: &["GET"],
+    },
+    RouteEntry {
+        path: "/api/crm/channels",
+        methods: &["GET", "POST"],
+    },
+    RouteEntry {
+        path: "/api/crm/channels/due",
+        methods: &["GET"],
+    },
+    RouteEntry {
+        path: "/api/crm/channels/{id}",
+        methods: &["PATCH", "DELETE"],
+    },
+    RouteEntry {
+        path: "/api/crm/channels/{id}/observed",
+        methods: &["POST"],
+    },
+    RouteEntry {
+        path: "/api/crm/touches",
+        methods: &["GET", "POST"],
+    },
+    RouteEntry {
+        path: "/api/crm/touches/{id}",
+        methods: &["PATCH"],
+    },
+    RouteEntry {
+        path: "/api/crm/touches/{id}/approve",
+        methods: &["POST"],
+    },
+    RouteEntry {
+        path: "/api/crm/touches/{id}/done",
+        methods: &["POST"],
+    },
+    RouteEntry {
+        path: "/api/crm/sequences",
+        methods: &["GET", "POST"],
+    },
+    RouteEntry {
+        path: "/api/crm/sequences/{id}",
+        methods: &["GET", "PATCH", "DELETE"],
+    },
+    RouteEntry {
+        path: "/api/crm/sequences/{id}/enroll",
+        methods: &["POST"],
+    },
+    RouteEntry {
+        path: "/api/crm/sequences/{id}/stop",
+        methods: &["POST"],
+    },
+    RouteEntry {
+        path: "/api/crm/sequences/{id}/preview",
+        methods: &["GET"],
+    },
+    RouteEntry {
+        path: "/api/crm/contacts/{id}/brief",
+        methods: &["GET"],
+    },
+    RouteEntry {
+        path: "/api/crm/voices",
+        methods: &["GET", "POST"],
+    },
+    RouteEntry {
+        path: "/api/crm/voices/{id}",
+        methods: &["GET", "PATCH"],
+    },
+    RouteEntry {
+        path: "/api/crm/voices/{id}/check",
+        methods: &["POST"],
+    },
+    RouteEntry {
+        path: "/api/crm/activity",
+        methods: &["GET"],
+    },
+    RouteEntry {
+        path: "/api/crm/funnel",
+        methods: &["GET"],
+    },
+    RouteEntry {
+        path: "/llms.txt",
+        methods: &["GET"],
+    },
+    RouteEntry {
+        path: "/api/discover",
+        methods: &["GET"],
+    },
+    RouteEntry {
+        path: "/api/discover/search",
+        methods: &["GET"],
+    },
+    RouteEntry {
+        path: "/api/discover/{family}",
+        methods: &["GET"],
+    },
+    RouteEntry {
+        path: "/api/mcp-server",
+        methods: &["POST"],
+    },
+    RouteEntry {
+        path: "/api/crm/campaigns",
+        methods: &["GET", "POST"],
+    },
+    RouteEntry {
+        path: "/api/crm/campaigns/{id}",
+        methods: &["GET", "PATCH", "DELETE"],
+    },
+    RouteEntry {
+        path: "/api/crm/mailboxes",
+        methods: &["GET", "POST"],
+    },
+    RouteEntry {
+        path: "/api/crm/mailboxes/{address}",
+        methods: &["PATCH", "DELETE"],
+    },
+    RouteEntry {
+        path: "/api/crm/touches/{id}/accepted",
+        methods: &["POST"],
+    },
+    RouteEntry {
+        path: "/api/crm/replies/{id}/intent",
+        methods: &["POST"],
+    },
+    RouteEntry {
+        path: "/api/crm/deals/{id}/stages",
+        methods: &["GET"],
+    },
+    RouteEntry {
+        path: "/api/crm/intake/rb2b",
+        methods: &["POST"],
+    },
+    RouteEntry {
+        path: "/api/crm/import/instantly",
+        methods: &["POST"],
+    },
+    RouteEntry {
+        path: "/api/crm/deals/{id}/demo-done",
+        methods: &["POST"],
+    },
+    RouteEntry {
+        path: "/api/crm/contacts/{id}/check-email",
+        methods: &["POST"],
+    },
     // Speedtest (AMUX-2890): the Metrics tab's Run-speed-test button, unrouted
     // since the python retirement — clicks errored against the SPA catch-all.
     RouteEntry {
@@ -3496,6 +3825,14 @@ pub const ROUTE_TABLE: &[RouteEntry] = &[
         methods: &["POST"],
     },
     RouteEntry {
+        path: "/api/connectors/{id}/guide",
+        methods: &["GET"],
+    },
+    RouteEntry {
+        path: "/api/connectors/{id}/api",
+        methods: &["POST"],
+    },
+    RouteEntry {
         path: "/api/connectors/{id}/test",
         methods: &["POST"],
     },
@@ -3514,14 +3851,6 @@ pub const ROUTE_TABLE: &[RouteEntry] = &[
     RouteEntry {
         path: "/api/telegram/status",
         methods: &["GET"],
-    },
-    RouteEntry {
-        path: "/api/telegram/mappings",
-        methods: &["GET", "POST"],
-    },
-    RouteEntry {
-        path: "/api/telegram/mappings/{chat_id}",
-        methods: &["DELETE"],
     },
     RouteEntry {
         path: "/api/telegram/send",
@@ -3771,6 +4100,10 @@ pub const ROUTE_TABLE: &[RouteEntry] = &[
     RouteEntry {
         path: "/api/map/lists/{id}/share",
         methods: &["GET", "POST", "DELETE"],
+    },
+    RouteEntry {
+        path: "/api/share/push/{token}",
+        methods: &["GET"],
     },
     RouteEntry {
         path: "/api/share/map/{token}",
@@ -4057,6 +4390,10 @@ pub const ROUTE_TABLE: &[RouteEntry] = &[
     RouteEntry {
         path: "/api/push/subscriptions",
         methods: &["GET"],
+    },
+    RouteEntry {
+        path: "/api/push/presence",
+        methods: &["POST"],
     },
     RouteEntry {
         path: "/api/dictation/history",
@@ -4371,6 +4708,54 @@ pub const ROUTE_TABLE: &[RouteEntry] = &[
     },
     RouteEntry {
         path: "/api/approvals/decide",
+        methods: &["POST"],
+    },
+    RouteEntry {
+        path: "/api/outbound",
+        methods: &["GET", "POST"],
+    },
+    RouteEntry {
+        path: "/api/outbound/feed",
+        methods: &["GET"],
+    },
+    RouteEntry {
+        path: "/api/outbound/{id}",
+        methods: &["GET"],
+    },
+    RouteEntry {
+        path: "/api/outbound/check",
+        methods: &["POST"],
+    },
+    RouteEntry {
+        path: "/api/outbound/{id}/approve",
+        methods: &["POST"],
+    },
+    RouteEntry {
+        path: "/api/outbound/{id}/reject",
+        methods: &["POST"],
+    },
+    RouteEntry {
+        path: "/api/outbound/{id}/cancel",
+        methods: &["POST"],
+    },
+    RouteEntry {
+        path: "/api/whatsapp/status",
+        methods: &["GET"],
+    },
+    RouteEntry {
+        path: "/api/whatsapp/link",
+        methods: &["POST"],
+    },
+    RouteEntry {
+        path: "/api/whatsapp/link/qr.svg",
+        methods: &["GET"],
+    },
+    RouteEntry {
+        path: "/api/whatsapp/send",
+        methods: &["POST"],
+    },
+    RouteEntry {
+        path: "/api/outbound/{id}/done",
         methods: &["POST"],
     },
     RouteEntry {
@@ -4769,7 +5154,7 @@ async fn analyze(
             let worker: Option<String> = r.get(9)?;
             let answered_by: String = r.get(10)?;
             let error_body: Option<String> = r.get(11)?;
-            let req_meta: Option<String> = r.get(12)?;
+            let req_meta: Option<String> = r.get::<_, Option<String>>(12)?.map(|m| redact_secrets(&m).into_owned());
             let target = normalize_target(&path);
             let ident = client_identity(
                 amux_session.as_deref().unwrap_or(""),
@@ -5768,6 +6153,24 @@ pub async fn debug_routes() -> axum::Json<Value> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn a_credential_in_a_query_string_is_never_stored_or_served() {
+        let q = "_token=Abc-123_xyz&since=5&code=one-time&path=%2Ftmp%2Fa&state=s1&Token=T";
+        let out = super::redact_secrets(q);
+        for secret in ["Abc-123_xyz", "one-time", "s1", "=T"] {
+            assert!(!out.contains(secret), "{secret} survived: {out}");
+        }
+        assert!(out.contains("_token=[redacted]") && out.contains("since=5") && out.contains("path=%2Ftmp%2Fa"), "{out}");
+        // A row written before redaction is served without the value.
+        let meta = serde_json::json!({"query": "x=1&_token=Abc"}).to_string();
+        let served = super::redact_secrets(&meta);
+        assert!(!served.contains("Abc") && served.contains("x=1"), "{served}");
+        // A key that merely ends in a secret name is left alone.
+        assert_eq!(super::redact_secrets("monkey=1&postcode=2"), "monkey=1&postcode=2");
+        // Idempotent.
+        assert_eq!(super::redact_secrets(&out), out);
+    }
     /// AMUX-3573, from the live specimen rather than a constructed one.
     ///
     /// The SPA called `/api/board/gate?item=...` and `/api/board/{id}` matched

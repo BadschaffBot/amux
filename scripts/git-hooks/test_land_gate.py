@@ -68,6 +68,32 @@ class Approvals(http.server.BaseHTTPRequestHandler):
         self._send(200, {"ok": True, "card": "AMUX-T1", "link": "/#land-approve=" + body.get("patch_id", "")})
 
 
+def deleted_scratch_checkout(tmp):
+    """The gate's scratch checkout deleted from disk (a cleanup) while git still
+    lists it: the gate re-creates it instead of erroring."""
+    sys.path.insert(0, os.path.join(ROOT, "scripts"))
+    import land_gate
+    repo = os.path.join(tmp, "wt-repo")
+    os.makedirs(repo)
+    g = lambda *a: subprocess.run(["git", "-C", repo, "-c", "user.name=t", "-c", "user.email=t@t", "-c", "core.hooksPath=/dev/null", *a],
+                                  capture_output=True, text=True)
+    g("init", "-q")
+    with open(os.path.join(repo, "a.txt"), "w") as f:
+        f.write("a\n")
+    g("add", ".")
+    g("commit", "-qm", "a")
+    tree = os.path.join(tmp, "wt-scratch")
+    land_gate.checkout(repo, tree, "HEAD")
+    shutil.rmtree(tree)
+    try:
+        land_gate.checkout(repo, tree, "HEAD")
+        ok = os.path.isfile(os.path.join(tree, "a.txt"))
+    except Exception as e:  # the old behaviour: "missing but already registered worktree"
+        ok = False
+        print("   ", e)
+    check("a deleted scratch checkout git still lists is re-created, not an error", ok, True)
+
+
 def main():
     srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Approvals)
     threading.Thread(target=srv.serve_forever, daemon=True).start()
@@ -200,8 +226,14 @@ def main():
         n = len(Approvals.requests)
         r = run(work, "push", "origin", "main", env=agent)
         check("a push cannot drop its own tier", r.returncode != 0, True)
-        check("and the ask lists both owner files", len(Approvals.requests) > n and
-              sorted(Approvals.requests[-1]["files"]) == ["boundaries.toml", "scripts/review-tiers.txt"], True)
+        # The pushed hook reads the account's real global scope, which this
+        # test cannot redirect by design. With the owner's approval off there,
+        # review-tiers.txt is waived and only the boundary registry is asked.
+        real_off = (land_gate._env_value(os.path.join(land_gate.SCOPE_HOME, "amux.env"),
+                                         land_gate.OWNER_APPROVAL_KEY) or "").lower() in land_gate._OFF
+        want = ["boundaries.toml"] if real_off else ["boundaries.toml", "scripts/review-tiers.txt"]
+        check("and the ask lists the owner files still gated", len(Approvals.requests) > n and
+              sorted(Approvals.requests[-1]["files"]) == want, True)
 
         # AMUX_LAND_OWNER_APPROVAL: the owner turns his approval off at global
         # or group scope (Ethan, 2026-11-13: "I dont want to approve PRs").
@@ -261,10 +293,75 @@ def main():
     finally:
         srv.shutdown()
 
+    static_readers(tmp)
     review_convergence(tmp)
+    deleted_scratch_checkout(tmp)
+    e2e_serves_the_composed_tree(tmp)
     shutil.rmtree(tmp, ignore_errors=True)
     print("\nland gate: %d passed, %d failed" % (passed, failed))
     return 1 if failed else 0
+
+
+def e2e_serves_the_composed_tree(tmp):
+    """The e2e leg never hands the server an inherited AMUX_DASHBOARD_DIR.
+    Worker panes carry one (server.env, the shared tmux env), and
+    e2e/serve-head.sh serves it, so the gate tested the live dashboard instead
+    of the commit under test (2026-11-23)."""
+    sys.path.insert(0, os.path.join(ROOT, "scripts"))
+    import land_gate
+    tree = os.path.join(tmp, "pw-tree")
+    os.makedirs(os.path.join(tree, "node_modules"))
+    seen = {}
+
+    def fake_sh(cmd, cwd=None, env=None, timeout=600, check=False):
+        seen.update(env or {})
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    real_sh, real_log, logged = land_gate.sh, land_gate.log, []
+    land_gate.sh, land_gate.log = fake_sh, logged.append
+    os.environ["AMUX_DASHBOARD_DIR"] = "/somewhere/live/static"
+    try:
+        land_gate.playwright(tree, ["e2e/x.spec.ts"])
+    finally:
+        land_gate.sh, land_gate.log = real_sh, real_log
+        os.environ.pop("AMUX_DASHBOARD_DIR", None)
+    check("the e2e server gets no inherited AMUX_DASHBOARD_DIR", "AMUX_DASHBOARD_DIR" in seen, False)
+    check("the e2e server still gets its specs", "AMUX_E2E_SPECS" in seen, True)
+    check("dropping it is logged", any("e2e_dashboard_dir_dropped" in l for l in logged), True)
+
+
+def static_readers(tmp):
+    """A change to one crate's static files selects the tests in other crates
+    that read them. 2eb8f94ce changed amux-dashboard/static/app.js, the gate
+    ran only amux-dashboard's tests, and amux-server's dashboard_assets.rs
+    turned main red for 15h51m (velocity audit 2026-11-14)."""
+    sys.path.insert(0, os.path.join(ROOT, "scripts"))
+    import land_gate
+    tree = os.path.join(tmp, "readers")
+    files = {
+        "crates/dash/Cargo.toml": 'name = "dash"\n',
+        "crates/dash/static/app.js": "x\n",
+        "crates/srv/Cargo.toml": 'name = "srv"\n',
+        "crates/srv/tests/assets.rs": 'const P: &str = "../dash/static";\n',
+        "crates/srv/tests/unrelated.rs": "fn t() {}\n",
+        "crates/srv/src/api/files.rs": '// serves dash/static\n',
+        "crates/srv/src/api/other.rs": "fn f() {}\n",
+        "crates/srv/src/lib.rs": '// embeds dash/static\n',
+    }
+    for rel, text in files.items():
+        os.makedirs(os.path.dirname(os.path.join(tree, rel)), exist_ok=True)
+        open(os.path.join(tree, rel), "w").write(text)
+    pkgs = land_gate.crate_pkgs(tree)
+    expr, _ = land_gate.rust_filter(["crates/dash/static/app.js"], pkgs, tree)
+    check("a static change runs the other crate's test binary that reads it",
+          "(package(=srv) & binary(=assets))" in expr, True, expr)
+    check("and the unit tests of the module that reads it",
+          "(package(=srv) & kind(lib) & test(/^api::files::/))" in expr, True, expr)
+    check("a crate root that reads it runs its own tests",
+          "(package(=srv) & kind(lib) & test(/^tests::/))" in expr, True, expr)
+    check("a test that does not read it stays out", "unrelated" in expr or "api::other" in expr, False, expr)
+    expr, _ = land_gate.rust_filter(["crates/dash/src/lib.rs"], pkgs, tree)
+    check("a Rust change in that crate does not pull the readers in", "package(=srv)" in expr, False, expr)
 
 
 FAKE_CLAUDE = r'''#!/usr/bin/env python3
@@ -350,6 +447,16 @@ def review_convergence(tmp):
     land_review.resolve("req:MSG-2", out["blocking"][0]["id"], "x is checked by the caller")
     out = land_review.run(repo, h4, h5, "quick", "req:MSG-2", "", "HEAD")
     check("a finding resolved with a reason stops blocking", out["verdict"], "review_pass")
+
+    # GitHub #473: rounds belong to a change, not to the request it cites. A
+    # fix-up keeps its change's key; a second change under one request does not
+    # inherit its rounds.
+    k1 = land_review.change_key(repo, base, h1)
+    check("a change's key names its request and first subject", k1, "req:MSG-1|subject:feat: two")
+    check("fix-up commits keep the change's key", land_review.change_key(repo, base, h4), k1)
+    h6 = change("x = 7\n", "feat: unrelated\n\nAmux-Request: MSG-1")
+    check("a new change citing the same request gets its own key",
+          land_review.change_key(repo, h5, h6) != k1, True)
 
     os.environ["AMUX_LAND_REVIEW_CLAUDE"] = os.path.join(tmp, "no-such-claude")
     out = land_review.run(repo, h4, h5, "quick", "req:MSG-3", "", "HEAD")
