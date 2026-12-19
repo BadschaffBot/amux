@@ -2671,12 +2671,36 @@ fn oldest_drainable_backlog(
     drainable_backlog_ids(conn, session, now)
         .into_iter()
         .find(|id| {
-            !continuation_gate
-                || bs::get_issue(conn, id).ok().flatten().is_some_and(|row| {
-                    bs::continuation_verdict(row.next_action.as_deref().unwrap_or(""))
-                        == bs::ContinuationVerdict::Ok
-                })
+            // CW-2983: backlog drain starts Execution too, so it takes the same
+            // version-bound failure gate as todo pickup (both driver and lease).
+            execution_admission_refusal(conn, id).is_none()
+                && (!continuation_gate
+                    || bs::get_issue(conn, id).ok().flatten().is_some_and(|row| {
+                        bs::continuation_verdict(row.next_action.as_deref().unwrap_or(""))
+                            == bs::ContinuationVerdict::Ok
+                    }))
         })
+}
+
+/// Version-bound failure admission for an Execution start. Returns the refusal
+/// reason, or None to admit. An unreadable history fails closed (`admit` holds).
+pub(crate) fn execution_admission_refusal(conn: &Connection, id: &str) -> Option<&'static str> {
+    let receipts = crate::db::attempts::receipts_for_card(conn, id).unwrap_or_else(|_| {
+        vec![super::pickup_admission::Receipt {
+            run_id: None,
+            version: None,
+            outcome: "failed".into(),
+        }]
+    });
+    let version = crate::db::attempts::card_version(conn, id).unwrap_or_default();
+    match super::pickup_admission::admit(
+        &receipts,
+        &version,
+        super::pickup_admission::Route::Execution,
+    ) {
+        super::pickup_admission::Admission::Refuse { reason } => Some(reason),
+        _ => None,
+    }
 }
 
 /// Promote the next genuinely runnable backlog card when this lane opted into
@@ -4702,6 +4726,7 @@ pub fn select_pickup_with(
     // lane forever — 81 clean todos sat behind refusable heads when measured.
     let mut shells: Vec<(String, String)> = Vec::new();
     let mut skipped: Vec<String> = Vec::new();
+    let mut admission_refused: Vec<&'static str> = Vec::new();
     for id in &ids {
         let Ok(Some(row)) = bs::get_issue(conn, id) else {
             continue;
@@ -4761,6 +4786,16 @@ pub fn select_pickup_with(
             ));
             continue;
         }
+        // CW-2983c: version-bound failure admission. Candidates here are todo
+        // cards, i.e. Execution; review and recovery routes never reach this
+        // loop and `admit` admits them regardless. A card that failed twice at
+        // this exact version is refused; a revised card starts a fresh count.
+        // An unreadable history fails closed (`admit` holds on it).
+        if let Some(reason) = execution_admission_refusal(conn, id) {
+            skipped.push(format!("{id} refused by pickup admission ({reason})"));
+            admission_refused.push(reason);
+            continue;
+        }
         let prompt = pickup_prompt(conn, session, &row);
         return Pickup::Claim {
             card: id.clone(),
@@ -4801,6 +4836,14 @@ pub fn select_pickup_with(
     if let Some(pickup) = backlog_drain_pickup(conn, session, now, skipped.len(), continuation_gate)
     {
         return pickup;
+    }
+    if let Some(reason) = admission_refused.first().copied() {
+        if admission_refused.len() == skipped.len() {
+            return Pickup::None {
+                reason,
+                detail: skipped.join("; "),
+            };
+        }
     }
     Pickup::None {
         reason: "all-candidates-refused",
@@ -9764,6 +9807,12 @@ pub(crate) async fn claim_card_from_outcome(
                 }
                 return Ok(crate::db::WriteOutcome { applied: false, events: vec![] });
             }
+            // Recheck admission inside the claim transaction: the failure
+            // history can change after selection, and direct claims skip it.
+            if let Some(reason) = execution_admission_refusal(conn, &card_s) {
+                tracing::info!(card = %card_s, %reason, "claim refused by execution admission");
+                return Ok(crate::db::WriteOutcome { applied: false, events: vec![] });
+            }
             let prior_owner = row.session.unwrap_or_default();
 
             let reassigned = !prior_owner.is_empty() && prior_owner != session_s;
@@ -14367,6 +14416,125 @@ mod tests {
             Pickup::Claim { card, .. } => Some(card),
             _ => None,
         }
+    }
+
+    // CW-2983c: admission wiring.
+    fn admission_card(conn: &Connection) {
+        conn.execute(
+            "INSERT INTO issues (id,title,desc,status,session,created,updated,owner_type,type) \
+             VALUES ('ADM-1','t','SCOPE: real work','todo','lane',1000000,1000000,'agent','code')",
+            [],
+        )
+        .unwrap();
+    }
+
+    fn add_attempt(conn: &Connection, n: i64, version: Option<&str>, outcome: &str) {
+        conn.execute(
+            "INSERT INTO task_attempts (card,attempt,worker,generation,started_at,ended_at,outcome,card_version) \
+             VALUES ('ADM-1',?1,'lane',1,1,2,?2,?3)",
+            rusqlite::params![n, outcome, version],
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn admission_one_failure_still_claims_two_same_version_failures_refuse() {
+        let conn = board_db();
+        admission_card(&conn);
+        let v = crate::db::attempts::card_version(&conn, "ADM-1").unwrap();
+        add_attempt(&conn, 1, Some(&v), "abandoned");
+        assert_eq!(claimed(&select_pickup_with(&conn, "lane", 1_000_000.0, false)), Some("ADM-1"));
+        add_attempt(&conn, 2, Some(&v), "failed");
+        match select_pickup_with(&conn, "lane", 1_000_000.0, false) {
+            Pickup::None { reason, .. } => assert_eq!(reason, "failed-twice-same-version"),
+            other => panic!("expected refusal, got {:?}", claimed(&other)),
+        }
+    }
+
+    #[tokio::test]
+    async fn admission_claim_rechecks_failure_history_atomically() {
+        let (_dir, state, store) = drive_state();
+        store.write(|conn| {
+            admission_card(conn);
+            let v = crate::db::attempts::card_version(conn, "ADM-1").unwrap();
+            add_attempt(conn, 1, Some(&v), "failed");
+            assert_eq!(claimed(&select_pickup_with(conn, "lane", 1_000_000.0, false)), Some("ADM-1"));
+            add_attempt(conn, 2, Some(&v), "failed");
+            Ok(crate::db::WriteOutcome { applied: true, events: vec![] })
+        }).unwrap();
+        assert!(!claim_card(&state, "lane", "ADM-1").await);
+        assert_eq!(drive_status(&store, "ADM-1"), "todo");
+        assert_eq!(drive_events(&store, "task.claimed"), 0);
+        store.write(|conn| {
+            conn.execute("UPDATE issues SET status='backlog' WHERE id='ADM-1'", [])?;
+            Ok(crate::db::WriteOutcome { applied: true, events: vec![] })
+        }).unwrap();
+        assert!(!claim_card_from(&state, "lane", "ADM-1", "backlog").await);
+        assert_eq!(drive_status(&store, "ADM-1"), "backlog");
+        assert_eq!(drive_events(&store, "task.claimed"), 0);
+    }
+
+    #[test]
+    fn admission_revised_card_starts_a_fresh_count() {
+        let conn = board_db();
+        admission_card(&conn);
+        let v = crate::db::attempts::card_version(&conn, "ADM-1").unwrap();
+        add_attempt(&conn, 1, Some(&v), "failed");
+        add_attempt(&conn, 2, Some(&v), "failed");
+        conn.execute("UPDATE issues SET desc='SCOPE: revised' WHERE id='ADM-1'", []).unwrap();
+        assert_eq!(claimed(&select_pickup_with(&conn, "lane", 1_000_000.0, false)), Some("ADM-1"));
+    }
+
+    #[test]
+    fn admission_progress_note_keeps_receipts_valid() {
+        let conn = board_db();
+        admission_card(&conn);
+        let v = crate::db::attempts::card_version(&conn, "ADM-1").unwrap();
+        add_attempt(&conn, 1, Some(&v), "failed");
+        conn.execute("UPDATE issues SET desc=desc||char(10)||'progress note' WHERE id='ADM-1'", []).unwrap();
+        crate::db::attempts::preserve_card_version(&conn, "ADM-1", &v).unwrap();
+        assert_eq!(crate::db::attempts::card_version(&conn, "ADM-1").as_deref(), Some(v.as_str()));
+        add_attempt(&conn, 2, Some(&v), "failed");
+        match select_pickup_with(&conn, "lane", 1_000_000.0, false) {
+            Pickup::None { reason, .. } => assert_eq!(reason, "failed-twice-same-version"),
+            other => panic!("expected refusal, got {:?}", claimed(&other)),
+        }
+    }
+
+    #[test]
+    fn admission_ready_outcomes_do_not_count_and_unversioned_failures_hold() {
+        let conn = board_db();
+        admission_card(&conn);
+        let v = crate::db::attempts::card_version(&conn, "ADM-1").unwrap();
+        add_attempt(&conn, 1, Some(&v), "review");
+        add_attempt(&conn, 2, Some(&v), "done");
+        assert_eq!(claimed(&select_pickup_with(&conn, "lane", 1_000_000.0, false)), Some("ADM-1"));
+        add_attempt(&conn, 3, None, "abandoned");
+        assert!(matches!(select_pickup_with(&conn, "lane", 1_000_000.0, false), Pickup::None { reason: "failure-history-uncertain", .. }));
+    }
+
+    #[test]
+    fn admission_backlog_drain_refuses_third_same_version_attempt() {
+        let conn = board_db();
+        admission_card(&conn);
+        conn.execute("UPDATE issues SET status='backlog' WHERE id='ADM-1'", []).unwrap();
+        let v = crate::db::attempts::card_version(&conn, "ADM-1").unwrap();
+        add_attempt(&conn, 1, Some(&v), "failed");
+        add_attempt(&conn, 2, Some(&v), "failed");
+        assert_eq!(oldest_drainable_backlog(&conn, "lane", 1_000_000.0, false), None);
+        conn.execute("UPDATE issues SET desc='SCOPE: revised' WHERE id='ADM-1'", []).unwrap();
+        assert_eq!(oldest_drainable_backlog(&conn, "lane", 1_000_000.0, false).as_deref(), Some("ADM-1"));
+    }
+
+    #[test]
+    fn admission_review_and_recovery_routes_bypass_the_gate() {
+        use crate::runtime_jobs::pickup_admission::{admit, Admission, Receipt, Route};
+        let v = "a".repeat(64);
+        let rs: Vec<Receipt> = (0..3)
+            .map(|i| Receipt { run_id: Some(format!("r{i}")), version: Some(v.clone()), outcome: "failed".into() })
+            .collect();
+        assert_eq!(admit(&rs, &v, Route::Review), Admission::Admit);
+        assert_eq!(admit(&rs, &v, Route::Recovery), Admission::Admit);
     }
 
     // prose_dependency was removed (KISS simplification): cards with prose

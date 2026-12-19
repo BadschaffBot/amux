@@ -49,7 +49,8 @@ pub fn ensure_table(conn: &Connection) -> rusqlite::Result<()> {
             outcome     TEXT,
             to_status   TEXT,
             ended_by    TEXT,
-            reason      TEXT
+            reason      TEXT,
+            card_version TEXT
         );
         CREATE UNIQUE INDEX IF NOT EXISTS idx_task_attempts_card_attempt ON task_attempts(card, attempt);
         CREATE UNIQUE INDEX IF NOT EXISTS idx_task_attempts_running ON task_attempts(card) WHERE ended_at IS NULL;
@@ -161,11 +162,70 @@ pub fn record_lease_change(
             |r| r.get(0),
         )?;
         conn.execute(
-            "INSERT INTO task_attempts (card, attempt, worker, generation, started_at) VALUES (?1,?2,?3,?4,?5)",
-            params![card, next, worker, generation, now],
+            "INSERT INTO task_attempts (card, attempt, worker, generation, started_at, card_version) VALUES (?1,?2,?3,?4,?5,?6)",
+            params![card, next, worker, generation, now, card_version(conn, card)],
         )?;
     }
     Ok(())
+}
+
+/// Version of what a worker is asked to do. The content hash detects real edits;
+/// the saved version preserves the identity of a spec across progress notes.
+/// None when the card cannot be read (the receipt is then "uncertain").
+pub fn card_version(conn: &Connection, card: &str) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    let row = crate::db::board_store::get_issue(conn, card).ok().flatten()?;
+    let mut h = Sha256::new();
+    for part in [row.title.as_str(), row.desc.as_str(), row.next_action.as_deref().unwrap_or("")] {
+        h.update((part.len() as u64).to_le_bytes());
+        h.update(part.as_bytes());
+    }
+    let hash = hex::encode(h.finalize());
+    let saved = conn
+        .query_row(
+            "SELECT spec_version FROM admission_card_versions WHERE card = ?1 AND content_hash = ?2",
+            params![card, hash],
+            |r| r.get::<_, String>(0),
+        )
+        .ok();
+    Some(saved.unwrap_or(hash))
+}
+
+/// Called after saving an append, in the same transaction as the card write.
+/// The append's new content hash keeps the version the worker was admitted
+/// against, so progress cannot reset the same-version failure count.
+pub fn preserve_card_version(conn: &Connection, card: &str, old: &str) -> rusqlite::Result<()> {
+    conn.execute("DELETE FROM admission_card_versions WHERE card = ?1", [card])?;
+    if let Some(hash) = card_version(conn, card) {
+        conn.execute(
+            "INSERT INTO admission_card_versions (card, content_hash, spec_version) VALUES (?1, ?2, ?3)",
+            params![card, hash, old],
+        )?;
+    }
+    Ok(())
+}
+
+/// Closed attempts of one card as admission receipts. Running attempts are not
+/// receipts yet. Unversioned failures remain uncertain and fail closed.
+pub fn receipts_for_card(
+    conn: &Connection,
+    card: &str,
+) -> rusqlite::Result<Vec<crate::runtime_jobs::pickup_admission::Receipt>> {
+    let q = || -> rusqlite::Result<Vec<_>> {
+        let mut st = conn.prepare(
+            "SELECT attempt, card_version, outcome FROM task_attempts \
+             WHERE card = ?1 AND ended_at IS NOT NULL ORDER BY attempt ASC",
+        )?;
+        let rows = st.query_map([card], |r| {
+            Ok(crate::runtime_jobs::pickup_admission::Receipt {
+                run_id: Some(format!("attempt-{}", r.get::<_, i64>(0)?)),
+                version: r.get(1)?,
+                outcome: r.get::<_, Option<String>>(2)?.unwrap_or_default(),
+            })
+        })?;
+        rows.collect()
+    };
+    q()
 }
 
 /// Every attempt on one card, oldest first.
