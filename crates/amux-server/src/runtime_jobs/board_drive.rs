@@ -2684,7 +2684,7 @@ fn oldest_drainable_backlog(
 
 /// Version-bound failure admission for an Execution start. Returns the refusal
 /// reason, or None to admit. An unreadable history fails closed (`admit` holds).
-fn execution_admission_refusal(conn: &Connection, id: &str) -> Option<&'static str> {
+pub(crate) fn execution_admission_refusal(conn: &Connection, id: &str) -> Option<&'static str> {
     let receipts = crate::db::attempts::receipts_for_card(conn, id).unwrap_or_else(|_| {
         vec![super::pickup_admission::Receipt {
             run_id: None,

@@ -15963,6 +15963,45 @@ mod af701_archive_guard_tests {
     }
 
     #[tokio::test]
+    async fn status_update_admission_checks_versioned_failures() {
+        let (state, store) = fixture();
+        let id = seed(&store, "lane", "todo");
+        let card = id.clone();
+        store.write(move |conn| {
+            let version = crate::db::attempts::card_version(conn, &card).unwrap();
+            for n in 1..=2 {
+                conn.execute(
+                    "INSERT INTO task_attempts (card,attempt,worker,generation,started_at,ended_at,outcome,card_version) VALUES (?1,?2,'lane',1,1,2,'failed',?3)",
+                    rusqlite::params![card, n, version],
+                )?;
+            }
+            Ok(WriteOutcome { applied: true, events: vec![] })
+        }).unwrap();
+        let result = apply_status_update(&state, &id, "progress retained", vec![], "lane", "continue work").await.unwrap();
+        assert!(!result.claimed, "two failures on the same version must refuse the status claim");
+        assert_eq!(result.claim_verdict, "failed-twice-same-version");
+        let row = current(&store, &id);
+        assert_eq!(row.status, "todo");
+        assert!(row.log.unwrap_or_default().contains("progress retained"));
+        let card = id.clone();
+        store.write(move |conn| {
+            conn.execute("UPDATE issues SET title='revised work' WHERE id=?1", [&card])?;
+            Ok(WriteOutcome { applied: true, events: vec![] })
+        }).unwrap();
+        assert!(apply_status_update(&state, &id, "retry", vec![], "lane", "continue work").await.unwrap().claimed);
+
+        let (state, store) = fixture();
+        let id = seed(&store, "lane", "todo");
+        let card = id.clone();
+        store.write(move |conn| {
+            let version = crate::db::attempts::card_version(conn, &card).unwrap();
+            conn.execute("INSERT INTO task_attempts (card,attempt,worker,generation,started_at,ended_at,outcome,card_version) VALUES (?1,1,'lane',1,1,2,'failed',?2)", rusqlite::params![card, version])?;
+            Ok(WriteOutcome { applied: true, events: vec![] })
+        }).unwrap();
+        assert!(apply_status_update(&state, &id, "first retry", vec![], "lane", "continue work").await.unwrap().claimed);
+    }
+
+    #[tokio::test]
     async fn admission_version_survives_progress_patch_but_not_spec_edits() {
         let (state, store) = fixture();
         let id = seed(&store, "lane", "todo");
@@ -19199,6 +19238,8 @@ async fn apply_status_update(
             "external_trigger".to_string()
         } else if !crate::runtime_jobs::board_drive::deps_blocking(conn, &row).is_empty() {
             "dependency_blocked".to_string()
+        } else if let Some(reason) = crate::runtime_jobs::board_drive::execution_admission_refusal(conn, &id) {
+            reason.to_string()
         } else if let Some(exclusion) = frontier_exclusion(&row, false) {
             match exclusion {
                 FrontierExclusion::Blocked => "blocked".to_string(),
