@@ -14375,6 +14375,25 @@ pub async fn patch_item(
 
                     match apply_transition(&task, tx, &transition_actor, &[], now) {
                         Ok(updated) => {
+                            // Check admission for the stored version before opening the owner's lease.
+                            if !force
+                                && target == TaskStatus::Doing
+                                && !caller_lane.is_empty()
+                                && next.session.as_deref() == Some(caller_lane.as_str())
+                            {
+                                if let Some(reason) = crate::runtime_jobs::board_drive::execution_admission_refusal(conn, &next.id) {
+                                    return finish(
+                                        &slot_w,
+                                        PatchOut::Refused(StatusCode::CONFLICT, json!({
+                                            "error": "execution admission refused",
+                                            "code": "execution_admission_refused",
+                                            "item": next.id,
+                                            "reason": reason,
+                                        })),
+                                        no_write(),
+                                    );
+                                }
+                            }
                             let from_raw = next.status.clone();
                             let stamp = hhmm();
                             if let Some(via) = &ack_via {
@@ -15960,6 +15979,86 @@ mod af701_archive_guard_tests {
             eprintln!("route {id} -> {status}: {}", String::from_utf8_lossy(&b));
         }
         status
+    }
+
+    #[tokio::test]
+    async fn owner_doing_patch_admission_refuses_repeated_failures() {
+        let (state, store) = fixture();
+        let id = seed(&store, "lane", "todo");
+        let card = id.clone();
+        store
+            .write(move |conn| {
+                let version = crate::db::attempts::card_version(conn, &card).unwrap();
+                for attempt in 1..=2 {
+                    conn.execute(
+                        "INSERT INTO task_attempts (card, attempt, worker, generation, started_at, ended_at, outcome, card_version)
+                         VALUES (?1, ?2, 'lane', 1, 1, 2, 'failed', ?3)",
+                        rusqlite::params![card, attempt, version],
+                    )?;
+                }
+                Ok(WriteOutcome {
+                    applied: true,
+                    events: vec![],
+                })
+            })
+            .unwrap();
+
+        let before = current(&store, &id);
+        let response = patch_item_route(
+            State(state.clone()),
+            Path(id.clone()),
+            owner_headers("lane"),
+            Json(json!({
+                "status": "doing",
+                "gate_ack": true,
+                "next_action": "Retry the same work",
+            })),
+        )
+        .await;
+        let status = response.status();
+        let bytes = to_bytes(response.into_body(), 1 << 20).await.unwrap();
+        let body: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert_eq!(body["code"], "execution_admission_refused", "{body}");
+        assert_eq!(body["reason"], "failed-twice-same-version");
+
+        let after = current(&store, &id);
+        assert_eq!(after.status, "todo");
+        assert_eq!(after.next_action, before.next_action);
+        assert_eq!(after.lease_owner, before.lease_owner);
+        assert_eq!(after.lease_generation, before.lease_generation);
+        assert_eq!(
+            crate::db::attempts::list_for_card(&store.read().unwrap(), &id)
+                .unwrap()
+                .len(),
+            2
+        );
+
+        assert_eq!(
+            route(
+                &state,
+                &id,
+                owner_headers("lane"),
+                json!({"title": "Revised work"}),
+            )
+            .await,
+            StatusCode::OK
+        );
+        assert_eq!(
+            route(
+                &state,
+                &id,
+                owner_headers("lane"),
+                json!({
+                    "status": "doing",
+                    "gate_ack": true,
+                    "next_action": "Start the revised work",
+                }),
+            )
+            .await,
+            StatusCode::OK
+        );
+        assert_eq!(current(&store, &id).lease_owner.as_deref(), Some("lane"));
     }
 
     #[tokio::test]
