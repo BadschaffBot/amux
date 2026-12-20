@@ -15977,7 +15977,11 @@ mod af701_archive_guard_tests {
             }
             Ok(WriteOutcome { applied: true, events: vec![] })
         }).unwrap();
-        let result = apply_status_update(&state, &id, "progress retained", vec![], "lane", "continue work").await.unwrap();
+        let result = apply_status_update(
+            &state, &id, "progress retained", vec![], "lane", "continue work", false,
+        )
+        .await
+        .unwrap();
         assert!(!result.claimed, "two failures on the same version must refuse the status claim");
         assert_eq!(result.claim_verdict, "failed-twice-same-version");
         let row = current(&store, &id);
@@ -15988,7 +15992,12 @@ mod af701_archive_guard_tests {
             conn.execute("UPDATE issues SET title='revised work' WHERE id=?1", [&card])?;
             Ok(WriteOutcome { applied: true, events: vec![] })
         }).unwrap();
-        assert!(apply_status_update(&state, &id, "retry", vec![], "lane", "continue work").await.unwrap().claimed);
+        assert!(
+            apply_status_update(&state, &id, "retry", vec![], "lane", "continue work", false)
+                .await
+                .unwrap()
+                .claimed
+        );
 
         let (state, store) = fixture();
         let id = seed(&store, "lane", "todo");
@@ -15998,7 +16007,59 @@ mod af701_archive_guard_tests {
             conn.execute("INSERT INTO task_attempts (card,attempt,worker,generation,started_at,ended_at,outcome,card_version) VALUES (?1,1,'lane',1,1,2,'failed',?2)", rusqlite::params![card, version])?;
             Ok(WriteOutcome { applied: true, events: vec![] })
         }).unwrap();
-        assert!(apply_status_update(&state, &id, "first retry", vec![], "lane", "continue work").await.unwrap().claimed);
+        assert!(apply_status_update(
+            &state, &id, "first retry", vec![], "lane", "continue work", false,
+        )
+        .await
+        .unwrap()
+        .claimed);
+    }
+
+    #[tokio::test]
+    async fn status_update_admission_counts_failures_across_continuations() {
+        use crate::db::{
+            advance::{advance, AdvanceOpts},
+            attempts::LEASE_REAPER_ACTOR,
+        };
+
+        let (state, store) = fixture();
+        let id = seed(&store, "lane", "todo");
+        for progress in ["Inspect the first failure", "Check the updated logs"] {
+            let result = apply_status_update(&state, &id, progress, vec![], "lane", progress, true)
+                .await
+                .unwrap();
+            assert!(result.claimed, "{}", result.claim_verdict);
+            assert_eq!(current(&store, &id).next_action.as_deref(), Some(progress));
+
+            // End the lease as the reaper does. Abandoned attempts count as failures.
+            let card = id.clone();
+            store
+                .write(move |conn| {
+                    let opts = AdvanceOpts {
+                        expected_from: Some("doing".into()),
+                        force: true,
+                        skip_todo_wip: true,
+                        ..Default::default()
+                    };
+                    let outcome = advance(conn, &card, "todo", LEASE_REAPER_ACTOR, &opts)?
+                        .expect("reap the failed attempt's lease");
+                    Ok(WriteOutcome {
+                        applied: true,
+                        events: outcome.events,
+                    })
+                })
+                .unwrap();
+        }
+
+        let progress = "Confirm the error message";
+        let result = apply_status_update(&state, &id, progress, vec![], "lane", progress, true)
+            .await
+            .unwrap();
+        assert_eq!(result.claim_verdict, "failed-twice-same-version");
+        assert!(!result.claimed);
+        let row = current(&store, &id);
+        assert_eq!(row.status, "todo");
+        assert_eq!(row.next_action.as_deref(), Some("Check the updated logs"));
     }
 
     #[tokio::test]
@@ -18584,6 +18645,7 @@ async fn status_update(
         bs::output_asset_refs(&text),
         &actor,
         &text,
+        bs::continuation_required(Some(&actor)),
     )
     .await
     {
@@ -19202,6 +19264,7 @@ async fn apply_status_update(
     refs: Vec<String>,
     actor: &str,
     progress: &str,
+    continuation_required: bool,
 ) -> Result<StatusUpdateResult, rusqlite::Error> {
     let (id, line, actor, progress, stamp) = (
         id.to_string(),
@@ -19246,7 +19309,7 @@ async fn apply_status_update(
                 FrontierExclusion::DormantType => "dormant_type".to_string(),
                 FrontierExclusion::NoContinuation => unreachable!("continuation gate is off"),
             }
-        } else if bs::continuation_required(Some(&actor))
+        } else if continuation_required
             && bs::continuation_verdict(&progress) != bs::ContinuationVerdict::Ok
         {
             "continuation_missing".to_string()
@@ -19257,11 +19320,16 @@ async fn apply_status_update(
             if !holding.is_empty() {
                 "wip_conflict".to_string()
             } else {
-                if bs::continuation_required(Some(&actor)) {
+                if continuation_required {
+                    let admitted_version = crate::db::attempts::card_version(conn, &id);
                     conn.execute(
                         "UPDATE issues SET next_action=?1 WHERE id=?2",
                         rusqlite::params![&progress, &id],
                     )?;
+                    // This is progress on the admitted spec. Stamp the lease with that version.
+                    if let Some(version) = admitted_version {
+                        crate::db::attempts::preserve_card_version(conn, &id, &version)?;
+                    }
                 }
                 let opts = crate::db::advance::AdvanceOpts {
                     expected_from: Some(prior_status.clone()),
